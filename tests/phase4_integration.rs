@@ -1,0 +1,525 @@
+#![cfg(unix)]
+
+use std::fs;
+use std::io::{BufRead as _, BufReader, Write};
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command as StdCommand, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use herdr_veil::protocol::{RequestSecretResult, parse_ref_id_instance};
+use herdr_veil::watch::{
+    HERDR_APP_BIN_ENV, REMOTE_VEIL_BIN_ENV, STATE_DIR_ENV, UI_REQUEST_FILENAME,
+};
+
+static P4_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct Phase4Harness {
+    root: PathBuf,
+    runtime_dir: PathBuf,
+    state_dir: PathBuf,
+    hc_bin: PathBuf,
+    herdr_app_bin: PathBuf,
+    log_file: PathBuf,
+}
+
+impl Phase4Harness {
+    fn new(name: &str, app_mode: &str, field_name: &str, secret_val: &str) -> Self {
+        let seq = P4_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let root = PathBuf::from(format!("/tmp/hv-p4-{name}-{pid}-{seq}"));
+        let runtime_dir = root.join("run");
+        let state_dir = root.join("state");
+        let hc_bin = root.join("hc");
+        let herdr_app_bin = root.join("herdr-app");
+        let log_file = root.join("hc.log");
+        let feed_file = root.join("events-feed.jsonl");
+        let seq_file = root.join("events-seq.txt");
+
+        fs::create_dir_all(&runtime_dir).unwrap();
+        fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&log_file, "").unwrap();
+        fs::write(&seq_file, "1\n").unwrap();
+        fs::write(
+            &feed_file,
+            "{\"channel\":null,\"seq\":1,\"terminals\":[]}\n",
+        )
+        .unwrap();
+
+        let hc_script = format!(
+            r#"#!/bin/sh
+set -eu
+LOG_FILE="{log_path}"
+FEED_FILE="{feed_path}"
+SEQ_FILE="{seq_path}"
+
+line="ARGV:"
+for a in "$@"; do
+  line="$line [$a]"
+done
+printf '%s\n' "$line" >> "$LOG_FILE"
+
+cmd="${{1:-}}"
+shift || true
+case "$cmd" in
+  events)
+    exec tail -n +1 -f "$FEED_FILE"
+    ;;
+  label)
+    term="${{1:?}}"
+    kv="${{2:?}}"
+    key="${{kv%%=*}}"
+    val="${{kv#*=}}"
+    cur="$(cat "$SEQ_FILE" 2>/dev/null || echo 1)"
+    next=$((cur + 1))
+    printf '%s\n' "$next" > "$SEQ_FILE"
+    if [ -n "$val" ]; then
+      printf '{{"jsonrpc":"2.0","method":"event","params":{{"data":{{"labels":{{"%s":"%s"}}}},"seq":%s,"terminal":"%s","type":"labels"}}}}\n' "$key" "$val" "$next" "$term" >> "$FEED_FILE"
+    else
+      printf '{{"jsonrpc":"2.0","method":"event","params":{{"data":{{"labels":{{}}}},"seq":%s,"terminal":"%s","type":"labels"}}}}\n' "$next" "$term" >> "$FEED_FILE"
+    fi
+    exit 0
+    ;;
+  exec)
+    stdin_mode=0
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --on)
+          shift 2
+          ;;
+        -i)
+          stdin_mode=1
+          shift
+          ;;
+        --)
+          shift
+          break
+          ;;
+        *)
+          shift
+          ;;
+      esac
+    done
+    if [ "$stdin_mode" -eq 1 ]; then
+      exec "$@"
+    else
+      exec "$@" </dev/null
+    fi
+    ;;
+  *)
+    echo "mock hc: unsupported command $cmd" >&2
+    exit 2
+    ;;
+esac
+"#,
+            log_path = log_file.display(),
+            feed_path = feed_file.display(),
+            seq_path = seq_file.display(),
+        );
+        fs::write(&hc_bin, hc_script).unwrap();
+        fs::set_permissions(&hc_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let app_script = format!(
+            r#"#!/usr/bin/env python3
+import json
+import os
+import subprocess
+import sys
+
+STATE_FILE = {state_file:?}
+MODE = {app_mode:?}
+FIELD = {field_name:?}
+SECRET = {secret_val:?}
+
+with open(STATE_FILE, "r") as f:
+    desc = json.load(f)
+
+if MODE == "submit":
+    url = desc["bridge_url"] + "/submit"
+    body = json.dumps({{"req_id": desc["req_id"], "fields": {{FIELD: SECRET}}}})
+elif MODE == "cancel":
+    url = desc["bridge_url"] + "/cancel"
+    body = json.dumps({{"req_id": desc["req_id"], "reason": "user_cancelled"}})
+else:
+    sys.exit(3)
+
+poster = """
+import sys, urllib.request
+url, token, body = sys.argv[1], sys.argv[2], sys.argv[3].encode()
+req = urllib.request.Request(
+    url,
+    data=body,
+    method="POST",
+    headers={{"Content-Type": "application/json", "Authorization": "Bearer " + token}},
+)
+with urllib.request.urlopen(req, timeout=5) as resp:
+    assert resp.status == 200
+"""
+
+subprocess.Popen(
+    [sys.executable, "-c", poster, url, desc["token"], body],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    start_new_session=True,
+)
+"#,
+            state_file = state_dir.join(UI_REQUEST_FILENAME).to_string_lossy(),
+        );
+        fs::write(&herdr_app_bin, app_script).unwrap();
+        fs::set_permissions(&herdr_app_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        Self {
+            root,
+            runtime_dir,
+            state_dir,
+            hc_bin,
+            herdr_app_bin,
+            log_file,
+        }
+    }
+
+    fn apply_env(&self, cmd: &mut StdCommand) {
+        cmd.env("HERDR_VEIL_HC_BIN", &self.hc_bin)
+            .env(HERDR_APP_BIN_ENV, &self.herdr_app_bin)
+            .env(REMOTE_VEIL_BIN_ENV, herdr_veil_bin())
+            .env("HERDR_VEIL_RUNTIME_DIR", &self.runtime_dir)
+            .env(STATE_DIR_ENV, &self.state_dir)
+            .env_remove("HERDR_VEIL_IPC");
+    }
+
+    fn read_log(&self) -> String {
+        fs::read_to_string(&self.log_file).unwrap_or_default()
+    }
+}
+
+impl Drop for Phase4Harness {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+struct ChildGuard(Option<std::process::Child>);
+
+impl ChildGuard {
+    fn spawn(mut cmd: StdCommand) -> Self {
+        Self(Some(cmd.spawn().unwrap()))
+    }
+
+    fn terminate(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
+fn herdr_veil_bin() -> &'static Path {
+    Path::new(env!("CARGO_BIN_EXE_herdr-veil"))
+}
+
+fn send_jsonrpc(
+    stdin: &mut impl Write,
+    stdout: &mut BufReader<impl std::io::Read>,
+    req: &Value,
+) -> Value {
+    let line = format!("{req}\n");
+    stdin.write_all(line.as_bytes()).unwrap();
+    stdin.flush().unwrap();
+
+    let mut resp_line = String::new();
+    stdout.read_line(&mut resp_line).unwrap();
+    assert!(!resp_line.is_empty(), "unexpected EOF from mcp server");
+    serde_json::from_str(&resp_line).unwrap()
+}
+
+#[test]
+fn mcp_stdio_request_secret_to_auto_discovered_exec_and_cleanup_e2e() {
+    let secret = "mcp-e2e-secret-value/42+";
+    let h = Phase4Harness::new("mcp", "submit", "api_key", secret);
+
+    let mut watch_cmd = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut watch_cmd);
+    watch_cmd
+        .arg("watch")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut watch_child = ChildGuard::spawn(watch_cmd);
+    std::thread::sleep(Duration::from_millis(150));
+
+    let mut mcp_cmd = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut mcp_cmd);
+    mcp_cmd
+        .env("HC_TERMINAL_ID", "t81")
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut mcp_child = mcp_cmd.spawn().unwrap();
+    let mut mcp_in = mcp_child.stdin.take().unwrap();
+    let mut mcp_out = BufReader::new(mcp_child.stdout.take().unwrap());
+
+    // 1. initialize
+    let init_resp = send_jsonrpc(
+        &mut mcp_in,
+        &mut mcp_out,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2024-11-05" }
+        }),
+    );
+    assert_eq!(init_resp["result"]["serverInfo"]["name"], "herdr-veil");
+
+    // 2. notifications/initialized (must not produce a response)
+    mcp_in
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        .unwrap();
+    mcp_in.flush().unwrap();
+
+    // 3. ping (proves notification was skipped cleanly)
+    let ping_resp = send_jsonrpc(
+        &mut mcp_in,
+        &mut mcp_out,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }),
+    );
+    assert_eq!(ping_resp["id"], 2);
+    assert_eq!(ping_resp["result"], json!({}));
+
+    // 4. tools/list
+    let list_resp = send_jsonrpc(
+        &mut mcp_in,
+        &mut mcp_out,
+        &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
+    );
+    assert_eq!(list_resp["result"]["tools"][0]["name"], "request_secret");
+
+    // 5. tools/call request_secret with bind_command
+    let bound_cmd = vec![
+        "sh".to_owned(),
+        "-c".to_owned(),
+        "printf 'out:%s\\n' \"$API_KEY\"; printf 'err:%s\\n' \"$API_KEY\" >&2".to_owned(),
+    ];
+    let call_resp = send_jsonrpc(
+        &mut mcp_in,
+        &mut mcp_out,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "request_secret",
+                "arguments": {
+                    "purpose": "Call test API",
+                    "fields": [{ "name": "api_key", "label": "API Key", "masked": true }],
+                    "ttl_secs": 60,
+                    "bind_command": bound_cmd
+                }
+            }
+        }),
+    );
+    assert!(!call_resp.to_string().contains(secret));
+    assert_eq!(call_resp["result"]["isError"], false);
+
+    let parsed: RequestSecretResult =
+        serde_json::from_value(call_resp["result"]["structuredContent"].clone()).unwrap();
+    let ref_id = match parsed {
+        RequestSecretResult::Ok {
+            ref_id,
+            expires_in_secs,
+            fields,
+            bound_command,
+        } => {
+            assert_eq!(expires_in_secs, 60);
+            assert_eq!(fields, vec!["api_key"]);
+            assert_eq!(bound_command, Some(bound_cmd.clone()));
+            ref_id
+        }
+        other => panic!("expected Ok result, got {other:?}"),
+    };
+
+    let instance_id = parse_ref_id_instance(&ref_id).unwrap().to_owned();
+    let sock_path = h.runtime_dir.join(format!("mcp-{instance_id}.sock"));
+    assert!(sock_path.exists());
+    let sock_mode = fs::symlink_metadata(&sock_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(sock_mode, 0o600);
+
+    // 6. Execute via `herdr-veil exec --ref <ref_id>` WITHOUT HERDR_VEIL_IPC (auto-discovery!).
+    let mut exec_cmd = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut exec_cmd);
+    exec_cmd
+        .args(["exec", "--ref", &ref_id, "--env", "api_key=API_KEY", "--"])
+        .args(&bound_cmd);
+    let exec_out = exec_cmd.output().unwrap();
+    assert!(
+        exec_out.status.success(),
+        "exec stderr: {}",
+        String::from_utf8_lossy(&exec_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(exec_out.stdout).unwrap(),
+        "out:[REDACTED]\n"
+    );
+    assert_eq!(
+        String::from_utf8(exec_out.stderr).unwrap(),
+        "err:[REDACTED]\n"
+    );
+
+    // 7. Second exec with same ref_id must fail (single-use).
+    let mut exec_reuse = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut exec_reuse);
+    exec_reuse
+        .args(["exec", "--ref", &ref_id, "--env", "api_key=API_KEY", "--"])
+        .args(&bound_cmd);
+    let reuse_out = exec_reuse.output().unwrap();
+    assert_eq!(reuse_out.status.code(), Some(1));
+
+    // 8. Second request_secret with bind_command mismatch destroys ref_id and never spawns child.
+    let marker = h.root.join("should-not-exist");
+    let call_resp2 = send_jsonrpc(
+        &mut mcp_in,
+        &mut mcp_out,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "request_secret",
+                "arguments": {
+                    "purpose": "Bound echo",
+                    "fields": [{ "name": "api_key", "masked": true }],
+                    "bind_command": ["echo", "allowed"]
+                }
+            }
+        }),
+    );
+    let ref_id2 = match serde_json::from_value::<RequestSecretResult>(
+        call_resp2["result"]["structuredContent"].clone(),
+    )
+    .unwrap()
+    {
+        RequestSecretResult::Ok { ref_id, .. } => ref_id,
+        other => panic!("expected Ok, got {other:?}"),
+    };
+
+    let mut mismatch_exec = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut mismatch_exec);
+    mismatch_exec.args([
+        "exec",
+        "--ref",
+        &ref_id2,
+        "--env",
+        "api_key=API_KEY",
+        "--",
+        "sh",
+        "-c",
+        &format!("touch '{}'", marker.display()),
+    ]);
+    assert_eq!(mismatch_exec.output().unwrap().status.code(), Some(1));
+    assert!(!marker.exists());
+
+    // Even matching command fails after mismatch invalidated ref_id2.
+    let mut post_mismatch = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut post_mismatch);
+    post_mismatch.args(["exec", "--ref", &ref_id2, "--", "echo", "allowed"]);
+    assert_eq!(post_mismatch.output().unwrap().status.code(), Some(1));
+
+    // 9. Close mcp stdin (EOF) -> server shuts down cleanly and removes socket.
+    drop(mcp_in);
+    let mcp_status = mcp_child.wait().unwrap();
+    assert!(mcp_status.success());
+    assert!(!sock_path.exists());
+
+    assert!(!h.read_log().contains(secret));
+    watch_child.terminate();
+}
+
+#[test]
+fn standalone_ask_submits_and_cancels_cleanly() {
+    let secret = "standalone-ask-secret-99";
+    let h_ok = Phase4Harness::new("ask_ok", "submit", "token", secret);
+
+    let mut watch_cmd = StdCommand::new(herdr_veil_bin());
+    h_ok.apply_env(&mut watch_cmd);
+    watch_cmd
+        .arg("watch")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut watch_ok = ChildGuard::spawn(watch_cmd);
+    std::thread::sleep(Duration::from_millis(150));
+
+    let mut ask_ok = StdCommand::new(herdr_veil_bin());
+    h_ok.apply_env(&mut ask_ok);
+    ask_ok.env("HC_TERMINAL_ID", "t82").args([
+        "ask",
+        "--purpose",
+        "Standalone publish",
+        "--field",
+        "token:masked",
+        "--env",
+        "token=NPM_TOK",
+        "--",
+        "sh",
+        "-c",
+        "printf 'tok=%s\\n' \"$NPM_TOK\"; exit 7",
+    ]);
+    let ok_out = ask_ok.output().unwrap();
+    assert_eq!(ok_out.status.code(), Some(7));
+    assert_eq!(
+        String::from_utf8(ok_out.stdout).unwrap(),
+        "tok=[REDACTED]\n"
+    );
+    assert!(!h_ok.read_log().contains(secret));
+    watch_ok.terminate();
+
+    // Cancel path must exit 1 and never spawn the child command.
+    let h_cancel = Phase4Harness::new("ask_cancel", "cancel", "token", "");
+    let mut watch_cancel_cmd = StdCommand::new(herdr_veil_bin());
+    h_cancel.apply_env(&mut watch_cancel_cmd);
+    watch_cancel_cmd
+        .arg("watch")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut watch_cancel = ChildGuard::spawn(watch_cancel_cmd);
+    std::thread::sleep(Duration::from_millis(150));
+
+    let marker = h_cancel.root.join("ask-cancel-marker");
+    let mut ask_cancel = StdCommand::new(herdr_veil_bin());
+    h_cancel.apply_env(&mut ask_cancel);
+    ask_cancel.env("HC_TERMINAL_ID", "t83").args([
+        "ask",
+        "--purpose",
+        "Cancelled publish",
+        "--field",
+        "token",
+        "--env",
+        "token=NPM_TOK",
+        "--",
+        "sh",
+        "-c",
+        &format!("touch '{}'", marker.display()),
+    ]);
+    let cancel_out = ask_cancel.output().unwrap();
+    assert_eq!(cancel_out.status.code(), Some(1));
+    assert!(!marker.exists());
+    watch_cancel.terminate();
+}

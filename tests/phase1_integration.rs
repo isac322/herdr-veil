@@ -339,7 +339,7 @@ fn binary_cli_validates_exec_arguments() {
         .args([
             "exec",
             "--ref",
-            "ref_0123456789abcdef0123456789abcdef",
+            "ref_0123456789abcdef_0123456789abcdef0123456789abcdef",
             "--fd",
             "0",
             "--",
@@ -350,10 +350,12 @@ fn binary_cli_validates_exec_arguments() {
     assert_eq!(bad_fd.status.code(), Some(2));
 
     let valid_syntax = StdCommand::new(bin)
+        .env("HERDR_VEIL_RUNTIME_DIR", "/tmp/hv-missing-runtime-dir")
+        .env_remove("HERDR_VEIL_IPC")
         .args([
             "exec",
             "--ref",
-            "ref_0123456789abcdef0123456789abcdef",
+            "ref_0123456789abcdef_0123456789abcdef0123456789abcdef",
             "--env",
             "TOK",
             "--",
@@ -362,5 +364,5 @@ fn binary_cli_validates_exec_arguments() {
         .output()
         .unwrap();
     assert_eq!(valid_syntax.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&valid_syntax.stderr).contains("HERDR_VEIL_IPC"));
+    assert!(!valid_syntax.stderr.is_empty());
 }

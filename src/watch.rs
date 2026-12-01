@@ -22,6 +22,7 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::askpass::wait_for_termination_signal;
 use crate::ipc::{self, IpcError, MAX_IPC_MESSAGE_BYTES};
 use crate::protocol::{
     CancelPayload, DeliverMessage, ProtocolError, RequestMetadata, UiHandoffDescriptor,
@@ -995,36 +996,6 @@ where
     drop(tx);
     let _ = worker.await;
     Ok(())
-}
-
-async fn wait_for_termination_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut sigint = signal(SignalKind::interrupt()).ok();
-        let mut sigterm = signal(SignalKind::terminate()).ok();
-
-        match (sigint.as_mut(), sigterm.as_mut()) {
-            (Some(i), Some(t)) => {
-                tokio::select! {
-                    _ = i.recv() => {}
-                    _ = t.recv() => {}
-                }
-            }
-            (Some(i), None) => {
-                let _ = i.recv().await;
-            }
-            (None, Some(t)) => {
-                let _ = t.recv().await;
-            }
-            (None, None) => std::future::pending::<()>().await,
-        }
-    }
-
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
 }
 
 /// CLI entrypoint for `herdr-veil watch`.

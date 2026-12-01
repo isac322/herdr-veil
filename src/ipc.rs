@@ -5,6 +5,7 @@
 //! - Windows: current-session Named Pipe (`reject_remote_clients(true)`).
 
 use std::fs;
+use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -14,11 +15,17 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::protocol::{
-    DeliverMessage, DeliveryOutcome, ProtocolError, RequestMetadata, is_valid_req_id,
+    DeliverMessage, DeliveryOutcome, ProtocolError, RequestMetadata, SecretBundle, VaultErrorCode,
+    VaultIpcRequest, VaultIpcResponse, is_valid_instance_id, is_valid_ref_id, is_valid_req_id,
+    parse_ref_id_instance,
 };
+use crate::vault_mem::SharedMemoryVault;
 
 /// Environment variable overriding the default per-user runtime directory.
 pub const RUNTIME_DIR_ENV: &str = "HERDR_VEIL_RUNTIME_DIR";
+
+/// Optional environment variable overriding the session vault IPC endpoint (for tests).
+pub const VAULT_IPC_ENV: &str = "HERDR_VEIL_IPC";
 
 /// Maximum serialized IPC message size (1 MiB).
 pub const MAX_IPC_MESSAGE_BYTES: usize = 1024 * 1024;
@@ -32,6 +39,10 @@ const MAX_OUTCOME_BYTES: usize = 64 * 1024;
 pub enum IpcError {
     #[error("invalid request id")]
     InvalidRequestId,
+    #[error("invalid ref id")]
+    InvalidRefId,
+    #[error("invalid mcp instance id")]
+    InvalidInstanceId,
     #[error("unable to determine per-user runtime directory")]
     RuntimeDirUnavailable,
     #[error("insecure filesystem or peer permissions: {0}")]
@@ -44,6 +55,11 @@ pub enum IpcError {
     RequestIdMismatch,
     #[error("IPC payload exceeds {MAX_IPC_MESSAGE_BYTES} byte limit")]
     PayloadTooLarge,
+    #[error("vault rejected request ({code:?}): {message}")]
+    VaultRejected {
+        code: VaultErrorCode,
+        message: String,
+    },
     #[error(transparent)]
     Protocol(#[from] ProtocolError),
     #[error("IPC I/O error: {0}")]
@@ -457,6 +473,168 @@ mod platform {
             serde_json::from_slice(&ack_bytes).map_err(ProtocolError::from)?;
         Ok(outcome)
     }
+
+    /// Computes and validates the session-scoped MCP vault UDS path `<dir>/mcp-<instance_id>.sock`.
+    pub fn mcp_socket_path(dir: &Path, instance_id: &str) -> Result<PathBuf, IpcError> {
+        if !is_valid_instance_id(instance_id) {
+            return Err(IpcError::InvalidInstanceId);
+        }
+        let path = dir.join(format!("mcp-{instance_id}.sock"));
+        let len = path.as_os_str().len();
+        if len > MAX_UNIX_SOCK_PATH_BYTES {
+            return Err(IpcError::PathTooLong(format!(
+                "{} ({len} bytes > {MAX_UNIX_SOCK_PATH_BYTES})",
+                path.display()
+            )));
+        }
+        Ok(path)
+    }
+
+    /// Session-scoped MCP vault IPC server bound to `<dir>/mcp-<instance_id>.sock` (`0600`).
+    pub struct VaultIpcServer {
+        listener: UnixListener,
+        path: PathBuf,
+    }
+
+    impl VaultIpcServer {
+        /// Creates `dir` (`0700`) and binds `<dir>/mcp-<instance_id>.sock` (`0600`).
+        pub fn bind(dir: &Path, instance_id: &str) -> Result<Self, IpcError> {
+            ensure_runtime_dir(dir)?;
+            let path = mcp_socket_path(dir, instance_id)?;
+            Self::bind_path_inner(path)
+        }
+
+        /// Binds an explicit UDS path (ensuring its parent directory is `0700` and socket `0600`).
+        pub fn bind_path(path: &Path) -> Result<Self, IpcError> {
+            let parent = path.parent().ok_or(IpcError::RuntimeDirUnavailable)?;
+            ensure_runtime_dir(parent)?;
+            let len = path.as_os_str().len();
+            if len > MAX_UNIX_SOCK_PATH_BYTES {
+                return Err(IpcError::PathTooLong(format!(
+                    "{} ({len} bytes > {MAX_UNIX_SOCK_PATH_BYTES})",
+                    path.display()
+                )));
+            }
+            Self::bind_path_inner(path.to_path_buf())
+        }
+
+        fn bind_path_inner(path: PathBuf) -> Result<Self, IpcError> {
+            let listener = UnixListener::bind(&path)?;
+            if let Err(err) = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)) {
+                drop(listener);
+                let _ = fs::remove_file(&path);
+                return Err(err.into());
+            }
+            Ok(Self { listener, path })
+        }
+
+        /// Returns the bound UDS path.
+        pub fn socket_path(&self) -> &Path {
+            &self.path
+        }
+
+        /// Serves `take` requests against `vault` until `shutdown` resolves.
+        pub async fn serve<F>(self, vault: SharedMemoryVault, shutdown: F) -> io::Result<()>
+        where
+            F: Future<Output = ()>,
+        {
+            tokio::pin!(shutdown);
+            loop {
+                let accepted = tokio::select! {
+                    _ = &mut shutdown => break,
+                    res = self.listener.accept() => res,
+                };
+                let (stream, _addr) = match accepted {
+                    Ok(pair) => pair,
+                    Err(_) => continue,
+                };
+                let vault_clone = vault.clone();
+                tokio::spawn(async move {
+                    let expected_uid = unsafe { libc::geteuid() };
+                    let Ok(cred) = stream.peer_cred() else {
+                        return;
+                    };
+                    if cred.uid() != expected_uid {
+                        return;
+                    }
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        handle_vault_stream(stream, &vault_clone),
+                    )
+                    .await;
+                });
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for VaultIpcServer {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+
+    async fn connect_and_take_path(
+        path: &Path,
+        ref_id: &str,
+        invoked_argv: &[String],
+    ) -> Result<SecretBundle, IpcError> {
+        let meta = fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            return Err(IpcError::InsecurePermissions(format!(
+                "vault socket {} is a symlink",
+                path.display()
+            )));
+        }
+        let expected_uid = unsafe { libc::geteuid() };
+        if meta.uid() != expected_uid {
+            return Err(IpcError::InsecurePermissions(format!(
+                "vault socket {} owned by uid {}, expected {expected_uid}",
+                path.display(),
+                meta.uid()
+            )));
+        }
+
+        let mut stream = UnixStream::connect(path).await?;
+        let cred = stream.peer_cred()?;
+        if cred.uid() != expected_uid {
+            return Err(IpcError::InsecurePermissions(format!(
+                "vault peer uid {} != expected {expected_uid}",
+                cred.uid()
+            )));
+        }
+
+        send_vault_take_request(&mut stream, ref_id, invoked_argv).await
+    }
+
+    /// Takes `ref_id` from the session vault IPC endpoint inside `dir`.
+    pub async fn take_from_vault_ipc_in_dir(
+        dir: &Path,
+        ref_id: &str,
+        invoked_argv: &[String],
+    ) -> Result<SecretBundle, IpcError> {
+        let instance_id = parse_ref_id_instance(ref_id).ok_or(IpcError::InvalidRefId)?;
+        let path = mcp_socket_path(dir, instance_id)?;
+        connect_and_take_path(&path, ref_id, invoked_argv).await
+    }
+
+    /// Takes `ref_id` from the vault IPC endpoint (`HERDR_VEIL_IPC` override or auto-discovered
+    /// from `<instance_id>` embedded in `ref_<instance_id>_<32hex>`).
+    pub async fn take_from_vault_ipc(
+        ref_id: &str,
+        invoked_argv: &[String],
+    ) -> Result<SecretBundle, IpcError> {
+        if !is_valid_ref_id(ref_id) {
+            return Err(IpcError::InvalidRefId);
+        }
+        if let Some(override_path) = std::env::var_os(VAULT_IPC_ENV)
+            && !override_path.is_empty()
+        {
+            return connect_and_take_path(Path::new(&override_path), ref_id, invoked_argv).await;
+        }
+        let dir = runtime_dir()?;
+        take_from_vault_ipc_in_dir(&dir, ref_id, invoked_argv).await
+    }
 }
 
 #[cfg(windows)]
@@ -467,6 +645,14 @@ mod platform {
     fn pipe_name(req_id: &str) -> Result<String, IpcError> {
         validate_req_id(req_id)?;
         Ok(format!(r"\\.\pipe\herdr-veil-{req_id}"))
+    }
+
+    /// Computes and validates the Windows Named Pipe path for an MCP session vault.
+    pub fn mcp_pipe_name(instance_id: &str) -> Result<String, IpcError> {
+        if !is_valid_instance_id(instance_id) {
+            return Err(IpcError::InvalidInstanceId);
+        }
+        Ok(format!(r"\\.\pipe\herdr-veil-mcp-{instance_id}"))
     }
 
     /// Single-request local IPC listener backed by a Windows Named Pipe.
@@ -527,12 +713,178 @@ mod platform {
             serde_json::from_slice(&ack_bytes).map_err(ProtocolError::from)?;
         Ok(outcome)
     }
+
+    /// Session-scoped MCP vault IPC server backed by a local Windows Named Pipe.
+    pub struct VaultIpcServer {
+        server: NamedPipeServer,
+        pipe: String,
+    }
+
+    impl VaultIpcServer {
+        /// Creates `dir` and binds `\\.\pipe\herdr-veil-mcp-<instance_id>`.
+        pub fn bind(dir: &Path, instance_id: &str) -> Result<Self, IpcError> {
+            ensure_runtime_dir(dir)?;
+            let pipe = mcp_pipe_name(instance_id)?;
+            let server = ServerOptions::new()
+                .first_pipe_instance(true)
+                .reject_remote_clients(true)
+                .create(&pipe)?;
+            Ok(Self { server, pipe })
+        }
+
+        /// Returns the bound pipe name.
+        pub fn pipe_name(&self) -> &str {
+            &self.pipe
+        }
+
+        /// Serves `take` requests against `vault` until `shutdown` resolves.
+        pub async fn serve<F>(mut self, vault: SharedMemoryVault, shutdown: F) -> io::Result<()>
+        where
+            F: Future<Output = ()>,
+        {
+            tokio::pin!(shutdown);
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown => break,
+                    res = self.server.connect() => res?,
+                }
+                let next = ServerOptions::new()
+                    .reject_remote_clients(true)
+                    .create(&self.pipe)?;
+                let connected = std::mem::replace(&mut self.server, next);
+                let vault_clone = vault.clone();
+                tokio::spawn(async move {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        handle_vault_stream(connected, &vault_clone),
+                    )
+                    .await;
+                });
+            }
+            Ok(())
+        }
+    }
+
+    /// Takes `ref_id` from the session vault Named Pipe associated with `ref_id`.
+    pub async fn take_from_vault_ipc_in_dir(
+        _dir: &Path,
+        ref_id: &str,
+        invoked_argv: &[String],
+    ) -> Result<SecretBundle, IpcError> {
+        let instance_id = parse_ref_id_instance(ref_id).ok_or(IpcError::InvalidRefId)?;
+        let pipe = mcp_pipe_name(instance_id)?;
+        let mut client = ClientOptions::new().open(&pipe)?;
+        send_vault_take_request(&mut client, ref_id, invoked_argv).await
+    }
+
+    /// Takes `ref_id` from the vault IPC endpoint (`HERDR_VEIL_IPC` override or auto-discovered
+    /// from `<instance_id>` embedded in `ref_<instance_id>_<32hex>`).
+    pub async fn take_from_vault_ipc(
+        ref_id: &str,
+        invoked_argv: &[String],
+    ) -> Result<SecretBundle, IpcError> {
+        if !is_valid_ref_id(ref_id) {
+            return Err(IpcError::InvalidRefId);
+        }
+        let pipe = if let Some(override_pipe) = std::env::var_os(VAULT_IPC_ENV)
+            && !override_pipe.is_empty()
+        {
+            override_pipe.to_string_lossy().into_owned()
+        } else {
+            let instance_id = parse_ref_id_instance(ref_id).ok_or(IpcError::InvalidRefId)?;
+            mcp_pipe_name(instance_id)?
+        };
+        let mut client = ClientOptions::new().open(&pipe)?;
+        send_vault_take_request(&mut client, ref_id, invoked_argv).await
+    }
 }
 
-pub use platform::{RequestListener, send_delivery};
+async fn handle_vault_stream<S>(mut stream: S, vault: &SharedMemoryVault) -> Result<(), IpcError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut raw = read_bounded_zeroizing(&mut stream, MAX_IPC_MESSAGE_BYTES).await?;
+    let parsed = serde_json::from_slice::<VaultIpcRequest>(&raw).map_err(ProtocolError::from);
+    raw.zeroize();
+    drop(raw);
+
+    let resp = match parsed {
+        Ok(VaultIpcRequest::Take {
+            ref_id,
+            invoked_argv,
+        }) => {
+            if !is_valid_ref_id(&ref_id) {
+                VaultIpcResponse::Err {
+                    code: VaultErrorCode::InvalidRequest,
+                    message: "invalid ref_id".into(),
+                }
+            } else {
+                match vault.take(&ref_id, &invoked_argv) {
+                    Ok(mut bundle) => {
+                        let resp = VaultIpcResponse::from_bundle(&bundle);
+                        bundle.clear();
+                        resp
+                    }
+                    Err(err) => VaultIpcResponse::Err {
+                        code: err.error_code(),
+                        message: err.to_string(),
+                    },
+                }
+            }
+        }
+        Err(err) => VaultIpcResponse::Err {
+            code: VaultErrorCode::InvalidRequest,
+            message: err.to_string(),
+        },
+    };
+
+    let mut out = Zeroizing::new(serde_json::to_vec(&resp).map_err(ProtocolError::from)?);
+    drop(resp);
+    let write_res = stream.write_all(&out).await;
+    out.zeroize();
+    drop(out);
+    write_res?;
+    if let Err(err) = stream.shutdown().await
+        && err.kind() != io::ErrorKind::BrokenPipe
+    {
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+async fn send_vault_take_request<S>(
+    stream: &mut S,
+    ref_id: &str,
+    invoked_argv: &[String],
+) -> Result<SecretBundle, IpcError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let req = VaultIpcRequest::Take {
+        ref_id: ref_id.to_owned(),
+        invoked_argv: invoked_argv.to_vec(),
+    };
+    let req_bytes = serde_json::to_vec(&req).map_err(ProtocolError::from)?;
+    stream.write_all(&req_bytes).await?;
+    stream.shutdown().await?;
+
+    let mut raw_resp = read_bounded_zeroizing(stream, MAX_IPC_MESSAGE_BYTES).await?;
+    let parsed = serde_json::from_slice::<VaultIpcResponse>(&raw_resp).map_err(ProtocolError::from);
+    raw_resp.zeroize();
+    drop(raw_resp);
+
+    match parsed? {
+        ok @ VaultIpcResponse::Ok { .. } => ok.into_bundle().map_err(IpcError::Protocol),
+        VaultIpcResponse::Err { code, message } => Err(IpcError::VaultRejected { code, message }),
+    }
+}
+
+pub use platform::{
+    RequestListener, VaultIpcServer, send_delivery, take_from_vault_ipc, take_from_vault_ipc_in_dir,
+};
 
 #[cfg(unix)]
-pub use platform::socket_path;
+pub use platform::{mcp_socket_path, socket_path};
 
 #[cfg(test)]
 mod tests {
@@ -706,5 +1058,95 @@ mod tests {
         let mut listener = RequestListener::bind(&tmp.path, &req_id).unwrap();
         let res = listener.accept_delivery(Duration::from_millis(30)).await;
         assert!(matches!(res, Err(IpcError::Timeout)));
+    }
+
+    #[tokio::test]
+    async fn vault_ipc_server_auto_discovers_by_instance_id_and_enforces_single_use_and_binding() {
+        use crate::protocol::generate_instance_id;
+        use crate::vault_mem::CommandBinding;
+
+        let tmp = TempRuntimeDir::new("vault_ipc");
+        let instance_id = generate_instance_id().unwrap();
+        let vault = SharedMemoryVault::with_instance_id(&instance_id).unwrap();
+
+        let mut bundle = SecretBundle::new();
+        bundle.insert("api_key", b"vault-ipc-secret-99".to_vec());
+        let (ref_id, _) = vault
+            .insert_generated(
+                bundle,
+                Some(CommandBinding::new(vec!["curl".into(), "https://api.test".into()]).unwrap()),
+                Some(60),
+            )
+            .unwrap();
+
+        let server = VaultIpcServer::bind(&tmp.path, &instance_id).unwrap();
+        #[cfg(unix)]
+        let sock_path = server.socket_path().to_path_buf();
+
+        let (tx, mut rx) = tokio::sync::watch::channel(false);
+        let vault_srv = vault.clone();
+        let srv_handle = tokio::spawn(async move {
+            server
+                .serve(vault_srv, async move {
+                    let _ = rx.wait_for(|v| *v).await;
+                })
+                .await
+        });
+
+        // Wrong command binding fails and destroys ref_id.
+        let bad = take_from_vault_ipc_in_dir(&tmp.path, &ref_id, &["env".into()]).await;
+        assert!(matches!(
+            bad,
+            Err(IpcError::VaultRejected {
+                code: VaultErrorCode::CommandBindingMismatch,
+                ..
+            })
+        ));
+        let second_after_mismatch = take_from_vault_ipc_in_dir(
+            &tmp.path,
+            &ref_id,
+            &["curl".into(), "https://api.test".into()],
+        )
+        .await;
+        assert!(matches!(
+            second_after_mismatch,
+            Err(IpcError::VaultRejected {
+                code: VaultErrorCode::MissingOrConsumed,
+                ..
+            })
+        ));
+
+        // Valid take returns secret once, then rejects second take.
+        let mut bundle2 = SecretBundle::new();
+        bundle2.insert("api_key", b"vault-ipc-secret-100".to_vec());
+        let (ref_id2, _) = vault
+            .insert_generated(
+                bundle2,
+                Some(CommandBinding::new(vec!["echo".into(), "ok".into()]).unwrap()),
+                Some(60),
+            )
+            .unwrap();
+        let taken = take_from_vault_ipc_in_dir(&tmp.path, &ref_id2, &["echo".into(), "ok".into()])
+            .await
+            .unwrap();
+        assert_eq!(
+            taken.get("api_key"),
+            Some(b"vault-ipc-secret-100".as_slice())
+        );
+
+        let reused =
+            take_from_vault_ipc_in_dir(&tmp.path, &ref_id2, &["echo".into(), "ok".into()]).await;
+        assert!(matches!(
+            reused,
+            Err(IpcError::VaultRejected {
+                code: VaultErrorCode::MissingOrConsumed,
+                ..
+            })
+        ));
+
+        let _ = tx.send(true);
+        srv_handle.await.unwrap().unwrap();
+        #[cfg(unix)]
+        assert!(!sock_path.exists());
     }
 }

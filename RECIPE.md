@@ -1,0 +1,61 @@
+# herdr-veil Installation Recipe
+
+Standalone, zero-storage blind secret handoff plugin for Herdr (`herdr-app` + `herdr-core`) on Linux, macOS, and Windows.
+
+## 1. Security Disclosure (Required Before Installing)
+
+Tell the user what `herdr-veil` installs and how it handles credentials, then wait for confirmation:
+
+- **Zero persistent storage**: Secrets are never written to disk, SQLite, `.env`, or OS keychains.
+- **UI host (`herdr-app` machine)**: Installs `herdr-veil` (and `herdr-veil-askpass`), copies the standalone `"place": "none"` dialog mod into `~/.config/herdr-app/mods/herdr-veil/`, and optionally registers `herdr-veil watch` as a user service (`systemd --user`, `launchd`, or Windows Task Scheduler). Normally `watch` stays idle on `hc events --json` with zero open HTTP ports, opening an ephemeral `127.0.0.1` loopback bridge with a 256-bit Bearer token only while a dialog is open.
+- **Agent host (`herdr-core` machine)**: Installs only the `herdr-veil` binary and `herdr-veil-askpass`. Runs **zero background daemons**. Secrets live only inside active `askpass` / `ask` invocations or the agent-managed `herdr-veil mcp` session process.
+- **Non-destructive**: User configuration files (`claude`, `codex`, `omp`, shell rc files, `herdr-keep`) are not modified automatically.
+
+## 2. UI Host Installation (`herdr-app` Machine)
+
+After user approval, run:
+
+```bash
+python3 scripts/install.py --from-source --start-service --yes
+```
+
+On Windows PowerShell:
+
+```powershell
+python scripts\install.py --from-source --start-service --yes
+```
+
+(Pass `--prebuilt-bin <path>` instead of `--from-source` when deploying a prebuilt release binary.)
+
+## 3. Remote Agent Hosts (`hc machine ls --json`)
+
+1. Inspect configured remote machines:
+   ```bash
+   hc machine ls --json
+   ```
+2. If any reachable remote machines exist, list them for the user and ask approval before installing remotely.
+3. On each approved remote machine, copy/build the binary and run `--agent-only` (no UI mod and no background service):
+   ```bash
+   python3 scripts/install.py --agent-only --from-source --yes
+   ```
+   Ensure `~/.local/bin` is in `PATH` on that host so `hc exec --on <machine> -- herdr-veil meta|deliver` resolves it.
+
+## 4. Verification
+
+1. Check watcher service status on the UI host:
+   ```bash
+   herdr-veil service status
+   ```
+2. Validate the UI mod (when `herdr-app` is installed):
+   ```bash
+   herdr-app check ~/.config/herdr-app/mods/herdr-veil
+   ```
+3. Configure your coding agent's MCP server (`herdr-veil mcp`) or use `herdr-veil ask` / `herdr-veil-askpass` using the snippets printed by `install.py` (see `agents/SKILL.md`).
+
+## 5. Uninstall
+
+To cleanly remove installed binaries, the UI mod, and the watcher service without touching user configs:
+
+```bash
+python3 scripts/uninstall.py --yes
+```

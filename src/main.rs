@@ -1,16 +1,17 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use herdr_veil::exec_wrap::{
-    ExecError, ExecSpec, InjectionTarget, RedactorConfig, parse_env_spec, parse_fd_spec,
-    parse_stdin_spec,
+    ExecError, ExecSpec, InjectionTarget, RedactorConfig, execute_with_secrets, parse_env_spec,
+    parse_fd_spec, parse_stdin_spec,
 };
-use herdr_veil::protocol::is_valid_ref_id;
+use herdr_veil::protocol::{FieldSpec, is_valid_ref_id};
 use herdr_veil::remote::DeliverMode;
 use herdr_veil::service::{ServiceAction, ServiceTarget};
-use herdr_veil::{askpass, mcp, protocol, remote, service, vault_mem, watch};
+use herdr_veil::vault_mem::parse_field_spec;
+use herdr_veil::{askpass, ipc, mcp, protocol, remote, service, vault_mem, watch};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -30,11 +31,8 @@ enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         prompt: Vec<String>,
     },
-    /// Request an ephemeral secret ref via Herdr.app dialog
-    Ask {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
+    /// Request ephemeral secret(s) via Herdr.app and inject directly into a child command
+    Ask(AskArgs),
     /// Inject a one-time ref into a child process with output redaction
     Exec(ExecArgs),
     /// Run the MCP stdio server (session-scoped in-memory vault + request_secret)
@@ -111,11 +109,7 @@ struct DeliverArgs {
 }
 
 #[derive(Debug, Args, PartialEq, Eq)]
-struct ExecArgs {
-    /// One-time secret reference handle (`ref_<hex>`)
-    #[arg(long = "ref", value_name = "REF_ID")]
-    ref_id: String,
-
+struct InjectionFlags {
     /// Inject secret into child environment (`FIELD=VAR` or `VAR`)
     #[arg(long = "env", value_name = "FIELD=VAR|VAR")]
     env: Vec<String>,
@@ -139,40 +133,73 @@ struct ExecArgs {
     command: Vec<String>,
 }
 
-fn build_exec_spec(args: &ExecArgs) -> Result<ExecSpec, ExecError> {
-    let mut injections: Vec<InjectionTarget> =
-        Vec::with_capacity(args.env.len() + args.fd.len() + usize::from(args.stdin.is_some()));
+#[derive(Debug, Args, PartialEq, Eq)]
+struct ExecArgs {
+    /// One-time secret reference handle (`ref_<instance_id>_<32hex>`)
+    #[arg(long = "ref", value_name = "REF_ID")]
+    ref_id: String,
 
-    for spec in &args.env {
+    #[command(flatten)]
+    target: InjectionFlags,
+}
+
+#[derive(Debug, Args, PartialEq, Eq)]
+struct AskArgs {
+    /// Human-readable purpose displayed in the Herdr.app prompt dialog
+    #[arg(long, value_name = "TEXT")]
+    purpose: String,
+
+    /// Requested secret field (`NAME`, `NAME:masked`, or `NAME:plain`)
+    #[arg(long = "field", value_name = "NAME[:plain|masked]")]
+    fields: Vec<String>,
+
+    /// In-memory TTL metadata in seconds (1..=300)
+    #[arg(long, value_name = "SECS")]
+    ttl: Option<u64>,
+
+    /// Seconds to wait for the user to complete the dialog (1..=600)
+    #[arg(long, value_name = "SECS")]
+    timeout: Option<u64>,
+
+    #[command(flatten)]
+    target: InjectionFlags,
+}
+
+fn build_exec_spec(target: &InjectionFlags) -> Result<ExecSpec, ExecError> {
+    let mut injections: Vec<InjectionTarget> = Vec::with_capacity(
+        target.env.len() + target.fd.len() + usize::from(target.stdin.is_some()),
+    );
+
+    for spec in &target.env {
         injections.push(parse_env_spec(spec)?);
     }
-    if let Some(stdin_field) = &args.stdin {
+    if let Some(stdin_field) = &target.stdin {
         injections.push(parse_stdin_spec(Some(stdin_field.as_str()))?);
     }
-    for spec in &args.fd {
+    for spec in &target.fd {
         injections.push(parse_fd_spec(spec)?);
     }
 
     let spec = ExecSpec {
         injections,
-        command: args.command.clone(),
-        inherit_stdin: args.stdin.is_none(),
+        command: target.command.clone(),
+        inherit_stdin: target.stdin.is_none(),
         redactor_config: RedactorConfig::default(),
     };
     spec.validate()?;
     Ok(spec)
 }
 
-fn run_exec_cli(args: ExecArgs) -> ExitCode {
+async fn run_exec_cli(args: ExecArgs) -> ExitCode {
     if !is_valid_ref_id(&args.ref_id) {
         eprintln!(
-            "herdr-veil exec: invalid --ref '{}': expected ref_<32-hex>",
+            "herdr-veil exec: invalid --ref '{}': expected ref_<16-hex>_<32-hex>",
             args.ref_id
         );
         return ExitCode::from(2);
     }
 
-    let _spec = match build_exec_spec(&args) {
+    let spec = match build_exec_spec(&args.target) {
         Ok(spec) => spec,
         Err(err) => {
             eprintln!("herdr-veil exec: {err}");
@@ -180,10 +207,50 @@ fn run_exec_cli(args: ExecArgs) -> ExitCode {
         }
     };
 
-    eprintln!(
-        "herdr-veil exec: vault IPC client (HERDR_VEIL_IPC) is not connected yet (Phase 2/4)"
-    );
-    ExitCode::from(1)
+    let secrets = match ipc::take_from_vault_ipc(&args.ref_id, &spec.command).await {
+        Ok(secrets) => secrets,
+        Err(err) => {
+            eprintln!("herdr-veil exec: {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    match execute_with_secrets(&spec, secrets, tokio::io::stdout(), tokio::io::stderr()).await {
+        Ok(outcome) => {
+            if outcome.exit_code == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(u8::try_from(outcome.exit_code).unwrap_or(1))
+            }
+        }
+        Err(err) => {
+            eprintln!("herdr-veil exec: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+async fn run_ask_cli(args: AskArgs) -> ExitCode {
+    let spec = match build_exec_spec(&args.target) {
+        Ok(spec) => spec,
+        Err(err) => {
+            eprintln!("herdr-veil ask: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let mut fields: Vec<FieldSpec> = Vec::with_capacity(args.fields.len());
+    for raw in &args.fields {
+        match parse_field_spec(raw) {
+            Ok(field) => fields.push(field),
+            Err(err) => {
+                eprintln!("herdr-veil ask: {err}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    vault_mem::run_ask(args.purpose, fields, args.ttl, args.timeout, spec).await
 }
 
 fn run_with_tokio<F: std::future::Future<Output = ExitCode>>(fut: F) -> ExitCode {
@@ -199,13 +266,27 @@ fn run_with_tokio<F: std::future::Future<Output = ExitCode>>(fut: F) -> ExitCode
     }
 }
 
+fn is_askpass_multicall(arg0: &std::ffi::OsStr) -> bool {
+    Path::new(arg0)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| stem == "herdr-veil-askpass")
+}
+
 fn main() -> ExitCode {
+    if let Some(arg0) = std::env::args_os().next()
+        && is_askpass_multicall(&arg0)
+    {
+        let prompt: Vec<String> = std::env::args().skip(1).collect();
+        return run_with_tokio(askpass::run_askpass(prompt));
+    }
+
     let cli = Cli::parse();
     match cli.command {
         Commands::Askpass { prompt } => run_with_tokio(askpass::run_askpass(prompt)),
-        Commands::Ask { args } => vault_mem::run_ask_stub(args.into_iter()),
-        Commands::Exec(args) => run_exec_cli(args),
-        Commands::Mcp => mcp::run_stub(),
+        Commands::Ask(args) => run_with_tokio(run_ask_cli(args)),
+        Commands::Exec(args) => run_with_tokio(run_exec_cli(args)),
+        Commands::Mcp => run_with_tokio(mcp::run_mcp()),
         Commands::Watch => run_with_tokio(watch::run_watch()),
         Commands::Deliver(args) => {
             let mode = if args.cancel {
@@ -234,6 +315,8 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
+    const SAMPLE_REF: &str = "ref_0123456789abcdef_0123456789abcdef0123456789abcdef";
+
     fn parse_exec(argv: &[&str]) -> Result<ExecArgs, clap::Error> {
         let cli = Cli::try_parse_from(argv)?;
         match cli.command {
@@ -248,7 +331,7 @@ mod tests {
             "herdr-veil",
             "exec",
             "--ref",
-            "ref_0123456789abcdef0123456789abcdef",
+            SAMPLE_REF,
             "--env",
             "token=API_TOKEN",
             "--",
@@ -258,7 +341,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(
-            with_dash.command,
+            with_dash.target.command,
             vec!["curl", "-H", "Accept: application/json"]
         );
 
@@ -266,17 +349,17 @@ mod tests {
             "herdr-veil",
             "exec",
             "--ref",
-            "ref_0123456789abcdef0123456789abcdef",
+            SAMPLE_REF,
             "--stdin",
             "sudo",
             "-S",
             "id",
         ])
         .unwrap();
-        assert_eq!(without_dash.stdin.as_deref(), Some(""));
-        assert_eq!(without_dash.command, vec!["sudo", "-S", "id"]);
+        assert_eq!(without_dash.target.stdin.as_deref(), Some(""));
+        assert_eq!(without_dash.target.command, vec!["sudo", "-S", "id"]);
 
-        let spec = build_exec_spec(&without_dash).unwrap();
+        let spec = build_exec_spec(&without_dash.target).unwrap();
         assert!(!spec.inherit_stdin);
         assert_eq!(
             spec.injections,
@@ -290,7 +373,7 @@ mod tests {
             "herdr-veil",
             "exec",
             "--ref",
-            "ref_0123456789abcdef0123456789abcdef",
+            SAMPLE_REF,
             "--stdin=passphrase",
             "--fd",
             "3:key",
@@ -301,7 +384,7 @@ mod tests {
             "--batch",
         ])
         .unwrap();
-        let spec = build_exec_spec(&args).unwrap();
+        let spec = build_exec_spec(&args.target).unwrap();
         assert_eq!(
             spec.injections,
             vec![
@@ -324,20 +407,20 @@ mod tests {
                 "herdr-veil",
                 "exec",
                 "--ref",
-                "ref_0123456789abcdef0123456789abcdef",
+                SAMPLE_REF,
                 "--fd",
                 bad_fd,
                 "true",
             ])
             .unwrap();
-            assert!(build_exec_spec(&args).is_err(), "fd={bad_fd}");
+            assert!(build_exec_spec(&args.target).is_err(), "fd={bad_fd}");
         }
 
         let dup_args = parse_exec(&[
             "herdr-veil",
             "exec",
             "--ref",
-            "ref_0123456789abcdef0123456789abcdef",
+            SAMPLE_REF,
             "--fd",
             "3",
             "--fd",
@@ -345,7 +428,7 @@ mod tests {
             "true",
         ])
         .unwrap();
-        assert!(build_exec_spec(&dup_args).is_err());
+        assert!(build_exec_spec(&dup_args.target).is_err());
     }
 
     #[test]
@@ -387,9 +470,47 @@ mod tests {
     }
 
     #[test]
-    fn parses_service_and_watch_cli_arguments() {
+    fn parses_service_watch_mcp_and_ask_cli_arguments() {
         let watch_cli = Cli::try_parse_from(["herdr-veil", "watch"]).unwrap();
         assert!(matches!(watch_cli.command, Commands::Watch));
+
+        let mcp_cli = Cli::try_parse_from(["herdr-veil", "mcp"]).unwrap();
+        assert!(matches!(mcp_cli.command, Commands::Mcp));
+
+        let ask_cli = Cli::try_parse_from([
+            "herdr-veil",
+            "ask",
+            "--purpose",
+            "Run authenticated API call",
+            "--field",
+            "user:plain",
+            "--field",
+            "token:masked",
+            "--ttl",
+            "45",
+            "--timeout",
+            "120",
+            "--env",
+            "token=API_TOKEN",
+            "--",
+            "curl",
+            "-fsS",
+            "https://example.com",
+        ])
+        .unwrap();
+        match ask_cli.command {
+            Commands::Ask(args) => {
+                assert_eq!(args.purpose, "Run authenticated API call");
+                assert_eq!(args.fields, vec!["user:plain", "token:masked"]);
+                assert_eq!(args.ttl, Some(45));
+                assert_eq!(args.timeout, Some(120));
+                assert_eq!(
+                    args.target.command,
+                    vec!["curl", "-fsS", "https://example.com"]
+                );
+            }
+            other => panic!("expected ask, got {other:?}"),
+        }
 
         let svc_cli = Cli::try_parse_from([
             "herdr-veil",
@@ -425,5 +546,17 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn detects_askpass_multicall_argv0() {
+        use std::ffi::OsStr;
+        assert!(is_askpass_multicall(OsStr::new(
+            "/usr/local/bin/herdr-veil-askpass"
+        )));
+        assert!(is_askpass_multicall(OsStr::new("herdr-veil-askpass.exe")));
+        assert!(!is_askpass_multicall(OsStr::new(
+            "/usr/local/bin/herdr-veil"
+        )));
     }
 }

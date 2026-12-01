@@ -1,15 +1,17 @@
-//! `SUDO_ASKPASS`, `SSH_ASKPASS`, and `GIT_ASKPASS` entrypoint.
+//! `SUDO_ASKPASS`, `SSH_ASKPASS`, `GIT_ASKPASS`, and shared dialog request lifecycle.
 
+use std::future::Future;
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::ipc::{self, RequestListener};
-use crate::protocol::{DeliverMessage, FieldSpec, RequestMetadata, generate_req_id};
-use crate::remote::{HcClient, VEIL_REQUEST_LABEL};
+use crate::ipc::{self, IpcError, RequestListener};
+use crate::protocol::{DeliverMessage, FieldSpec, ProtocolError, RequestMetadata, generate_req_id};
+use crate::remote::{HcClient, RemoteError, VEIL_REQUEST_LABEL};
 
 /// Default timeout in seconds for an `askpass` prompt.
 pub const DEFAULT_ASKPASS_TIMEOUT_SECS: u64 = 300;
@@ -17,6 +19,26 @@ pub const DEFAULT_ASKPASS_TIMEOUT_SECS: u64 = 300;
 pub const MAX_ASKPASS_TIMEOUT_SECS: u64 = 600;
 /// Environment variable overriding the `askpass` timeout in seconds.
 pub const ASKPASS_TIMEOUT_ENV: &str = "HERDR_VEIL_ASKPASS_TIMEOUT_SECS";
+
+/// Errors produced while requesting a secret via the Herdr.app dialog.
+#[derive(Debug, Error)]
+pub enum DialogError {
+    #[error("HC_TERMINAL_ID is not set")]
+    MissingTerminalId,
+    #[error(transparent)]
+    Protocol(#[from] ProtocolError),
+    #[error(transparent)]
+    Ipc(#[from] IpcError),
+    #[error(transparent)]
+    Remote(#[from] RemoteError),
+}
+
+/// Outcome of waiting on a per-request dialog delivery.
+pub enum DialogRequestOutcome {
+    Message(DeliverMessage),
+    TimedOut,
+    Interrupted,
+}
 
 /// Context extracted from the askpass invocation (prompt text + parent command hint).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,7 +187,8 @@ impl Drop for RequestCleanupGuard {
     }
 }
 
-async fn wait_for_termination_signal() {
+/// Waits for `SIGINT` or `SIGTERM` (Ctrl-C on Windows).
+pub async fn wait_for_termination_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
@@ -202,6 +225,68 @@ fn current_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Shared dialog request lifecycle used by `askpass`, `mcp`, and standalone `ask`.
+///
+/// Binds local IPC and writes non-secret metadata before setting `veil.req=<req_id>`,
+/// and guarantees metadata + label cleanup via [`RequestCleanupGuard`].
+#[allow(clippy::too_many_arguments)]
+pub async fn request_dialog_delivery<F>(
+    runtime_dir: &Path,
+    hc: &HcClient,
+    terminal: &str,
+    purpose: String,
+    fields: Vec<FieldSpec>,
+    bind_command: Option<Vec<String>>,
+    ttl_secs: u64,
+    timeout: Duration,
+    shutdown: F,
+) -> Result<DialogRequestOutcome, DialogError>
+where
+    F: Future<Output = ()>,
+{
+    let req_id = generate_req_id()?;
+    let mut listener = RequestListener::bind(runtime_dir, &req_id)?;
+
+    let expires_at_ms =
+        current_unix_ms().saturating_add(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX));
+    let meta = RequestMetadata {
+        req_id: req_id.clone(),
+        machine: None,
+        terminal: Some(terminal.to_owned()),
+        purpose,
+        fields,
+        bind_command,
+        ttl_secs,
+        expires_at_ms,
+    };
+
+    let mut guard = RequestCleanupGuard::new(
+        runtime_dir.to_path_buf(),
+        req_id.clone(),
+        terminal.to_owned(),
+        hc.clone(),
+    );
+
+    ipc::write_metadata(runtime_dir, &meta)?;
+    hc.set_label(terminal, VEIL_REQUEST_LABEL, &req_id).await?;
+    guard.mark_label_set();
+
+    let delivery_result = tokio::select! {
+        res = listener.accept_delivery(timeout) => Some(res),
+        _ = shutdown => None,
+    };
+
+    guard.cleanup().await;
+    drop(listener);
+
+    match delivery_result {
+        None => Ok(DialogRequestOutcome::Interrupted),
+        Some(Ok(msg)) => Ok(DialogRequestOutcome::Message(msg)),
+        Some(Err(IpcError::Timeout)) => Ok(DialogRequestOutcome::TimedOut),
+        Some(Err(err)) => Err(err.into()),
+    }
+}
+
 /// Executes the `herdr-veil askpass` lifecycle and writes the secret once to `stdout` on success.
 pub async fn run_askpass(prompt_args: Vec<String>) -> ExitCode {
     let Some(terminal) = HcClient::current_terminal_id() else {
@@ -211,13 +296,6 @@ pub async fn run_askpass(prompt_args: Vec<String>) -> ExitCode {
 
     let ctx = extract_askpass_context(&prompt_args);
     let timeout = askpass_timeout();
-    let req_id = match generate_req_id() {
-        Ok(id) => id,
-        Err(err) => {
-            eprintln!("herdr-veil askpass: {err}");
-            return ExitCode::from(1);
-        }
-    };
     let runtime_dir = match ipc::runtime_dir() {
         Ok(dir) => dir,
         Err(err) => {
@@ -225,66 +303,31 @@ pub async fn run_askpass(prompt_args: Vec<String>) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    let hc = HcClient::from_env();
 
-    // Bind local IPC and write non-secret metadata BEFORE announcing the label.
-    let mut listener = match RequestListener::bind(&runtime_dir, &req_id) {
-        Ok(listener) => listener,
+    let outcome = match request_dialog_delivery(
+        &runtime_dir,
+        &hc,
+        &terminal,
+        build_purpose(&ctx),
+        vec![FieldSpec::secret("password", &ctx.prompt)],
+        None,
+        timeout.as_secs(),
+        timeout,
+        wait_for_termination_signal(),
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
         Err(err) => {
-            eprintln!("herdr-veil askpass: failed to bind IPC: {err}");
+            eprintln!("herdr-veil askpass: {err}");
             return ExitCode::from(1);
         }
     };
 
-    let expires_at_ms =
-        current_unix_ms().saturating_add(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX));
-    let meta = RequestMetadata {
-        req_id: req_id.clone(),
-        machine: None,
-        terminal: Some(terminal.clone()),
-        purpose: build_purpose(&ctx),
-        fields: vec![FieldSpec::secret("password", &ctx.prompt)],
-        bind_command: None,
-        ttl_secs: timeout.as_secs(),
-        expires_at_ms,
-    };
-
-    let hc = HcClient::from_env();
-    let mut guard = RequestCleanupGuard::new(
-        runtime_dir.clone(),
-        req_id.clone(),
-        terminal.clone(),
-        hc.clone(),
-    );
-
-    if let Err(err) = ipc::write_metadata(&runtime_dir, &meta) {
-        eprintln!("herdr-veil askpass: failed to write metadata: {err}");
-        guard.cleanup().await;
-        return ExitCode::from(1);
-    }
-
-    if let Err(err) = hc.set_label(&terminal, VEIL_REQUEST_LABEL, &req_id).await {
-        eprintln!("herdr-veil askpass: {err}");
-        guard.cleanup().await;
-        return ExitCode::from(1);
-    }
-    guard.mark_label_set();
-
-    let delivery_result = tokio::select! {
-        res = listener.accept_delivery(timeout) => Some(res),
-        _ = wait_for_termination_signal() => None,
-    };
-
-    guard.cleanup().await;
-    drop(listener);
-
-    let Some(res) = delivery_result else {
-        return ExitCode::from(1);
-    };
-
-    let msg = match res {
-        Ok(msg) => msg,
-        Err(err) => {
-            eprintln!("herdr-veil askpass: {err}");
+    let msg = match outcome {
+        DialogRequestOutcome::Message(msg) => msg,
+        DialogRequestOutcome::TimedOut | DialogRequestOutcome::Interrupted => {
             return ExitCode::from(1);
         }
     };

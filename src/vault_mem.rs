@@ -13,7 +13,10 @@ use thiserror::Error;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::protocol::{ProtocolError, SecretBundle, VaultErrorCode, generate_ref_id};
+use crate::protocol::{
+    ProtocolError, SecretBundle, VaultErrorCode, generate_ref_id, generate_scoped_ref_id,
+    is_valid_instance_id,
+};
 
 /// Minimum allowed TTL in seconds for an unused in-memory `ref_id`.
 pub const MIN_TTL_SECS: u64 = 1;
@@ -111,6 +114,7 @@ impl fmt::Debug for EphemeralEntry {
 /// In-memory map of `ref_id` -> `EphemeralEntry`.
 #[derive(Default)]
 pub struct MemoryVault {
+    instance_id: Option<String>,
     entries: std::collections::BTreeMap<String, EphemeralEntry>,
 }
 
@@ -118,6 +122,7 @@ impl fmt::Debug for MemoryVault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let keys: Vec<&str> = self.entries.keys().map(String::as_str).collect();
         f.debug_struct("MemoryVault")
+            .field("instance_id", &self.instance_id)
             .field("entries_count", &self.entries.len())
             .field("ref_ids", &keys)
             .finish()
@@ -128,6 +133,25 @@ impl MemoryVault {
     /// Creates an empty vault.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates an empty vault scoped to `instance_id` so issued `ref_id`s carry it.
+    pub fn with_instance_id(instance_id: impl Into<String>) -> Result<Self, VaultError> {
+        let instance_id = instance_id.into();
+        if !is_valid_instance_id(&instance_id) {
+            return Err(VaultError::IdGenerationFailed(ProtocolError::InvalidRefId));
+        }
+        Ok(Self {
+            instance_id: Some(instance_id),
+            entries: std::collections::BTreeMap::new(),
+        })
+    }
+
+    fn next_ref_id(&self) -> Result<String, VaultError> {
+        match &self.instance_id {
+            Some(inst) => Ok(generate_scoped_ref_id(inst)?),
+            None => Ok(generate_ref_id()?),
+        }
     }
 
     /// Inserts a secret bundle under `ref_id` using the current instant.
@@ -193,9 +217,9 @@ impl MemoryVault {
             return Err(VaultError::EmptyFields);
         }
         let ttl = effective_ttl(requested_ttl_secs)?;
-        let mut ref_id = generate_ref_id()?;
+        let mut ref_id = self.next_ref_id()?;
         while self.entries.contains_key(&ref_id) {
-            ref_id = generate_ref_id()?;
+            ref_id = self.next_ref_id()?;
         }
         let applied_ttl = self.insert_at(ref_id.clone(), fields, bind_command, ttl, now)?;
         Ok((ref_id, applied_ttl))
@@ -299,6 +323,13 @@ impl SharedMemoryVault {
         Self::default()
     }
 
+    /// Creates an empty shared vault scoped to `instance_id`.
+    pub fn with_instance_id(instance_id: impl Into<String>) -> Result<Self, VaultError> {
+        Ok(Self {
+            inner: Arc::new(Mutex::new(MemoryVault::with_instance_id(instance_id)?)),
+        })
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, MemoryVault> {
         self.inner
             .lock()
@@ -329,6 +360,11 @@ impl SharedMemoryVault {
     /// Sweeps expired entries and returns the number removed.
     pub fn sweep_expired(&self) -> usize {
         self.lock().sweep_expired()
+    }
+
+    /// Immediately removes and zeroizes all stored entries.
+    pub fn clear(&self) {
+        self.lock().clear();
     }
 
     /// Returns the number of entries currently in the vault.
@@ -362,8 +398,146 @@ impl SharedMemoryVault {
     }
 }
 
+/// Parses `--field NAME[:plain|masked]` into a [`crate::protocol::FieldSpec`].
+pub fn parse_field_spec(raw: &str) -> Result<crate::protocol::FieldSpec, String> {
+    let (name_part, masked) = match raw.split_once(':') {
+        Some((name, "plain")) => (name, false),
+        Some((name, "masked")) => (name, true),
+        Some((_name, mode)) => {
+            return Err(format!(
+                "invalid field mode '{mode}' in '{raw}': expected 'plain' or 'masked'"
+            ));
+        }
+        None => (raw, true),
+    };
+    let name = name_part.trim();
+    if name.is_empty() {
+        return Err(format!("field name must not be empty in '{raw}'"));
+    }
+    Ok(crate::protocol::FieldSpec {
+        name: name.to_owned(),
+        label: name.to_owned(),
+        masked,
+    })
+}
+
+/// Runs standalone `herdr-veil ask` (single-process dialog -> child exec -> zeroize).
+pub async fn run_ask(
+    purpose: String,
+    fields: Vec<crate::protocol::FieldSpec>,
+    ttl_secs: Option<u64>,
+    timeout_secs: Option<u64>,
+    spec: crate::exec_wrap::ExecSpec,
+) -> ExitCode {
+    use crate::askpass::{
+        DialogRequestOutcome, request_dialog_delivery, wait_for_termination_signal,
+    };
+    use crate::exec_wrap::execute_with_secrets;
+    use crate::ipc;
+    use crate::protocol::DeliverMessage;
+    use crate::remote::HcClient;
+
+    if let Err(err) = spec.validate() {
+        eprintln!("herdr-veil ask: {err}");
+        return ExitCode::from(2);
+    }
+
+    let purpose_trimmed = purpose.trim().to_owned();
+    if purpose_trimmed.is_empty() {
+        eprintln!("herdr-veil ask: --purpose must not be empty");
+        return ExitCode::from(2);
+    }
+
+    let ttl = match effective_ttl(ttl_secs) {
+        Ok(ttl) => ttl,
+        Err(err) => {
+            eprintln!("herdr-veil ask: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let timeout_secs = match timeout_secs {
+        None => 300,
+        Some(0) => {
+            eprintln!("herdr-veil ask: --timeout must be at least 1 second");
+            return ExitCode::from(2);
+        }
+        Some(s) => s.min(600),
+    };
+
+    let effective_fields = if fields.is_empty() {
+        vec![crate::protocol::FieldSpec::secret("secret", "Secret")]
+    } else {
+        let mut seen = std::collections::HashSet::new();
+        for f in &fields {
+            if !seen.insert(f.name.as_str()) {
+                eprintln!("herdr-veil ask: duplicate --field '{}'", f.name);
+                return ExitCode::from(2);
+            }
+        }
+        fields
+    };
+
+    let Some(terminal) = HcClient::current_terminal_id() else {
+        eprintln!("herdr-veil ask: HC_TERMINAL_ID is not set");
+        return ExitCode::from(1);
+    };
+
+    let runtime_dir = match ipc::runtime_dir() {
+        Ok(dir) => dir,
+        Err(err) => {
+            eprintln!("herdr-veil ask: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let hc = HcClient::from_env();
+
+    let outcome = match request_dialog_delivery(
+        &runtime_dir,
+        &hc,
+        &terminal,
+        purpose_trimmed,
+        effective_fields,
+        Some(spec.command.clone()),
+        ttl.as_secs(),
+        Duration::from_secs(timeout_secs),
+        wait_for_termination_signal(),
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            eprintln!("herdr-veil ask: {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let fields_map = match outcome {
+        DialogRequestOutcome::Message(DeliverMessage::Submit { fields, .. }) => fields,
+        DialogRequestOutcome::Message(DeliverMessage::Cancel { .. })
+        | DialogRequestOutcome::Message(DeliverMessage::Timeout { .. })
+        | DialogRequestOutcome::TimedOut
+        | DialogRequestOutcome::Interrupted => return ExitCode::from(1),
+    };
+
+    let bundle = SecretBundle::from_utf8_map(fields_map);
+    match execute_with_secrets(&spec, bundle, tokio::io::stdout(), tokio::io::stderr()).await {
+        Ok(outcome) => {
+            if outcome.exit_code == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(u8::try_from(outcome.exit_code).unwrap_or(1))
+            }
+        }
+        Err(err) => {
+            eprintln!("herdr-veil ask: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 pub fn run_ask_stub(_args: impl Iterator<Item = String>) -> ExitCode {
-    eprintln!("herdr-veil ask: not implemented yet (skeleton)");
+    eprintln!("herdr-veil ask: use CLI ask subcommand");
     ExitCode::from(1)
 }
 
@@ -376,6 +550,24 @@ mod tests {
         let mut bundle = SecretBundle::new();
         bundle.insert("token", secret.to_vec());
         bundle
+    }
+
+    #[test]
+    fn scoped_vault_embeds_instance_id_and_clear_zeroizes_entries() {
+        use crate::protocol::parse_ref_id_instance;
+
+        let vault = SharedMemoryVault::with_instance_id("0123456789abcdef").unwrap();
+        let (ref_id, _) = vault
+            .insert_generated(sample_bundle(b"scoped-secret"), None, Some(30))
+            .unwrap();
+        assert_eq!(parse_ref_id_instance(&ref_id), Some("0123456789abcdef"));
+        assert_eq!(vault.len(), 1);
+        vault.clear();
+        assert!(vault.is_empty());
+        assert!(matches!(
+            vault.take(&ref_id, &[]),
+            Err(VaultError::MissingOrConsumed)
+        ));
     }
 
     #[test]

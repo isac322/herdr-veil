@@ -15,8 +15,10 @@ use zeroize::{Zeroize, Zeroizing};
 pub const REQ_ID_PREFIX: &str = "req_";
 /// Prefix for single-use secret reference handles.
 pub const REF_ID_PREFIX: &str = "ref_";
-/// Number of random bytes in `req_id` and `ref_id` (128-bit).
+/// Number of random bytes in `req_id` and the random suffix of `ref_id` (128-bit).
 pub const ID_RANDOM_BYTES: usize = 16;
+/// Number of random bytes in an MCP session `instance_id` (64-bit, 16 hex chars).
+pub const INSTANCE_ID_BYTES: usize = 8;
 /// Number of random bytes in per-request Bearer tokens (256-bit).
 pub const BEARER_TOKEN_BYTES: usize = 32;
 
@@ -58,10 +60,31 @@ pub fn generate_req_id() -> Result<String, ProtocolError> {
     Ok(std::mem::take(&mut *id))
 }
 
-/// Generates a new 128-bit random secret reference handle prefixed with `ref_`.
-pub fn generate_ref_id() -> Result<String, ProtocolError> {
-    let mut id = fill_random_hex(ID_RANDOM_BYTES, REF_ID_PREFIX)?;
+/// Generates a 64-bit random MCP session instance identifier (16 lowercase hex chars).
+pub fn generate_instance_id() -> Result<String, ProtocolError> {
+    let mut id = fill_random_hex(INSTANCE_ID_BYTES, "")?;
     Ok(std::mem::take(&mut *id))
+}
+
+/// Validates that `instance_id` is exactly 16 lowercase ASCII hex characters.
+pub fn is_valid_instance_id(instance_id: &str) -> bool {
+    is_lowercase_hex(instance_id, INSTANCE_ID_BYTES * 2)
+}
+
+/// Generates a scoped 128-bit random secret reference handle (`ref_<instance_id>_<32hex>`).
+pub fn generate_scoped_ref_id(instance_id: &str) -> Result<String, ProtocolError> {
+    if !is_valid_instance_id(instance_id) {
+        return Err(ProtocolError::InvalidRefId);
+    }
+    let prefix = format!("{REF_ID_PREFIX}{instance_id}_");
+    let mut id = fill_random_hex(ID_RANDOM_BYTES, &prefix)?;
+    Ok(std::mem::take(&mut *id))
+}
+
+/// Generates a new random secret reference handle (`ref_<16hex>_<32hex>`).
+pub fn generate_ref_id() -> Result<String, ProtocolError> {
+    let instance_id = generate_instance_id()?;
+    generate_scoped_ref_id(&instance_id)
 }
 
 /// Generates a 256-bit random Bearer token for the on-demand loopback HTTP bridge.
@@ -69,11 +92,18 @@ pub fn generate_bearer_token() -> Result<Zeroizing<String>, ProtocolError> {
     fill_random_hex(BEARER_TOKEN_BYTES, "")
 }
 
+fn is_lowercase_hex(value: &str, hex_len: usize) -> bool {
+    value.len() == hex_len
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn is_valid_prefixed_hex(value: &str, prefix: &str, hex_len: usize) -> bool {
     let Some(rest) = value.strip_prefix(prefix) else {
         return false;
     };
-    rest.len() == hex_len && rest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    is_lowercase_hex(rest, hex_len)
 }
 
 /// Validates that `req_id` matches `req_` followed by 32 lowercase ASCII hex characters.
@@ -81,9 +111,20 @@ pub fn is_valid_req_id(req_id: &str) -> bool {
     is_valid_prefixed_hex(req_id, REQ_ID_PREFIX, ID_RANDOM_BYTES * 2)
 }
 
-/// Validates that `ref_id` matches `ref_` followed by 32 lowercase ASCII hex characters.
+/// Extracts the 16-hex-char `<instance_id>` from a valid `ref_<instance_id>_<32hex>` handle.
+pub fn parse_ref_id_instance(ref_id: &str) -> Option<&str> {
+    let rest = ref_id.strip_prefix(REF_ID_PREFIX)?;
+    let (instance_id, random_suffix) = rest.split_once('_')?;
+    if is_valid_instance_id(instance_id) && is_lowercase_hex(random_suffix, ID_RANDOM_BYTES * 2) {
+        Some(instance_id)
+    } else {
+        None
+    }
+}
+
+/// Validates that `ref_id` matches `ref_<16hex>_<32hex>`.
 pub fn is_valid_ref_id(ref_id: &str) -> bool {
-    is_valid_prefixed_hex(ref_id, REF_ID_PREFIX, ID_RANDOM_BYTES * 2)
+    parse_ref_id_instance(ref_id).is_some()
 }
 
 const fn default_masked() -> bool {
@@ -518,7 +559,8 @@ mod tests {
 
             assert!(is_valid_ref_id(&ref_id));
             assert!(!is_valid_req_id(&ref_id));
-            assert_eq!(ref_id.len(), 4 + 32);
+            assert_eq!(ref_id.len(), 4 + 16 + 1 + 32);
+            assert!(parse_ref_id_instance(&ref_id).is_some_and(is_valid_instance_id));
 
             assert_eq!(token.len(), 64);
             assert!(
@@ -540,7 +582,14 @@ mod tests {
         assert!(!is_valid_req_id("req_0123456789ABCDEF0123456789ABCDEF"));
         assert!(!is_valid_req_id("req_0123456789abcdef"));
         assert!(!is_valid_ref_id("ref_0123456789abcdef0123456789abcdeg"));
-        assert!(!is_valid_ref_id("../ref_0123456789abcdef0123456789abcdef"));
+        assert!(!is_valid_ref_id("ref_0123456789abcdef0123456789abcdef"));
+        assert!(!is_valid_ref_id(
+            "../ref_0123456789abcdef_0123456789abcdef0123456789abcdef"
+        ));
+        assert_eq!(
+            parse_ref_id_instance("ref_0123456789abcdef_fedcba9876543210fedcba9876543210"),
+            Some("0123456789abcdef")
+        );
     }
 
     #[test]
@@ -612,7 +661,7 @@ mod tests {
     #[test]
     fn outcomes_and_request_secret_results_roundtrip() {
         let result = RequestSecretResult::Ok {
-            ref_id: "ref_0123456789abcdef0123456789abcdef".into(),
+            ref_id: "ref_0123456789abcdef_0123456789abcdef0123456789abcdef".into(),
             expires_in_secs: 60,
             fields: vec!["password".into()],
             bound_command: Some(vec!["sudo".into(), "-S".into()]),
