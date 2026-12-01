@@ -8,3 +8,4 @@ pub mod protocol;
 pub mod remote;
 pub mod service;
 pub mod vault_mem;
+pub mod watch;

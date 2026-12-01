@@ -1,0 +1,1193 @@
+//! UI-host `hc events --json` watcher, queue, and on-demand loopback HTTP bridge.
+//!
+//! Normally `herdr-veil watch` blocks passively on `hc events --json` with zero
+//! open TCP ports. Only while a secret prompt is active does it bind an ephemeral
+//! `127.0.0.1:0` listener authenticated by a per-request 256-bit Bearer token.
+
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::fmt;
+use std::fs;
+use std::future::Future;
+use std::io;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::{ExitCode, Stdio};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::Deserialize;
+use thiserror::Error;
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::process::Command;
+use tokio::sync::mpsc;
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::ipc::{self, IpcError, MAX_IPC_MESSAGE_BYTES};
+use crate::protocol::{
+    CancelPayload, DeliverMessage, ProtocolError, RequestMetadata, UiHandoffDescriptor,
+    generate_bearer_token, is_valid_req_id,
+};
+use crate::remote::{
+    HcClient, RemoteError, TerminalAddress, VeilLabelTracker, VeilSignal, parse_hc_event_line,
+};
+
+/// Environment variable overriding the UI-host state directory holding `ui-request.json`.
+pub const STATE_DIR_ENV: &str = "HERDR_VEIL_STATE_DIR";
+
+/// Environment variable overriding the `herdr-app` CLI executable.
+pub const HERDR_APP_BIN_ENV: &str = "HERDR_VEIL_HERDR_APP_BIN";
+
+/// Environment variable overriding the `herdr-veil` binary path invoked on target hosts.
+pub const REMOTE_VEIL_BIN_ENV: &str = "HERDR_VEIL_REMOTE_BIN";
+
+/// Filename of the mode-`0600` UI-host handoff descriptor read by `mods/herdr-veil/main.js`.
+pub const UI_REQUEST_FILENAME: &str = "ui-request.json";
+
+const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+const MAX_RECENT_REQ_IDS: usize = 1024;
+const INITIAL_BACKOFF: Duration = Duration::from_millis(250);
+const MAX_BACKOFF: Duration = Duration::from_secs(15);
+
+/// Errors returned by the UI watcher and on-demand loopback HTTP bridge.
+#[derive(Debug, Error)]
+pub enum WatchError {
+    #[error("unable to determine UI state directory")]
+    StateDirUnavailable,
+    #[error("timed out waiting for UI dialog submission")]
+    Timeout,
+    #[error("watch cancelled by shutdown")]
+    Shutdown,
+    #[error("failed to spawn or run herdr-app: {0}")]
+    HerdrAppFailed(String),
+    #[error("invalid metadata returned for {0}: {1}")]
+    InvalidMetadata(String, String),
+    #[error("malformed HTTP request: {0}")]
+    InvalidHttp(String),
+    #[error(transparent)]
+    Protocol(#[from] ProtocolError),
+    #[error(transparent)]
+    Ipc(#[from] IpcError),
+    #[error(transparent)]
+    Remote(#[from] RemoteError),
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+}
+
+/// Constant-time equality comparison over byte slices.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff = a.len() ^ b.len();
+    for i in 0..max_len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(x ^ y);
+    }
+    diff == 0
+}
+
+/// Resolves the UI-host state directory where `ui-request.json` is written.
+pub fn ui_state_dir() -> Result<PathBuf, WatchError> {
+    if let Some(dir) = std::env::var_os(STATE_DIR_ENV)
+        && !dir.is_empty()
+    {
+        return Ok(PathBuf::from(dir));
+    }
+
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+        .ok_or(WatchError::StateDirUnavailable)?;
+
+    Ok(PathBuf::from(home)
+        .join(".local")
+        .join("state")
+        .join("herdr-veil"))
+}
+
+/// Writes the UI handoff descriptor atomically with `0600` permissions on Unix.
+pub fn write_handoff_descriptor(
+    state_dir: &Path,
+    descriptor: &UiHandoffDescriptor,
+) -> Result<PathBuf, WatchError> {
+    ipc::ensure_runtime_dir(state_dir)?;
+    let final_path = state_dir.join(UI_REQUEST_FILENAME);
+    let tmp_path = state_dir.join(format!("{UI_REQUEST_FILENAME}.tmp"));
+    let mut bytes = Zeroizing::new(serde_json::to_vec(descriptor).map_err(ProtocolError::from)?);
+
+    let write_res: Result<(), WatchError> = (|| {
+        use std::io::Write as _;
+
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(&bytes)?;
+        file.flush()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+        }
+        drop(file);
+        fs::rename(&tmp_path, &final_path)?;
+        Ok(())
+    })();
+
+    bytes.zeroize();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res?;
+    Ok(final_path)
+}
+
+/// RAII guard ensuring `ui-request.json` is removed when a dialog completes or aborts.
+pub struct HandoffFileGuard {
+    path: PathBuf,
+    removed: bool,
+}
+
+impl HandoffFileGuard {
+    /// Creates `ui-request.json` and returns a guard that removes it on drop.
+    pub fn create(state_dir: &Path, descriptor: &UiHandoffDescriptor) -> Result<Self, WatchError> {
+        let path = write_handoff_descriptor(state_dir, descriptor)?;
+        Ok(Self {
+            path,
+            removed: false,
+        })
+    }
+
+    /// Returns the path of the handoff descriptor file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Removes the handoff descriptor immediately (idempotent).
+    pub fn remove_now(&mut self) {
+        if self.removed {
+            return;
+        }
+        self.removed = true;
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+impl Drop for HandoffFileGuard {
+    fn drop(&mut self) {
+        self.remove_now();
+    }
+}
+
+/// Outcome produced by [`EphemeralHttpBridge`].
+#[derive(Clone, PartialEq, Eq)]
+pub enum BridgeResolution {
+    Submit {
+        fields: BTreeMap<String, Zeroizing<String>>,
+    },
+    Cancel {
+        reason: String,
+    },
+    Timeout,
+}
+
+impl fmt::Debug for BridgeResolution {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Submit { fields } => {
+                let names: Vec<&str> = fields.keys().map(String::as_str).collect();
+                f.debug_struct("Submit").field("fields", &names).finish()
+            }
+            Self::Cancel { reason } => f.debug_struct("Cancel").field("reason", reason).finish(),
+            Self::Timeout => f.write_str("Timeout"),
+        }
+    }
+}
+
+/// On-demand local `127.0.0.1:0` HTTP bridge authenticated by a per-request 256-bit Bearer token.
+pub struct EphemeralHttpBridge {
+    listener: TcpListener,
+    addr: SocketAddr,
+    req_id: String,
+    token: Zeroizing<String>,
+}
+
+impl EphemeralHttpBridge {
+    /// Binds a fresh loopback listener and generates a 256-bit Bearer token for `req_id`.
+    pub async fn bind(req_id: &str) -> Result<Self, WatchError> {
+        if !is_valid_req_id(req_id) {
+            return Err(WatchError::Ipc(IpcError::InvalidRequestId));
+        }
+        let token = generate_bearer_token()?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        Ok(Self {
+            listener,
+            addr,
+            req_id: req_id.to_owned(),
+            token,
+        })
+    }
+
+    /// Returns the base HTTP URL (`http://127.0.0.1:<port>`).
+    pub fn bridge_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.addr.port())
+    }
+
+    /// Returns the bound local socket address.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Returns the per-request Bearer token.
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// Serves requests until one valid single-use `/submit` or `/cancel` arrives,
+    /// `timeout` expires, or `shutdown` completes. Consumes `self` so the listener
+    /// closes and the Bearer token is zeroized immediately upon return.
+    pub async fn wait_for_resolution_with_shutdown<F>(
+        self,
+        timeout: Duration,
+        shutdown: F,
+    ) -> Result<BridgeResolution, WatchError>
+    where
+        F: Future<Output = ()>,
+    {
+        let deadline = tokio::time::Instant::now() + timeout;
+        tokio::pin!(shutdown);
+
+        loop {
+            let accept_res = tokio::select! {
+                _ = &mut shutdown => return Err(WatchError::Shutdown),
+                res = tokio::time::timeout_at(deadline, self.listener.accept()) => {
+                    match res {
+                        Ok(inner) => inner,
+                        Err(_) => return Ok(BridgeResolution::Timeout),
+                    }
+                }
+            };
+
+            let (stream, _peer) = match accept_res {
+                Ok(pair) => pair,
+                Err(_) => continue,
+            };
+
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let io_timeout = remaining.min(Duration::from_secs(5));
+            match tokio::time::timeout(
+                io_timeout,
+                handle_http_connection(stream, &self.req_id, &self.token),
+            )
+            .await
+            {
+                Ok(Ok(Some(resolution))) => return Ok(resolution),
+                Ok(Ok(None)) | Ok(Err(_)) | Err(_) => continue,
+            }
+        }
+    }
+
+    /// Waits up to `timeout` for a valid single-use submission or cancellation.
+    pub async fn wait_for_resolution(
+        self,
+        timeout: Duration,
+    ) -> Result<BridgeResolution, WatchError> {
+        self.wait_for_resolution_with_shutdown(timeout, std::future::pending())
+            .await
+    }
+}
+
+#[derive(Deserialize)]
+struct SubmitHttpPayload {
+    req_id: String,
+    fields: BTreeMap<String, Zeroizing<String>>,
+}
+
+async fn write_http_response(
+    stream: &mut TcpStream,
+    status_line: &str,
+    body: &str,
+) -> io::Result<()> {
+    let resp = format!(
+        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(resp.as_bytes()).await?;
+    stream.flush().await?;
+    let _ = stream.shutdown().await;
+    Ok(())
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+async fn read_chunked_body(
+    stream: &mut TcpStream,
+    initial: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, WatchError> {
+    let mut raw = Zeroizing::new(initial.to_vec());
+    let mut out = Zeroizing::new(Vec::new());
+    let mut pos = 0usize;
+    let mut scratch = Zeroizing::new([0u8; 4096]);
+
+    loop {
+        let line_end = loop {
+            if let Some(rel) = raw[pos..].windows(2).position(|w| w == b"\r\n") {
+                break pos + rel;
+            }
+            if raw.len() - pos > 1024 {
+                raw.zeroize();
+                out.zeroize();
+                return Err(WatchError::InvalidHttp("chunk header too long".into()));
+            }
+            let n = stream.read(&mut *scratch).await?;
+            if n == 0 {
+                raw.zeroize();
+                out.zeroize();
+                return Err(WatchError::InvalidHttp(
+                    "unexpected EOF in chunked body".into(),
+                ));
+            }
+            raw.extend_from_slice(&scratch[..n]);
+        };
+
+        let size_line = std::str::from_utf8(&raw[pos..line_end])
+            .map_err(|_| WatchError::InvalidHttp("non-UTF-8 chunk size".into()))?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| WatchError::InvalidHttp("invalid chunk size".into()))?;
+        pos = line_end + 2;
+
+        if chunk_len == 0 {
+            raw.zeroize();
+            scratch.zeroize();
+            return Ok(out);
+        }
+        if out.len().saturating_add(chunk_len) > MAX_IPC_MESSAGE_BYTES {
+            raw.zeroize();
+            out.zeroize();
+            scratch.zeroize();
+            return Err(WatchError::Ipc(IpcError::PayloadTooLarge));
+        }
+
+        while raw.len() < pos + chunk_len + 2 {
+            let n = stream.read(&mut *scratch).await?;
+            if n == 0 {
+                raw.zeroize();
+                out.zeroize();
+                scratch.zeroize();
+                return Err(WatchError::InvalidHttp(
+                    "unexpected EOF in chunk data".into(),
+                ));
+            }
+            raw.extend_from_slice(&scratch[..n]);
+        }
+
+        out.extend_from_slice(&raw[pos..pos + chunk_len]);
+        if &raw[pos + chunk_len..pos + chunk_len + 2] != b"\r\n" {
+            raw.zeroize();
+            out.zeroize();
+            scratch.zeroize();
+            return Err(WatchError::InvalidHttp("missing CRLF after chunk".into()));
+        }
+        pos += chunk_len + 2;
+    }
+}
+
+async fn handle_http_connection(
+    mut stream: TcpStream,
+    expected_req_id: &str,
+    expected_token: &str,
+) -> Result<Option<BridgeResolution>, WatchError> {
+    let mut buf = Zeroizing::new(Vec::with_capacity(2048));
+    let mut chunk = Zeroizing::new([0u8; 2048]);
+    let header_end = loop {
+        if let Some(idx) = find_header_end(&buf) {
+            break idx;
+        }
+        if buf.len() >= MAX_HTTP_HEADER_BYTES {
+            buf.zeroize();
+            let _ = write_http_response(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                r#"{"error":"headers too large"}"#,
+            )
+            .await;
+            return Ok(None);
+        }
+        let n = stream.read(&mut *chunk).await?;
+        if n == 0 {
+            buf.zeroize();
+            return Ok(None);
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+    chunk.zeroize();
+
+    let header_bytes = &buf[..header_end];
+    let header_str = match std::str::from_utf8(header_bytes) {
+        Ok(s) => s,
+        Err(_) => {
+            buf.zeroize();
+            let _ =
+                write_http_response(&mut stream, "400 Bad Request", r#"{"error":"bad headers"}"#)
+                    .await;
+            return Ok(None);
+        }
+    };
+
+    let mut lines = header_str.split("\r\n");
+    let request_line = lines.next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let raw_target = parts.next().unwrap_or("");
+    let path = raw_target.split('?').next().unwrap_or(raw_target);
+
+    if method != "POST" {
+        buf.zeroize();
+        let _ = write_http_response(
+            &mut stream,
+            "405 Method Not Allowed",
+            r#"{"error":"method not allowed"}"#,
+        )
+        .await;
+        return Ok(None);
+    }
+
+    if path != "/submit" && path != "/cancel" {
+        buf.zeroize();
+        let _ = write_http_response(&mut stream, "404 Not Found", r#"{"error":"not found"}"#).await;
+        return Ok(None);
+    }
+    let is_submit = path == "/submit";
+
+    let mut auth_header: Option<Zeroizing<String>> = None;
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    let mut expect_continue = false;
+
+    for line in lines {
+        if let Some((name, val)) = line.split_once(':') {
+            let name_lc = name.trim().to_ascii_lowercase();
+            let val_trimmed = val.trim();
+            match name_lc.as_str() {
+                "authorization" => {
+                    auth_header = Some(Zeroizing::new(val_trimmed.to_owned()));
+                }
+                "content-length" => {
+                    if let Ok(len) = val_trimmed.parse::<usize>() {
+                        content_length = Some(len);
+                    } else {
+                        buf.zeroize();
+                        let _ = write_http_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            r#"{"error":"invalid content-length"}"#,
+                        )
+                        .await;
+                        return Ok(None);
+                    }
+                }
+                "transfer-encoding" if val_trimmed.to_ascii_lowercase().contains("chunked") => {
+                    is_chunked = true;
+                }
+                "expect" if val_trimmed.eq_ignore_ascii_case("100-continue") => {
+                    expect_continue = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let authorized = auth_header
+        .as_ref()
+        .and_then(|hdr| {
+            let (scheme, tok) = hdr.split_once(' ')?;
+            if scheme.eq_ignore_ascii_case("bearer") {
+                Some(constant_time_eq(
+                    tok.trim().as_bytes(),
+                    expected_token.as_bytes(),
+                ))
+            } else {
+                None
+            }
+        })
+        .unwrap_or(false);
+    drop(auth_header);
+
+    if !authorized {
+        buf.zeroize();
+        let _ = write_http_response(
+            &mut stream,
+            "401 Unauthorized",
+            r#"{"error":"unauthorized"}"#,
+        )
+        .await;
+        return Ok(None);
+    }
+
+    if let Some(len) = content_length
+        && len > MAX_IPC_MESSAGE_BYTES
+    {
+        buf.zeroize();
+        let _ = write_http_response(
+            &mut stream,
+            "413 Payload Too Large",
+            r#"{"error":"payload too large"}"#,
+        )
+        .await;
+        return Ok(None);
+    }
+
+    if expect_continue {
+        stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+    }
+
+    let body_start = header_end + 4;
+    let initial_body = &buf[body_start..];
+    let mut body = if is_chunked {
+        let res = read_chunked_body(&mut stream, initial_body).await;
+        buf.zeroize();
+        res?
+    } else {
+        let Some(len) = content_length else {
+            buf.zeroize();
+            let _ = write_http_response(
+                &mut stream,
+                "411 Length Required",
+                r#"{"error":"content-length required"}"#,
+            )
+            .await;
+            return Ok(None);
+        };
+        let mut out = Zeroizing::new(Vec::with_capacity(len));
+        let take_initial = initial_body.len().min(len);
+        out.extend_from_slice(&initial_body[..take_initial]);
+        buf.zeroize();
+        if out.len() < len {
+            let remaining = len - out.len();
+            let start = out.len();
+            out.resize(len, 0);
+            stream
+                .read_exact(&mut out[start..start + remaining])
+                .await?;
+        }
+        out
+    };
+
+    if is_submit {
+        let parsed = serde_json::from_slice::<SubmitHttpPayload>(&body);
+        body.zeroize();
+        drop(body);
+
+        let Ok(mut payload) = parsed else {
+            let _ = write_http_response(
+                &mut stream,
+                "400 Bad Request",
+                r#"{"error":"invalid submit payload"}"#,
+            )
+            .await;
+            return Ok(None);
+        };
+
+        if payload.req_id != expected_req_id
+            || payload.fields.is_empty()
+            || payload.fields.values().any(|v| v.is_empty())
+        {
+            for v in payload.fields.values_mut() {
+                v.zeroize();
+            }
+            payload.fields.clear();
+            let _ = write_http_response(
+                &mut stream,
+                "400 Bad Request",
+                r#"{"error":"req_id mismatch or empty fields"}"#,
+            )
+            .await;
+            return Ok(None);
+        }
+
+        let _ = write_http_response(&mut stream, "200 OK", r#"{"status":"ok"}"#).await;
+        return Ok(Some(BridgeResolution::Submit {
+            fields: payload.fields,
+        }));
+    }
+
+    // /cancel
+    let parsed = serde_json::from_slice::<CancelPayload>(&body);
+    body.zeroize();
+    drop(body);
+
+    let Ok(payload) = parsed else {
+        let _ = write_http_response(
+            &mut stream,
+            "400 Bad Request",
+            r#"{"error":"invalid cancel payload"}"#,
+        )
+        .await;
+        return Ok(None);
+    };
+
+    if payload.req_id != expected_req_id {
+        let _ = write_http_response(
+            &mut stream,
+            "400 Bad Request",
+            r#"{"error":"req_id mismatch"}"#,
+        )
+        .await;
+        return Ok(None);
+    }
+
+    let _ = write_http_response(&mut stream, "200 OK", r#"{"status":"ok"}"#).await;
+    if payload.reason == "timeout" {
+        Ok(Some(BridgeResolution::Timeout))
+    } else {
+        Ok(Some(BridgeResolution::Cancel {
+            reason: payload.reason,
+        }))
+    }
+}
+
+/// Configuration for [`run_watch_loop`] and [`handle_veil_request`].
+#[derive(Debug, Clone)]
+pub struct WatchConfig {
+    pub hc: HcClient,
+    pub herdr_app_bin: PathBuf,
+    pub remote_veil_bin: String,
+    pub state_dir: PathBuf,
+    pub initial_backoff: Duration,
+    pub max_backoff: Duration,
+}
+
+impl WatchConfig {
+    /// Resolves watcher configuration from environment variables and defaults.
+    pub fn from_env() -> Result<Self, WatchError> {
+        let herdr_app_bin = std::env::var_os(HERDR_APP_BIN_ENV)
+            .filter(|v| !v.is_empty())
+            .map_or_else(|| PathBuf::from("herdr-app"), PathBuf::from);
+        let remote_veil_bin = std::env::var(REMOTE_VEIL_BIN_ENV)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "herdr-veil".to_owned());
+
+        Ok(Self {
+            hc: HcClient::from_env(),
+            herdr_app_bin,
+            remote_veil_bin,
+            state_dir: ui_state_dir()?,
+            initial_backoff: INITIAL_BACKOFF,
+            max_backoff: MAX_BACKOFF,
+        })
+    }
+}
+
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn compute_deadline_and_timeout(meta: &RequestMetadata) -> (u64, Duration) {
+    let now_ms = current_unix_ms();
+    if meta.expires_at_ms > 0 {
+        let rem_ms = meta.expires_at_ms.saturating_sub(now_ms);
+        (meta.expires_at_ms, Duration::from_millis(rem_ms))
+    } else {
+        let ttl_ms = meta.ttl_secs.max(1).saturating_mul(1000);
+        (now_ms.saturating_add(ttl_ms), Duration::from_millis(ttl_ms))
+    }
+}
+
+async fn send_remote_cancel(
+    config: &WatchConfig,
+    machine: Option<&str>,
+    req_id: &str,
+    reason: &str,
+) {
+    let argv = vec![
+        config.remote_veil_bin.clone(),
+        "deliver".into(),
+        req_id.to_owned(),
+        "--cancel".into(),
+        "--reason".into(),
+        reason.to_owned(),
+    ];
+    let _ = config.hc.exec_stdout(machine, &argv).await;
+}
+
+async fn send_remote_timeout(config: &WatchConfig, machine: Option<&str>, req_id: &str) {
+    let argv = vec![
+        config.remote_veil_bin.clone(),
+        "deliver".into(),
+        req_id.to_owned(),
+        "--timeout".into(),
+    ];
+    let _ = config.hc.exec_stdout(machine, &argv).await;
+}
+
+async fn open_herdr_app_dialog(herdr_app_bin: &Path) -> Result<(), WatchError> {
+    let output = Command::new(herdr_app_bin)
+        .args(["do", "mod.open", "--name", "herdr-veil"])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .map_err(|err| WatchError::HerdrAppFailed(err.to_string()))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(WatchError::HerdrAppFailed(format!(
+            "exit {:?}: {stderr}",
+            output.status.code()
+        )));
+    }
+    Ok(())
+}
+
+/// Handles one queued `veil.req=<req_id>` end-to-end (metadata -> HTTP bridge -> dialog -> deliver).
+pub async fn handle_veil_request<F>(
+    config: &WatchConfig,
+    address: &TerminalAddress,
+    req_id: &str,
+    shutdown: F,
+) -> Result<(), WatchError>
+where
+    F: Future<Output = ()>,
+{
+    if !is_valid_req_id(req_id) {
+        return Err(WatchError::Ipc(IpcError::InvalidRequestId));
+    }
+    let machine = address.machine.as_deref();
+
+    let meta_argv = vec![
+        config.remote_veil_bin.clone(),
+        "meta".into(),
+        req_id.to_owned(),
+    ];
+    let meta_bytes = config.hc.exec_stdout(machine, &meta_argv).await?;
+    let meta: RequestMetadata = serde_json::from_slice(&meta_bytes)
+        .map_err(|err| WatchError::InvalidMetadata(req_id.to_owned(), err.to_string()))?;
+    if meta.req_id != req_id {
+        return Err(WatchError::InvalidMetadata(
+            req_id.to_owned(),
+            "req_id mismatch".into(),
+        ));
+    }
+
+    let (deadline_ms, remaining) = compute_deadline_and_timeout(&meta);
+    if remaining.is_zero() {
+        send_remote_timeout(config, machine, req_id).await;
+        return Ok(());
+    }
+
+    let bridge = EphemeralHttpBridge::bind(req_id).await?;
+    let mut descriptor = UiHandoffDescriptor {
+        req_id: req_id.to_owned(),
+        machine: address.machine.clone(),
+        terminal: meta.terminal.or_else(|| Some(address.terminal.clone())),
+        purpose: meta.purpose,
+        bind_command: meta.bind_command,
+        fields: meta.fields,
+        bridge_url: bridge.bridge_url(),
+        token: Zeroizing::new(bridge.token().to_owned()),
+        deadline_ms,
+    };
+
+    let mut handoff_guard = HandoffFileGuard::create(&config.state_dir, &descriptor)?;
+    descriptor.token.zeroize();
+
+    if let Err(err) = open_herdr_app_dialog(&config.herdr_app_bin).await {
+        drop(bridge);
+        handoff_guard.remove_now();
+        send_remote_cancel(config, machine, req_id, "herdr_app_unavailable").await;
+        return Err(err);
+    }
+
+    let resolution_res = bridge
+        .wait_for_resolution_with_shutdown(remaining, shutdown)
+        .await;
+    handoff_guard.remove_now();
+
+    match resolution_res {
+        Ok(BridgeResolution::Submit { fields }) => {
+            let mut msg = DeliverMessage::Submit {
+                req_id: req_id.to_owned(),
+                fields,
+            };
+            let mut payload =
+                Zeroizing::new(serde_json::to_vec(&msg).map_err(ProtocolError::from)?);
+            msg.zeroize_secrets();
+            drop(msg);
+
+            let deliver_argv = vec![
+                config.remote_veil_bin.clone(),
+                "deliver".into(),
+                req_id.to_owned(),
+            ];
+            let res = config.hc.exec_stdin(machine, &deliver_argv, &payload).await;
+            payload.zeroize();
+            res?;
+            Ok(())
+        }
+        Ok(BridgeResolution::Cancel { reason }) => {
+            send_remote_cancel(config, machine, req_id, &reason).await;
+            Ok(())
+        }
+        Ok(BridgeResolution::Timeout) => {
+            send_remote_timeout(config, machine, req_id).await;
+            Ok(())
+        }
+        Err(WatchError::Shutdown) => {
+            send_remote_cancel(config, machine, req_id, "watch_shutdown").await;
+            Err(WatchError::Shutdown)
+        }
+        Err(err) => {
+            send_remote_cancel(config, machine, req_id, "bridge_error").await;
+            Err(err)
+        }
+    }
+}
+
+#[derive(Default)]
+struct RecentReqDeduper {
+    seen: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl RecentReqDeduper {
+    fn insert_if_new(&mut self, req_id: &str) -> bool {
+        if self.seen.contains(req_id) {
+            return false;
+        }
+        if self.order.len() >= MAX_RECENT_REQ_IDS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.seen.remove(&oldest);
+        }
+        self.seen.insert(req_id.to_owned());
+        self.order.push_back(req_id.to_owned());
+        true
+    }
+}
+
+/// Runs the `hc events --json` watcher loop with exponential backoff reconnect and
+/// serialized dialog processing until `shutdown` resolves.
+pub async fn run_watch_loop<F>(config: WatchConfig, shutdown: F) -> Result<(), WatchError>
+where
+    F: Future<Output = ()>,
+{
+    let (tx, mut rx) = mpsc::channel::<(TerminalAddress, String)>(128);
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let worker_cfg = config.clone();
+
+    let worker = tokio::spawn(async move {
+        let mut worker_stop = stop_rx;
+        loop {
+            let next_item = tokio::select! {
+                _ = worker_stop.wait_for(|v| *v) => None,
+                item = rx.recv() => item,
+            };
+            let Some((address, req_id)) = next_item else {
+                break;
+            };
+            let mut dialog_stop = worker_stop.clone();
+            let res = handle_veil_request(&worker_cfg, &address, &req_id, async move {
+                let _ = dialog_stop.wait_for(|v| *v).await;
+            })
+            .await;
+            if let Err(WatchError::Shutdown) = res {
+                break;
+            }
+            if let Err(err) = res {
+                eprintln!("herdr-veil watch: request {req_id} on {address} failed: {err}");
+            }
+        }
+    });
+
+    let mut deduper = RecentReqDeduper::default();
+    let mut backoff = config.initial_backoff;
+
+    let loop_shutdown = shutdown;
+    tokio::pin!(loop_shutdown);
+
+    'outer: loop {
+        let mut cmd = Command::new(config.hc.bin());
+        cmd.args(["events", "--json"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                eprintln!("herdr-veil watch: failed spawning hc events: {err}");
+                tokio::select! {
+                    _ = &mut loop_shutdown => break 'outer,
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+                backoff = (backoff * 2).min(config.max_backoff);
+                continue;
+            }
+        };
+
+        let Some(stdout) = child.stdout.take() else {
+            break 'outer;
+        };
+        let mut lines = BufReader::new(stdout).lines();
+        let mut tracker = VeilLabelTracker::new();
+
+        loop {
+            let line_res = tokio::select! {
+                _ = &mut loop_shutdown => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    break 'outer;
+                }
+                res = lines.next_line() => res,
+            };
+
+            match line_res {
+                Ok(Some(line)) => match parse_hc_event_line(&line) {
+                    Ok(Some(event)) => {
+                        backoff = config.initial_backoff;
+                        for signal in tracker.apply(&event) {
+                            if let VeilSignal::Requested { address, req_id } = signal
+                                && deduper.insert_if_new(&req_id)
+                                && tx.send((address, req_id)).await.is_err()
+                            {
+                                break 'outer;
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        eprintln!("herdr-veil watch: ignoring malformed event line: {err}");
+                    }
+                },
+                Ok(None) => {
+                    let _ = child.wait().await;
+                    break;
+                }
+                Err(err) => {
+                    eprintln!("herdr-veil watch: error reading hc events stream: {err}");
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    break;
+                }
+            }
+        }
+
+        tokio::select! {
+            _ = &mut loop_shutdown => break 'outer,
+            _ = tokio::time::sleep(backoff) => {}
+        }
+        backoff = (backoff * 2).min(config.max_backoff);
+    }
+
+    let _ = stop_tx.send(true);
+    drop(tx);
+    let _ = worker.await;
+    Ok(())
+}
+
+async fn wait_for_termination_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigint = signal(SignalKind::interrupt()).ok();
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+
+        match (sigint.as_mut(), sigterm.as_mut()) {
+            (Some(i), Some(t)) => {
+                tokio::select! {
+                    _ = i.recv() => {}
+                    _ = t.recv() => {}
+                }
+            }
+            (Some(i), None) => {
+                let _ = i.recv().await;
+            }
+            (None, Some(t)) => {
+                let _ = t.recv().await;
+            }
+            (None, None) => std::future::pending::<()>().await,
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// CLI entrypoint for `herdr-veil watch`.
+pub async fn run_watch() -> ExitCode {
+    let config = match WatchConfig::from_env() {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("herdr-veil watch: {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let (tx, mut rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        wait_for_termination_signal().await;
+        let _ = tx.send(true);
+    });
+
+    match run_watch_loop(config, async move {
+        let _ = rx.wait_for(|v| *v).await;
+    })
+    .await
+    {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("herdr-veil watch: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::generate_req_id;
+
+    async fn send_raw_http(addr: SocketAddr, req: &str) -> (u16, String) {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(req.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        let resp_str = String::from_utf8(resp).unwrap();
+        let status: u16 = resp_str
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (status, resp_str)
+    }
+
+    fn post_request(path: &str, token: Option<&str>, body: &str) -> String {
+        let auth = token
+            .map(|t| format!("Authorization: Bearer {t}\r\n"))
+            .unwrap_or_default();
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[test]
+    fn constant_time_eq_compares_all_bytes_and_lengths() {
+        assert!(constant_time_eq(b"abcdef", b"abcdef"));
+        assert!(!constant_time_eq(b"abcdef", b"abcdeg"));
+        assert!(!constant_time_eq(b"abcdef", b"abcde"));
+        assert!(!constant_time_eq(b"", b"a"));
+        assert!(constant_time_eq(b"", b""));
+    }
+
+    #[tokio::test]
+    async fn bridge_rejects_bad_auth_bad_req_id_and_closes_after_single_submit() {
+        let req_id = generate_req_id().unwrap();
+        let other_req = generate_req_id().unwrap();
+        let bridge = EphemeralHttpBridge::bind(&req_id).await.unwrap();
+        let addr = bridge.local_addr();
+        let token = bridge.token().to_owned();
+
+        let waiter =
+            tokio::spawn(async move { bridge.wait_for_resolution(Duration::from_secs(5)).await });
+
+        // Wrong method
+        let (st_get, _) =
+            send_raw_http(addr, "GET /submit HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+        assert_eq!(st_get, 405);
+
+        // Wrong path
+        let (st_404, _) = send_raw_http(addr, &post_request("/unknown", Some(&token), "{}")).await;
+        assert_eq!(st_404, 404);
+
+        // Missing or wrong Bearer token
+        let valid_body = format!(r#"{{"req_id":"{req_id}","fields":{{"password":"secret-1"}}}}"#);
+        let (st_no_auth, _) =
+            send_raw_http(addr, &post_request("/submit", None, &valid_body)).await;
+        assert_eq!(st_no_auth, 401);
+
+        let (st_bad_auth, _) = send_raw_http(
+            addr,
+            &post_request("/submit", Some("wrong-token"), &valid_body),
+        )
+        .await;
+        assert_eq!(st_bad_auth, 401);
+
+        // Wrong req_id
+        let bad_req_body =
+            format!(r#"{{"req_id":"{other_req}","fields":{{"password":"secret-1"}}}}"#);
+        let (st_bad_req, _) =
+            send_raw_http(addr, &post_request("/submit", Some(&token), &bad_req_body)).await;
+        assert_eq!(st_bad_req, 400);
+
+        // Valid single-use submit
+        let (st_ok, _) =
+            send_raw_http(addr, &post_request("/submit", Some(&token), &valid_body)).await;
+        assert_eq!(st_ok, 200);
+
+        let resolution = waiter.await.unwrap().unwrap();
+        match &resolution {
+            BridgeResolution::Submit { fields } => {
+                assert_eq!(fields.get("password").map(|v| v.as_str()), Some("secret-1"));
+                let dbg = format!("{resolution:?}");
+                assert!(!dbg.contains("secret-1"));
+            }
+            other => panic!("expected Submit, got {other:?}"),
+        }
+
+        // Listener must now be closed so a second request fails to connect.
+        assert!(TcpStream::connect(addr).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn bridge_handles_cancel_and_timeout() {
+        let req_id = generate_req_id().unwrap();
+        let bridge = EphemeralHttpBridge::bind(&req_id).await.unwrap();
+        let addr = bridge.local_addr();
+        let token = bridge.token().to_owned();
+        let waiter =
+            tokio::spawn(async move { bridge.wait_for_resolution(Duration::from_secs(5)).await });
+
+        let cancel_body = format!(r#"{{"req_id":"{req_id}","reason":"user_cancelled"}}"#);
+        let (st_ok, _) =
+            send_raw_http(addr, &post_request("/cancel", Some(&token), &cancel_body)).await;
+        assert_eq!(st_ok, 200);
+        assert_eq!(
+            waiter.await.unwrap().unwrap(),
+            BridgeResolution::Cancel {
+                reason: "user_cancelled".into()
+            }
+        );
+        assert!(TcpStream::connect(addr).await.is_err());
+
+        // Timeout case
+        let req_to = generate_req_id().unwrap();
+        let bridge_to = EphemeralHttpBridge::bind(&req_to).await.unwrap();
+        let addr_to = bridge_to.local_addr();
+        let res = bridge_to
+            .wait_for_resolution(Duration::from_millis(30))
+            .await
+            .unwrap();
+        assert_eq!(res, BridgeResolution::Timeout);
+        assert!(TcpStream::connect(addr_to).await.is_err());
+    }
+}

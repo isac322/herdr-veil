@@ -3,7 +3,7 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { props, closeOverlay, theme, checking, playSound, setBadge, notify, readTextFile, home } from "herdr";
+import { props, closeOverlay, theme, checking, setBadge, notify, readTextFile, home } from "herdr";
 
 const HANDOFF_REL = "/.local/state/herdr-veil/ui-request.json";
 
@@ -19,23 +19,65 @@ const SAMPLE = {
   deadline_ms: 0,
 };
 
+function normalizeKey(ev) {
+  const ks = ev?.keystroke || ev || {};
+  const mods = ks.modifiers || ev?.modifiers || {};
+  const key = String(ks.key || ev?.key || "").toLowerCase();
+  const control = Boolean(mods.control || mods.ctrl);
+  const alt = Boolean(mods.alt || mods.option);
+  const platform = Boolean(mods.platform || mods.cmd || mods.command || mods.meta || mods.super);
+  const shift = Boolean(mods.shift);
+  return {
+    key,
+    shift,
+    unmodified: !control && !alt && !platform && !Boolean(mods.function),
+    noPrimaryMods: !control && !alt && !platform && !Boolean(mods.function),
+  };
+}
+
+function palette() {
+  const t = theme() || {};
+  return {
+    popover: t.popover || "#141821",
+    background: t.background || "#08090b",
+    raised: t.raised || "#1a202d",
+    input: t.input || t.raised || "#1a202d",
+    border: t.border || "#2b3240",
+    fg: t.foreground || "#e4e7ec",
+    muted: t.muted || "#98a2b3",
+    dim: t.dim || "#667085",
+    accent: t.accent || "#2563eb",
+    solid: t.solid || t.accent || "#2563eb",
+    solidFg: t.solid_foreground || "#ffffff",
+    blocked: t.blocked || "#f59e0b",
+    danger: t.ansi1 || "#e06c75",
+  };
+}
+
 export default class HerdrVeilDialog extends View {
   init(_props, cx) {
     this.state = "loading";
     this.req = null;
     this.inputs = [];
     this.revealed = [];
+    this.focusedIdx = 0;
+    this.remainingSecs = null;
     this.error = "";
     this.finished = false;
+    this._closed = false;
+    this._timerGen = 0;
+    this._activeTimers = [];
     this.handle = cx.focus_handle();
 
     if (checking()) {
       this.loadRequest(SAMPLE);
+      this.remainingSecs = 60;
       this.finished = true;
       return;
     }
 
     cx.spawn(async (c) => {
+      if (this._closed) return;
       let req = null;
       try {
         const raw = await readTextFile(home() + HANDOFF_REL);
@@ -43,31 +85,81 @@ export default class HerdrVeilDialog extends View {
       } catch (_err) {
         req = null;
       }
-      if (!req || !Array.isArray(req.fields) || (req.deadline_ms && req.deadline_ms <= Date.now())) {
+      if (this._closed) return;
+
+      if (!req || !Array.isArray(req.fields) || req.fields.length === 0 || (req.deadline_ms && req.deadline_ms <= Date.now())) {
         this.state = "empty";
+        this.finished = true;
         c.notify();
-        c.timer.after(2500, () => closeOverlay(props()?.overlay));
+        this.scheduleAfter(c, 2500, () => closeOverlay(props()?.overlay));
         return;
       }
+
       this.loadRequest(req);
+      this.updateRemainingSecs();
       c.notify();
-      playSound("blocked");
       setBadge("1");
-      c.timer.after(80, () => this.inputs[0]?.focus());
+      this.scheduleAfter(c, 80, () => {
+        if (!this._closed) this.inputs[0]?.focus();
+      });
       if (req.deadline_ms) {
-        c.timer.after(Math.max(0, req.deadline_ms - Date.now()), (cx2) => this.cancel("timeout", cx2));
+        this.scheduleCountdownTick(c);
       }
     });
   }
 
+  scheduleAfter(cx, delayMs, fn) {
+    if (this._closed || !cx?.timer?.after) return;
+    const gen = this._timerGen;
+    const token = { cancelled: false };
+    this._activeTimers.push(token);
+    cx.timer.after(Math.max(0, delayMs), (c2) => {
+      const idx = this._activeTimers.indexOf(token);
+      if (idx >= 0) this._activeTimers.splice(idx, 1);
+      if (this._closed || token.cancelled || gen !== this._timerGen) return;
+      fn(c2 || cx);
+    });
+  }
+
+  scheduleCountdownTick(cx) {
+    if (this._closed || this.finished || !this.req?.deadline_ms) return;
+    this.scheduleAfter(cx, 1000, (c2) => {
+      if (this._closed || this.finished) return;
+      const rem = this.updateRemainingSecs();
+      if (rem !== null && rem <= 0) {
+        this.cancel("timeout", c2);
+        return;
+      }
+      c2?.notify?.();
+      this.scheduleCountdownTick(c2);
+    });
+  }
+
+  updateRemainingSecs() {
+    if (!this.req?.deadline_ms) {
+      this.remainingSecs = null;
+      return null;
+    }
+    const rem = Math.max(0, Math.ceil((this.req.deadline_ms - Date.now()) / 1000));
+    this.remainingSecs = rem;
+    return rem;
+  }
+
   loadRequest(req) {
     this.req = req;
+    this.focusedIdx = 0;
     this.inputs = req.fields.map((field, idx) => {
-      const state = InputState.new({});
+      const state = InputState.new({ placeholder: field.label || field.name });
       state.set_masked(field.masked !== false);
+      state.on("focus", () => {
+        this.focusedIdx = idx;
+      });
       state.on("submit", (_ev, c) => {
-        if (idx + 1 < this.inputs.length) this.inputs[idx + 1].focus();
-        else this.submit(c);
+        if (idx + 1 < this.inputs.length) {
+          this.focusField(idx + 1);
+        } else {
+          this.submit(c);
+        }
       });
       state.on("change", (_ev, c) => {
         if (this.error) {
@@ -81,33 +173,54 @@ export default class HerdrVeilDialog extends View {
     this.state = "form";
   }
 
+  focusField(idx) {
+    if (this.inputs.length === 0) return;
+    const bounded = ((idx % this.inputs.length) + this.inputs.length) % this.inputs.length;
+    this.focusedIdx = bounded;
+    this.inputs[bounded]?.focus();
+  }
+
   toggleMask(idx, cx) {
     this.revealed[idx] = !this.revealed[idx];
     this.inputs[idx]?.set_masked(!this.revealed[idx]);
-    cx.notify();
+    cx?.notify?.();
   }
 
   clearInputs() {
     for (const s of this.inputs) {
-      s.set_value("");
+      try {
+        s.set_value("");
+      } catch {}
     }
   }
 
+  postCancelBeacon(reason) {
+    if (!this.req?.bridge_url || !this.req?.token) return;
+    fetch(`${this.req.bridge_url}/cancel`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${this.req.token}`,
+      },
+      body: JSON.stringify({ req_id: this.req.req_id, reason }),
+    }).catch(() => null);
+  }
+
   submit(cx) {
-    if (this.finished || this.state !== "form" || !this.req) return;
+    if (this._closed || this.finished || this.state !== "form" || !this.req) return;
     const payload = {};
     for (let i = 0; i < this.req.fields.length; i++) {
       const val = this.inputs[i].value();
       if (!val) {
         this.error = "All fields are required.";
-        this.inputs[i].focus();
-        cx.notify();
+        this.focusField(i);
+        cx?.notify?.();
         return;
       }
       payload[this.req.fields[i].name] = val;
     }
     this.state = "submitting";
-    cx.notify();
+    cx?.notify?.();
 
     cx.spawn(async (c) => {
       try {
@@ -130,6 +243,7 @@ export default class HerdrVeilDialog extends View {
         });
         closeOverlay(props()?.overlay);
       } catch (err) {
+        if (this._closed) return;
         this.state = "form";
         this.error = `Delivery failed: ${String(err)}`;
         c.notify();
@@ -145,49 +259,153 @@ export default class HerdrVeilDialog extends View {
     this.finished = true;
     this.clearInputs();
     setBadge(null);
-    if (this.req.bridge_url && this.req.token) {
-      fetch(`${this.req.bridge_url}/cancel`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${this.req.token}`,
-        },
-        body: JSON.stringify({ req_id: this.req.req_id, reason }),
-      }).catch(() => null);
-    }
+    this.postCancelBeacon(reason);
     closeOverlay(props()?.overlay);
   }
 
   close(_cx) {
+    this._closed = true;
+    this._timerGen += 1;
+    for (const timer of this._activeTimers) {
+      timer.cancelled = true;
+    }
+    this._activeTimers = [];
+
+    if (!this.finished && this.req && !checking()) {
+      this.finished = true;
+      this.postCancelBeacon("closed");
+    }
+
     this.clearInputs();
     for (const s of this.inputs) {
-      s.release();
+      try {
+        s.release();
+      } catch {}
     }
     this.inputs = [];
-    this.handle?.release();
+    try {
+      this.handle?.release();
+    } catch {}
     this.handle = null;
     setBadge(null);
   }
 
-  render(cx) {
-    const t = theme();
+  handleKeyDown(ev, cx) {
+    const nk = normalizeKey(ev);
+    if (nk.key === "escape" && nk.unmodified) {
+      cx?.stop_propagation?.();
+      this.cancel("cancelled", cx);
+    } else if (nk.key === "tab" && nk.noPrimaryMods && this.inputs.length > 0) {
+      cx?.stop_propagation?.();
+      const delta = nk.shift ? -1 : 1;
+      this.focusField(this.focusedIdx + delta);
+      cx?.notify?.();
+    } else if (nk.key === "enter" && nk.unmodified && this.state === "form") {
+      cx?.stop_propagation?.();
+      if (this.focusedIdx + 1 < this.inputs.length) {
+        this.focusField(this.focusedIdx + 1);
+      } else {
+        this.submit(cx);
+      }
+    }
+  }
+
+  render(_cx) {
+    const c = palette();
     const req = this.req || SAMPLE;
-    const hostLabel = req.machine ? `${req.machine}${req.terminal ? ` / ${req.terminal}` : ""}` : req.terminal || "local";
+    const hostLabel = req.machine
+      ? `${req.machine}${req.terminal ? ` / ${req.terminal}` : ""}`
+      : req.terminal || "local";
+    const countdownText = this.remainingSecs != null ? `${this.remainingSecs}s` : null;
+    const countdownUrgent = this.remainingSecs != null && this.remainingSecs <= 15;
 
     return v_flex()
+      .id("herdr-veil-dialog")
       .p(16)
       .gap(12)
-      .bg(t.popover)
+      .bg(c.popover)
       .border_1()
-      .border_color(t.border)
+      .border_color(c.border)
       .rounded(8)
       .track_focus(this.handle)
-      .child(div().text_size(15).font_weight(600).text_color(t.foreground).child("Herdr Veil — Blind Secret Handoff"))
-      .child(div().text_size(12).text_color(t.muted).child(`Source: ${hostLabel}`))
-      .child(div().text_size(13).text_color(t.foreground).child(req.purpose || ""))
+      .on_key_down((ev, c2) => this.handleKeyDown(ev, c2))
+      .child(
+        h_flex()
+          .items_center()
+          .justify_between()
+          .gap(8)
+          .child(
+            div()
+              .text_size(15)
+              .font_semibold()
+              .text_color(c.fg)
+              .child("Herdr Veil — Blind Secret Handoff")
+          )
+          .children(
+            countdownText
+              ? [
+                  div()
+                    .px(8)
+                    .py(2)
+                    .rounded(4)
+                    .bg(c.raised)
+                    .border_1()
+                    .border_color(countdownUrgent ? c.blocked : c.border)
+                    .text_size(11)
+                    .font_medium()
+                    .text_color(countdownUrgent ? c.blocked : c.muted)
+                    .child(countdownText),
+                ]
+              : []
+          )
+      )
+      .child(
+        h_flex()
+          .items_center()
+          .gap(6)
+          .child(div().text_size(12).text_color(c.dim).child("Source:"))
+          .child(
+            div()
+              .px(6)
+              .py(2)
+              .rounded(4)
+              .bg(c.raised)
+              .text_size(11)
+              .font_medium()
+              .text_color(c.fg)
+              .child(hostLabel)
+          )
+      )
+      .child(
+        this.state === "empty"
+          ? div().text_size(13).text_color(c.muted).child("No active secret request.")
+          : div().text_size(13).text_color(c.fg).child(req.purpose || "")
+      )
       .children(
         req.bind_command?.length
-          ? [div().text_size(11).text_color(t.muted).child(`Approved command: ${req.bind_command.join(" ")}`)]
+          ? [
+              v_flex()
+                .p(10)
+                .gap(4)
+                .rounded(6)
+                .bg(c.background)
+                .border_1()
+                .border_color(c.accent)
+                .child(
+                  div()
+                    .text_size(11)
+                    .font_semibold()
+                    .text_color(c.muted)
+                    .child("Approved command binding")
+                )
+                .child(
+                  div()
+                    .text_size(12)
+                    .font_medium()
+                    .text_color(c.fg)
+                    .child(req.bind_command.join(" "))
+                ),
+            ]
           : []
       )
       .children(
@@ -195,29 +413,63 @@ export default class HerdrVeilDialog extends View {
           const field = req.fields[idx];
           return v_flex()
             .gap(4)
-            .child(div().text_size(12).text_color(t.muted).child(field.label || field.name))
+            .child(
+              div()
+                .text_size(12)
+                .font_medium()
+                .text_color(c.muted)
+                .child(field.label || field.name)
+            )
             .child(
               h_flex()
                 .gap(8)
                 .items_center()
-                .child(div().flex_1().child(Input(inputState)))
+                .child(
+                  div()
+                    .flex_1()
+                    .px(8)
+                    .py(4)
+                    .rounded(4)
+                    .bg(c.input)
+                    .border_1()
+                    .border_color(this.focusedIdx === idx ? c.accent : c.border)
+                    .child(Input.new(inputState))
+                )
                 .child(
                   div()
                     .id(`veil-toggle-${idx}`)
                     .px(8)
-                    .py(4)
+                    .py(5)
                     .rounded(4)
+                    .bg(c.raised)
                     .border_1()
-                    .border_color(t.border)
+                    .border_color(c.border)
                     .text_size(11)
-                    .text_color(t.foreground)
-                    .on_click((_ev, c) => this.toggleMask(idx, c))
+                    .font_medium()
+                    .text_color(c.fg)
+                    .cursor_pointer()
+                    .on_click((_ev, c2) => this.toggleMask(idx, c2))
                     .child(this.revealed[idx] ? "Hide" : "Show")
                 )
             );
         })
       )
-      .children(this.error ? [div().text_size(12).text_color(t.danger).child(this.error)] : [])
+      .children(
+        this.error
+          ? [
+              div()
+                .px(8)
+                .py(6)
+                .rounded(4)
+                .bg(c.raised)
+                .border_1()
+                .border_color(c.danger)
+                .text_size(12)
+                .text_color(c.danger)
+                .child(this.error),
+            ]
+          : []
+      )
       .child(
         h_flex()
           .justify_end()
@@ -228,9 +480,14 @@ export default class HerdrVeilDialog extends View {
               .px(12)
               .py(6)
               .rounded(4)
+              .bg(c.raised)
               .border_1()
-              .border_color(t.border)
-              .on_click((_ev, c) => this.cancel("cancelled", c))
+              .border_color(c.border)
+              .text_size(12)
+              .font_medium()
+              .text_color(c.fg)
+              .cursor_pointer()
+              .on_click((_ev, c2) => this.cancel("cancelled", c2))
               .child("Cancel")
           )
           .child(
@@ -239,8 +496,12 @@ export default class HerdrVeilDialog extends View {
               .px(12)
               .py(6)
               .rounded(4)
-              .bg(t.accent)
-              .on_click((_ev, c) => this.submit(c))
+              .bg(c.solid)
+              .text_size(12)
+              .font_semibold()
+              .text_color(c.solidFg)
+              .cursor_pointer()
+              .on_click((_ev, c2) => this.submit(c2))
               .child(this.state === "submitting" ? "Sending..." : "Submit")
           )
       );

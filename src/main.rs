@@ -1,6 +1,7 @@
+use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use herdr_veil::exec_wrap::{
     ExecError, ExecSpec, InjectionTarget, RedactorConfig, parse_env_spec, parse_fd_spec,
@@ -8,7 +9,8 @@ use herdr_veil::exec_wrap::{
 };
 use herdr_veil::protocol::is_valid_ref_id;
 use herdr_veil::remote::DeliverMode;
-use herdr_veil::{askpass, mcp, protocol, remote, service, vault_mem};
+use herdr_veil::service::{ServiceAction, ServiceTarget};
+use herdr_veil::{askpass, mcp, protocol, remote, service, vault_mem, watch};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -47,10 +49,47 @@ enum Commands {
         req_id: String,
     },
     /// Install, uninstall, or inspect UI-host watcher user service
-    Service {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
+    Service(ServiceArgs),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ServiceCliAction {
+    Install,
+    Uninstall,
+    Status,
+}
+
+impl From<ServiceCliAction> for ServiceAction {
+    fn from(value: ServiceCliAction) -> Self {
+        match value {
+            ServiceCliAction::Install => Self::Install,
+            ServiceCliAction::Uninstall => Self::Uninstall,
+            ServiceCliAction::Status => Self::Status,
+        }
+    }
+}
+
+#[derive(Debug, Args, PartialEq, Eq)]
+struct ServiceArgs {
+    /// Service lifecycle action
+    #[arg(value_enum)]
+    action: ServiceCliAction,
+
+    /// Print planned manifest and commands without modifying disk or OS services
+    #[arg(long)]
+    dry_run: bool,
+
+    /// Target OS service manager (defaults to current host OS)
+    #[arg(long, value_enum)]
+    target: Option<ServiceTarget>,
+
+    /// Explicit path to herdr-veil binary recorded in the service manifest
+    #[arg(long, value_name = "PATH")]
+    bin: Option<PathBuf>,
+
+    /// Override base directory for writing/inspecting manifests (skips OS service registration)
+    #[arg(long, value_name = "DIR")]
+    base_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Args, PartialEq, Eq)]
@@ -167,7 +206,7 @@ fn main() -> ExitCode {
         Commands::Ask { args } => vault_mem::run_ask_stub(args.into_iter()),
         Commands::Exec(args) => run_exec_cli(args),
         Commands::Mcp => mcp::run_stub(),
-        Commands::Watch => remote::run_watch_stub(),
+        Commands::Watch => run_with_tokio(watch::run_watch()),
         Commands::Deliver(args) => {
             let mode = if args.cancel {
                 DeliverMode::Cancel {
@@ -181,7 +220,13 @@ fn main() -> ExitCode {
             run_with_tokio(remote::run_deliver(args.req_id, mode))
         }
         Commands::Meta { req_id } => protocol::run_meta(&req_id),
-        Commands::Service { args } => service::run_stub(args.into_iter()),
+        Commands::Service(args) => service::run_service(
+            args.action.into(),
+            args.dry_run,
+            args.target,
+            args.bin,
+            args.base_dir,
+        ),
     }
 }
 
@@ -339,5 +384,46 @@ mod tests {
             Cli::try_parse_from(["herdr-veil", "meta", "req_0123456789abcdef0123456789abcdef"])
                 .unwrap();
         assert!(matches!(meta_cli.command, Commands::Meta { .. }));
+    }
+
+    #[test]
+    fn parses_service_and_watch_cli_arguments() {
+        let watch_cli = Cli::try_parse_from(["herdr-veil", "watch"]).unwrap();
+        assert!(matches!(watch_cli.command, Commands::Watch));
+
+        let svc_cli = Cli::try_parse_from([
+            "herdr-veil",
+            "service",
+            "install",
+            "--dry-run",
+            "--target",
+            "linux",
+            "--bin",
+            "/usr/local/bin/herdr-veil",
+            "--base-dir",
+            "/tmp/svc-test",
+        ])
+        .unwrap();
+        match svc_cli.command {
+            Commands::Service(args) => {
+                assert_eq!(args.action, ServiceCliAction::Install);
+                assert!(args.dry_run);
+                assert_eq!(args.target, Some(ServiceTarget::LinuxSystemdUser));
+                assert_eq!(args.bin, Some(PathBuf::from("/usr/local/bin/herdr-veil")));
+                assert_eq!(args.base_dir, Some(PathBuf::from("/tmp/svc-test")));
+            }
+            other => panic!("expected service, got {other:?}"),
+        }
+
+        let svc_status =
+            Cli::try_parse_from(["herdr-veil", "service", "--dry-run", "status"]).unwrap();
+        assert!(matches!(
+            svc_status.command,
+            Commands::Service(ServiceArgs {
+                action: ServiceCliAction::Status,
+                dry_run: true,
+                ..
+            })
+        ));
     }
 }
