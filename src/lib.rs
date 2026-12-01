@@ -2,6 +2,7 @@
 
 pub mod askpass;
 pub mod exec_wrap;
+pub mod ipc;
 pub mod mcp;
 pub mod protocol;
 pub mod remote;

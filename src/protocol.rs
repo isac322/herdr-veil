@@ -314,6 +314,27 @@ pub enum DeliverMessage {
     },
 }
 
+impl DeliverMessage {
+    /// Returns the target request identifier carried by this message.
+    pub fn req_id(&self) -> &str {
+        match self {
+            Self::Submit { req_id, .. }
+            | Self::Cancel { req_id, .. }
+            | Self::Timeout { req_id } => req_id,
+        }
+    }
+
+    /// Explicitly zeroizes and clears any secret field values held by this message.
+    pub fn zeroize_secrets(&mut self) {
+        if let Self::Submit { fields, .. } = self {
+            for val in fields.values_mut() {
+                val.zeroize();
+            }
+            fields.clear();
+        }
+    }
+}
+
 impl fmt::Debug for DeliverMessage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -415,8 +436,43 @@ impl fmt::Debug for VaultIpcResponse {
     }
 }
 
+/// Prints non-secret [`RequestMetadata`] JSON for `req_id` to stdout.
+pub fn run_meta(req_id: &str) -> ExitCode {
+    if !is_valid_req_id(req_id) {
+        eprintln!("herdr-veil meta: invalid req_id '{req_id}'");
+        return ExitCode::from(2);
+    }
+
+    let dir = match crate::ipc::runtime_dir() {
+        Ok(dir) => dir,
+        Err(err) => {
+            eprintln!("herdr-veil meta: {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let meta = match crate::ipc::read_metadata(&dir, req_id) {
+        Ok(meta) => meta,
+        Err(err) => {
+            eprintln!("herdr-veil meta: {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    match serde_json::to_string(&meta) {
+        Ok(json) => {
+            println!("{json}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("herdr-veil meta: failed to serialize metadata: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 pub fn run_meta_stub(_args: impl Iterator<Item = String>) -> ExitCode {
-    eprintln!("herdr-veil meta: not implemented yet (skeleton)");
+    eprintln!("herdr-veil meta: use CLI meta <req_id>");
     ExitCode::from(1)
 }
 

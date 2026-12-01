@@ -7,6 +7,7 @@ use herdr_veil::exec_wrap::{
     parse_stdin_spec,
 };
 use herdr_veil::protocol::is_valid_ref_id;
+use herdr_veil::remote::DeliverMode;
 use herdr_veil::{askpass, mcp, protocol, remote, service, vault_mem};
 
 #[derive(Debug, Parser)]
@@ -25,7 +26,7 @@ enum Commands {
     /// SUDO_ASKPASS / SSH_ASKPASS / GIT_ASKPASS entrypoint
     Askpass {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
+        prompt: Vec<String>,
     },
     /// Request an ephemeral secret ref via Herdr.app dialog
     Ask {
@@ -39,20 +40,35 @@ enum Commands {
     /// Run the UI-host hc events watcher and on-demand loopback bridge
     Watch,
     /// Deliver stdin payload from UI host to waiting agent-host request
-    Deliver {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
+    Deliver(DeliverArgs),
     /// Print non-secret request metadata JSON by req_id
     Meta {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
+        /// Request identifier (`req_<32-hex>`)
+        req_id: String,
     },
     /// Install, uninstall, or inspect UI-host watcher user service
     Service {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+}
+
+#[derive(Debug, Args, PartialEq, Eq)]
+struct DeliverArgs {
+    /// Request identifier (`req_<32-hex>`)
+    req_id: String,
+
+    /// Cancel the pending request without delivering secrets
+    #[arg(long, conflicts_with = "timeout")]
+    cancel: bool,
+
+    /// Optional cancellation reason (used with --cancel)
+    #[arg(long, requires = "cancel", default_value = "cancelled")]
+    reason: String,
+
+    /// Mark the pending request as timed out without delivering secrets
+    #[arg(long, conflicts_with = "cancel")]
+    timeout: bool,
 }
 
 #[derive(Debug, Args, PartialEq, Eq)]
@@ -131,16 +147,40 @@ fn run_exec_cli(args: ExecArgs) -> ExitCode {
     ExitCode::from(1)
 }
 
+fn run_with_tokio<F: std::future::Future<Output = ExitCode>>(fut: F) -> ExitCode {
+    match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt.block_on(fut),
+        Err(err) => {
+            eprintln!("herdr-veil: failed to initialize async runtime: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Commands::Askpass { args } => askpass::run_stub(args.into_iter()),
+        Commands::Askpass { prompt } => run_with_tokio(askpass::run_askpass(prompt)),
         Commands::Ask { args } => vault_mem::run_ask_stub(args.into_iter()),
         Commands::Exec(args) => run_exec_cli(args),
         Commands::Mcp => mcp::run_stub(),
         Commands::Watch => remote::run_watch_stub(),
-        Commands::Deliver { args } => remote::run_deliver_stub(args.into_iter()),
-        Commands::Meta { args } => protocol::run_meta_stub(args.into_iter()),
+        Commands::Deliver(args) => {
+            let mode = if args.cancel {
+                DeliverMode::Cancel {
+                    reason: args.reason,
+                }
+            } else if args.timeout {
+                DeliverMode::Timeout
+            } else {
+                DeliverMode::Stdin
+            };
+            run_with_tokio(remote::run_deliver(args.req_id, mode))
+        }
+        Commands::Meta { req_id } => protocol::run_meta(&req_id),
         Commands::Service { args } => service::run_stub(args.into_iter()),
     }
 }
@@ -261,5 +301,43 @@ mod tests {
         ])
         .unwrap();
         assert!(build_exec_spec(&dup_args).is_err());
+    }
+
+    #[test]
+    fn parses_deliver_and_meta_cli_arguments() {
+        let cli = Cli::try_parse_from([
+            "herdr-veil",
+            "deliver",
+            "req_0123456789abcdef0123456789abcdef",
+            "--cancel",
+            "--reason",
+            "user_aborted",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Deliver(args) => {
+                assert!(args.cancel);
+                assert!(!args.timeout);
+                assert_eq!(args.reason, "user_aborted");
+            }
+            other => panic!("expected deliver, got {other:?}"),
+        }
+
+        // --cancel and --timeout are mutually exclusive.
+        assert!(
+            Cli::try_parse_from([
+                "herdr-veil",
+                "deliver",
+                "req_0123456789abcdef0123456789abcdef",
+                "--cancel",
+                "--timeout",
+            ])
+            .is_err()
+        );
+
+        let meta_cli =
+            Cli::try_parse_from(["herdr-veil", "meta", "req_0123456789abcdef0123456789abcdef"])
+                .unwrap();
+        assert!(matches!(meta_cli.command, Commands::Meta { .. }));
     }
 }

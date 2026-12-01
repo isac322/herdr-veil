@@ -1,0 +1,710 @@
+//! Cross-platform, OS-restricted local IPC and non-secret request metadata store.
+//!
+//! - Unix (Linux/macOS): mode `0700` runtime directory + mode `0600` Unix Domain Socket
+//!   with peer UID verification.
+//! - Windows: current-session Named Pipe (`reject_remote_clients(true)`).
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::protocol::{
+    DeliverMessage, DeliveryOutcome, ProtocolError, RequestMetadata, is_valid_req_id,
+};
+
+/// Environment variable overriding the default per-user runtime directory.
+pub const RUNTIME_DIR_ENV: &str = "HERDR_VEIL_RUNTIME_DIR";
+
+/// Maximum serialized IPC message size (1 MiB).
+pub const MAX_IPC_MESSAGE_BYTES: usize = 1024 * 1024;
+
+#[cfg(unix)]
+const MAX_UNIX_SOCK_PATH_BYTES: usize = 100;
+const MAX_OUTCOME_BYTES: usize = 64 * 1024;
+
+/// Errors returned by local IPC transport and metadata operations.
+#[derive(Debug, Error)]
+pub enum IpcError {
+    #[error("invalid request id")]
+    InvalidRequestId,
+    #[error("unable to determine per-user runtime directory")]
+    RuntimeDirUnavailable,
+    #[error("insecure filesystem or peer permissions: {0}")]
+    InsecurePermissions(String),
+    #[error("IPC socket path exceeds OS length limit: {0}")]
+    PathTooLong(String),
+    #[error("timed out waiting for delivery over local IPC")]
+    Timeout,
+    #[error("delivered message req_id does not match expected listener req_id")]
+    RequestIdMismatch,
+    #[error("IPC payload exceeds {MAX_IPC_MESSAGE_BYTES} byte limit")]
+    PayloadTooLarge,
+    #[error(transparent)]
+    Protocol(#[from] ProtocolError),
+    #[error("IPC I/O error: {0}")]
+    Io(#[from] io::Error),
+}
+
+fn validate_req_id(req_id: &str) -> Result<(), IpcError> {
+    if !is_valid_req_id(req_id) {
+        return Err(IpcError::InvalidRequestId);
+    }
+    Ok(())
+}
+
+/// Resolves the per-user runtime directory for non-secret metadata and local sockets.
+pub fn runtime_dir() -> Result<PathBuf, IpcError> {
+    if let Some(override_dir) = std::env::var_os(RUNTIME_DIR_ENV)
+        && !override_dir.is_empty()
+    {
+        return Ok(PathBuf::from(override_dir));
+    }
+
+    #[cfg(unix)]
+    {
+        // Account for "/req_<32hex>.sock" (42 bytes) when enforcing Unix sun_path limits.
+        const SOCK_SUFFIX_BYTES: usize = 42;
+        let euid = unsafe { libc::geteuid() };
+
+        let candidate = if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR")
+            && !xdg.is_empty()
+        {
+            PathBuf::from(xdg).join("herdr-veil")
+        } else if let Some(home) = std::env::var_os("HOME")
+            && !home.is_empty()
+        {
+            PathBuf::from(home)
+                .join(".local")
+                .join("state")
+                .join("herdr-veil")
+                .join("run")
+        } else {
+            return Err(IpcError::RuntimeDirUnavailable);
+        };
+
+        if candidate.as_os_str().len() + SOCK_SUFFIX_BYTES <= MAX_UNIX_SOCK_PATH_BYTES {
+            Ok(candidate)
+        } else {
+            Ok(PathBuf::from(format!("/tmp/herdr-veil-{euid}")))
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA")
+            && !local_app_data.is_empty()
+        {
+            return Ok(PathBuf::from(local_app_data).join("herdr-veil").join("run"));
+        }
+        Ok(std::env::temp_dir().join("herdr-veil"))
+    }
+}
+
+/// Ensures `dir` exists as a non-symlink directory owned by the current user with `0700` mode on Unix.
+pub fn ensure_runtime_dir(dir: &Path) -> Result<(), IpcError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+
+        match fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(IpcError::InsecurePermissions(format!(
+                        "{} is not a real directory",
+                        dir.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(dir)?;
+            }
+            Err(err) => return Err(err.into()),
+        }
+
+        let meta = fs::symlink_metadata(dir)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(IpcError::InsecurePermissions(format!(
+                "{} is not a real directory",
+                dir.display()
+            )));
+        }
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return Err(IpcError::InsecurePermissions(format!(
+                "{} is owned by uid {}, expected {euid}",
+                dir.display(),
+                meta.uid()
+            )));
+        }
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        let updated = fs::symlink_metadata(dir)?;
+        if (updated.mode() & 0o777) != 0o700 {
+            return Err(IpcError::InsecurePermissions(format!(
+                "{} permissions {:o} != 0700",
+                dir.display(),
+                updated.mode() & 0o777
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)?;
+        Ok(())
+    }
+}
+
+/// Returns the non-secret metadata file path for `req_id` inside `dir`.
+pub fn metadata_path(dir: &Path, req_id: &str) -> Result<PathBuf, IpcError> {
+    validate_req_id(req_id)?;
+    Ok(dir.join(format!("{req_id}.meta.json")))
+}
+
+/// Atomically writes non-secret [`RequestMetadata`] to `<dir>/<req_id>.meta.json`.
+pub fn write_metadata(dir: &Path, meta: &RequestMetadata) -> Result<PathBuf, IpcError> {
+    validate_req_id(&meta.req_id)?;
+    ensure_runtime_dir(dir)?;
+
+    let final_path = metadata_path(dir, &meta.req_id)?;
+    let tmp_path = dir.join(format!("{}.meta.json.tmp", meta.req_id));
+    let bytes = serde_json::to_vec(meta).map_err(ProtocolError::from)?;
+
+    let write_res: Result<(), IpcError> = (|| {
+        use std::io::Write as _;
+
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(&bytes)?;
+        file.flush()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+        }
+        drop(file);
+        fs::rename(&tmp_path, &final_path)?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res?;
+    Ok(final_path)
+}
+
+/// Reads non-secret [`RequestMetadata`] for `req_id` from `dir`.
+pub fn read_metadata(dir: &Path, req_id: &str) -> Result<RequestMetadata, IpcError> {
+    let path = metadata_path(dir, req_id)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(IpcError::InsecurePermissions(format!(
+                "{} is not a regular file",
+                path.display()
+            )));
+        }
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return Err(IpcError::InsecurePermissions(format!(
+                "{} is owned by uid {}, expected {euid}",
+                path.display(),
+                meta.uid()
+            )));
+        }
+    }
+
+    let bytes = fs::read(&path)?;
+    let parsed: RequestMetadata = serde_json::from_slice(&bytes).map_err(ProtocolError::from)?;
+    if parsed.req_id != req_id {
+        return Err(IpcError::RequestIdMismatch);
+    }
+    Ok(parsed)
+}
+
+/// Removes the metadata file for `req_id`, ignoring missing files.
+pub fn remove_metadata(dir: &Path, req_id: &str) -> Result<(), IpcError> {
+    let path = metadata_path(dir, req_id)?;
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+async fn read_bounded_zeroizing<R>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Zeroizing<Vec<u8>>, IpcError>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut out = Zeroizing::new(Vec::new());
+    let mut chunk = Zeroizing::new([0u8; 8192]);
+    loop {
+        let n = reader.read(&mut *chunk).await?;
+        if n == 0 {
+            break;
+        }
+        if out.len().saturating_add(n) > max_bytes {
+            out.zeroize();
+            chunk.zeroize();
+            return Err(IpcError::PayloadTooLarge);
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+    chunk.zeroize();
+    Ok(out)
+}
+
+async fn handle_accepted_stream<S>(
+    mut stream: S,
+    expected_req_id: &str,
+) -> Result<DeliverMessage, IpcError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut raw = read_bounded_zeroizing(&mut stream, MAX_IPC_MESSAGE_BYTES).await?;
+    let parsed = serde_json::from_slice::<DeliverMessage>(&raw).map_err(ProtocolError::from);
+    raw.zeroize();
+    drop(raw);
+
+    let mut msg = match parsed {
+        Ok(msg) => msg,
+        Err(err) => {
+            let outcome = DeliveryOutcome::Failed {
+                message: "invalid delivery payload".into(),
+            };
+            if let Ok(bytes) = serde_json::to_vec(&outcome) {
+                let _ = stream.write_all(&bytes).await;
+                let _ = stream.shutdown().await;
+            }
+            return Err(err.into());
+        }
+    };
+
+    if msg.req_id() != expected_req_id {
+        msg.zeroize_secrets();
+        let outcome = DeliveryOutcome::Failed {
+            message: "request id mismatch".into(),
+        };
+        if let Ok(bytes) = serde_json::to_vec(&outcome) {
+            let _ = stream.write_all(&bytes).await;
+            let _ = stream.shutdown().await;
+        }
+        return Err(IpcError::RequestIdMismatch);
+    }
+
+    let ack = serde_json::to_vec(&DeliveryOutcome::Ok).map_err(ProtocolError::from)?;
+    if let Err(err) = stream.write_all(&ack).await {
+        msg.zeroize_secrets();
+        return Err(err.into());
+    }
+    if let Err(err) = stream.shutdown().await
+        && err.kind() != io::ErrorKind::BrokenPipe
+    {
+        msg.zeroize_secrets();
+        return Err(err.into());
+    }
+
+    Ok(msg)
+}
+
+#[cfg(unix)]
+mod platform {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    use tokio::net::{UnixListener, UnixStream};
+
+    /// Computes and validates the UDS path for `req_id` inside `dir`.
+    pub fn socket_path(dir: &Path, req_id: &str) -> Result<PathBuf, IpcError> {
+        validate_req_id(req_id)?;
+        let path = dir.join(format!("{req_id}.sock"));
+        let len = path.as_os_str().len();
+        if len > MAX_UNIX_SOCK_PATH_BYTES {
+            return Err(IpcError::PathTooLong(format!(
+                "{} ({len} bytes > {MAX_UNIX_SOCK_PATH_BYTES})",
+                path.display()
+            )));
+        }
+        Ok(path)
+    }
+
+    /// Single-request local IPC listener bound to a mode `0600` Unix Domain Socket.
+    pub struct RequestListener {
+        listener: UnixListener,
+        path: PathBuf,
+        req_id: String,
+    }
+
+    impl RequestListener {
+        /// Creates `dir` (`0700`) and binds `<dir>/<req_id>.sock` (`0600`).
+        pub fn bind(dir: &Path, req_id: &str) -> Result<Self, IpcError> {
+            ensure_runtime_dir(dir)?;
+            let path = socket_path(dir, req_id)?;
+            let listener = UnixListener::bind(&path)?;
+            if let Err(err) = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)) {
+                drop(listener);
+                let _ = fs::remove_file(&path);
+                return Err(err.into());
+            }
+            Ok(Self {
+                listener,
+                path,
+                req_id: req_id.to_owned(),
+            })
+        }
+
+        /// Returns the bound UDS path.
+        pub fn socket_path(&self) -> &Path {
+            &self.path
+        }
+
+        /// Waits up to `timeout` for a single same-UID delivery message.
+        pub async fn accept_delivery(
+            &mut self,
+            timeout: Duration,
+        ) -> Result<DeliverMessage, IpcError> {
+            let (stream, _addr) = tokio::time::timeout(timeout, self.listener.accept())
+                .await
+                .map_err(|_| IpcError::Timeout)??;
+
+            let cred = stream.peer_cred()?;
+            let expected_uid = unsafe { libc::geteuid() };
+            if cred.uid() != expected_uid {
+                return Err(IpcError::InsecurePermissions(format!(
+                    "peer uid {} != expected {expected_uid}",
+                    cred.uid()
+                )));
+            }
+
+            handle_accepted_stream(stream, &self.req_id).await
+        }
+    }
+
+    impl Drop for RequestListener {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+
+    /// Sends `msg` over the local UDS for `req_id` and returns the non-secret outcome.
+    pub async fn send_delivery(
+        dir: &Path,
+        req_id: &str,
+        msg: &DeliverMessage,
+    ) -> Result<DeliveryOutcome, IpcError> {
+        validate_req_id(req_id)?;
+        if msg.req_id() != req_id {
+            return Err(IpcError::RequestIdMismatch);
+        }
+        let path = socket_path(dir, req_id)?;
+
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            return Err(IpcError::InsecurePermissions(format!(
+                "socket path {} is a symlink",
+                path.display()
+            )));
+        }
+        let expected_uid = unsafe { libc::geteuid() };
+        if meta.uid() != expected_uid {
+            return Err(IpcError::InsecurePermissions(format!(
+                "socket {} owned by uid {}, expected {expected_uid}",
+                path.display(),
+                meta.uid()
+            )));
+        }
+
+        let mut stream = UnixStream::connect(&path).await?;
+        let cred = stream.peer_cred()?;
+        if cred.uid() != expected_uid {
+            return Err(IpcError::InsecurePermissions(format!(
+                "listener peer uid {} != expected {expected_uid}",
+                cred.uid()
+            )));
+        }
+
+        let mut payload = Zeroizing::new(serde_json::to_vec(msg).map_err(ProtocolError::from)?);
+        let write_res = stream.write_all(&payload).await;
+        payload.zeroize();
+        drop(payload);
+        write_res?;
+        stream.shutdown().await?;
+
+        let ack_bytes = read_bounded_zeroizing(&mut stream, MAX_OUTCOME_BYTES).await?;
+        let outcome: DeliveryOutcome =
+            serde_json::from_slice(&ack_bytes).map_err(ProtocolError::from)?;
+        Ok(outcome)
+    }
+}
+
+#[cfg(windows)]
+mod platform {
+    use super::*;
+    use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
+
+    fn pipe_name(req_id: &str) -> Result<String, IpcError> {
+        validate_req_id(req_id)?;
+        Ok(format!(r"\\.\pipe\herdr-veil-{req_id}"))
+    }
+
+    /// Single-request local IPC listener backed by a Windows Named Pipe.
+    pub struct RequestListener {
+        server: NamedPipeServer,
+        req_id: String,
+    }
+
+    impl RequestListener {
+        /// Creates `dir` and binds a local-only Named Pipe for `req_id`.
+        pub fn bind(dir: &Path, req_id: &str) -> Result<Self, IpcError> {
+            ensure_runtime_dir(dir)?;
+            let name = pipe_name(req_id)?;
+            let server = ServerOptions::new()
+                .first_pipe_instance(true)
+                .reject_remote_clients(true)
+                .create(&name)?;
+            Ok(Self {
+                server,
+                req_id: req_id.to_owned(),
+            })
+        }
+
+        /// Waits up to `timeout` for a single delivery message over the Named Pipe.
+        pub async fn accept_delivery(
+            &mut self,
+            timeout: Duration,
+        ) -> Result<DeliverMessage, IpcError> {
+            tokio::time::timeout(timeout, self.server.connect())
+                .await
+                .map_err(|_| IpcError::Timeout)??;
+            handle_accepted_stream(&mut self.server, &self.req_id).await
+        }
+    }
+
+    /// Sends `msg` over the Windows Named Pipe for `req_id`.
+    pub async fn send_delivery(
+        _dir: &Path,
+        req_id: &str,
+        msg: &DeliverMessage,
+    ) -> Result<DeliveryOutcome, IpcError> {
+        validate_req_id(req_id)?;
+        if msg.req_id() != req_id {
+            return Err(IpcError::RequestIdMismatch);
+        }
+        let name = pipe_name(req_id)?;
+        let mut client = ClientOptions::new().open(&name)?;
+
+        let mut payload = Zeroizing::new(serde_json::to_vec(msg).map_err(ProtocolError::from)?);
+        let write_res = client.write_all(&payload).await;
+        payload.zeroize();
+        drop(payload);
+        write_res?;
+        client.flush().await?;
+
+        let ack_bytes = read_bounded_zeroizing(&mut client, MAX_OUTCOME_BYTES).await?;
+        let outcome: DeliveryOutcome =
+            serde_json::from_slice(&ack_bytes).map_err(ProtocolError::from)?;
+        Ok(outcome)
+    }
+}
+
+pub use platform::{RequestListener, send_delivery};
+
+#[cfg(unix)]
+pub use platform::socket_path;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{FieldSpec, generate_req_id};
+    use std::collections::BTreeMap;
+
+    struct TempRuntimeDir {
+        path: PathBuf,
+    }
+
+    impl TempRuntimeDir {
+        fn new(tag: &str) -> Self {
+            let pid = std::process::id();
+            let req = generate_req_id().unwrap();
+            let short = &req[..12];
+            let path = PathBuf::from(format!("/tmp/hv-ipc-{tag}-{pid}-{short}"));
+            Self { path }
+        }
+    }
+
+    impl Drop for TempRuntimeDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_runtime_dir_and_metadata_enforce_restricted_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = TempRuntimeDir::new("perms");
+        let req_id = generate_req_id().unwrap();
+        let meta = RequestMetadata {
+            req_id: req_id.clone(),
+            machine: None,
+            terminal: Some("t5m".into()),
+            purpose: "Sudo test".into(),
+            fields: vec![FieldSpec::secret("password", "Password")],
+            bind_command: None,
+            ttl_secs: 60,
+            expires_at_ms: 1_700_000_000_000,
+        };
+
+        let meta_path = write_metadata(&tmp.path, &meta).unwrap();
+        let dir_mode = fs::symlink_metadata(&tmp.path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let file_mode = fs::symlink_metadata(&meta_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+
+        let loaded = read_metadata(&tmp.path, &req_id).unwrap();
+        assert_eq!(loaded, meta);
+
+        remove_metadata(&tmp.path, &req_id).unwrap();
+        assert!(!meta_path.exists());
+    }
+
+    #[test]
+    fn metadata_and_ipc_reject_path_traversal_req_ids() {
+        let tmp = TempRuntimeDir::new("badid");
+        assert!(matches!(
+            metadata_path(&tmp.path, "../escape"),
+            Err(IpcError::InvalidRequestId)
+        ));
+        assert!(matches!(
+            read_metadata(&tmp.path, "req_short"),
+            Err(IpcError::InvalidRequestId)
+        ));
+        assert!(matches!(
+            RequestListener::bind(&tmp.path, "../req_bad"),
+            Err(IpcError::InvalidRequestId)
+        ));
+    }
+
+    #[tokio::test]
+    async fn listener_and_send_delivery_roundtrip_submit_cancel_and_timeout() {
+        let tmp = TempRuntimeDir::new("rt");
+
+        // 1. Submit
+        let req_submit = generate_req_id().unwrap();
+        let mut listener = RequestListener::bind(&tmp.path, &req_submit).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::symlink_metadata(listener.socket_path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let mut fields = BTreeMap::new();
+        fields.insert("password".into(), Zeroizing::new("hunter2!".into()));
+        let msg = DeliverMessage::Submit {
+            req_id: req_submit.clone(),
+            fields,
+        };
+
+        let dir_clone = tmp.path.clone();
+        let id_clone = req_submit.clone();
+        let sender = tokio::spawn(async move { send_delivery(&dir_clone, &id_clone, &msg).await });
+
+        let received = listener
+            .accept_delivery(Duration::from_secs(5))
+            .await
+            .unwrap();
+        let outcome = sender.await.unwrap().unwrap();
+        assert_eq!(outcome, DeliveryOutcome::Ok);
+        match received {
+            DeliverMessage::Submit { req_id, fields } => {
+                assert_eq!(req_id, req_submit);
+                assert_eq!(fields.get("password").map(|s| s.as_str()), Some("hunter2!"));
+            }
+            other => panic!("expected Submit, got {other:?}"),
+        }
+
+        #[cfg(unix)]
+        let sock = listener.socket_path().to_path_buf();
+        drop(listener);
+        #[cfg(unix)]
+        assert!(!sock.exists());
+
+        // 2. Cancel
+        let req_cancel = generate_req_id().unwrap();
+        let mut listener_c = RequestListener::bind(&tmp.path, &req_cancel).unwrap();
+        let cancel_msg = DeliverMessage::Cancel {
+            req_id: req_cancel.clone(),
+            reason: "user_cancelled".into(),
+        };
+        let dir_c = tmp.path.clone();
+        let id_c = req_cancel.clone();
+        let sender_c = tokio::spawn(async move { send_delivery(&dir_c, &id_c, &cancel_msg).await });
+        let recv_c = listener_c
+            .accept_delivery(Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(sender_c.await.unwrap().unwrap(), DeliveryOutcome::Ok);
+        assert!(matches!(recv_c, DeliverMessage::Cancel { .. }));
+
+        // 3. Timeout message
+        let req_to = generate_req_id().unwrap();
+        let mut listener_t = RequestListener::bind(&tmp.path, &req_to).unwrap();
+        let to_msg = DeliverMessage::Timeout {
+            req_id: req_to.clone(),
+        };
+        let dir_t = tmp.path.clone();
+        let id_t = req_to.clone();
+        let sender_t = tokio::spawn(async move { send_delivery(&dir_t, &id_t, &to_msg).await });
+        let recv_t = listener_t
+            .accept_delivery(Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(sender_t.await.unwrap().unwrap(), DeliveryOutcome::Ok);
+        assert!(matches!(recv_t, DeliverMessage::Timeout { .. }));
+    }
+
+    #[tokio::test]
+    async fn listener_times_out_when_no_delivery_arrives() {
+        let tmp = TempRuntimeDir::new("timeout");
+        let req_id = generate_req_id().unwrap();
+        let mut listener = RequestListener::bind(&tmp.path, &req_id).unwrap();
+        let res = listener.accept_delivery(Duration::from_millis(30)).await;
+        assert!(matches!(res, Err(IpcError::Timeout)));
+    }
+}
