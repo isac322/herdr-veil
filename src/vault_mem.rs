@@ -1,10 +1,18 @@
 //! Ephemeral, single-use in-memory secret store with TTL and optional command binding.
 //!
-//! Secrets must never be persisted to disk or OS keychains.
+//! Secrets are never persisted to disk or OS keychains, and agent hosts run zero
+//! persistent daemons: `MemoryVault` lives strictly inside the session-scoped
+//! `herdr-veil mcp` process (or a short-lived `ask` process).
 
 use std::collections::BTreeMap;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
+
+/// Default TTL in seconds for an unused in-memory `ref_id`.
+pub const DEFAULT_TTL_SECS: u64 = 60;
+
+/// Maximum allowed TTL in seconds for an unused in-memory `ref_id`.
+pub const MAX_TTL_SECS: u64 = 300;
 
 /// Optional restriction pinning a secret ref to an exact command argv.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +97,11 @@ pub fn run_ask_stub(_args: impl Iterator<Item = String>) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ttl_bounds_are_sane() {
+        const { assert!(DEFAULT_TTL_SECS <= MAX_TTL_SECS) };
+    }
 
     #[test]
     fn take_is_single_use_and_enforces_binding() {
