@@ -13,15 +13,19 @@ Tell the user what `herdr-veil` installs and how it handles credentials, then wa
 
 ## 2. UI Host Installation (`herdr-app` Machine)
 
-After user approval, run:
+After user approval, clone the repository (or use an existing checkout) and run the installer:
 
 ```bash
+git clone https://github.com/isac322/herdr-veil.git
+cd herdr-veil
 python3 scripts/install.py --from-source --start-service --yes
 ```
 
 On Windows PowerShell:
 
 ```powershell
+git clone https://github.com/isac322/herdr-veil.git
+cd herdr-veil
 python scripts\install.py --from-source --start-service --yes
 ```
 
@@ -34,9 +38,9 @@ python scripts\install.py --from-source --start-service --yes
    hc machine ls --json
    ```
 2. If any reachable remote machines exist, list them for the user and ask approval before installing remotely.
-3. On each approved remote machine, copy/build the binary and run `--agent-only` (no UI mod and no background service):
+3. On each approved remote machine, clone or copy the source (or a prebuilt binary) and run `--agent-only` (no UI mod and no background service):
    ```bash
-   python3 scripts/install.py --agent-only --from-source --yes
+   git clone https://github.com/isac322/herdr-veil.git && cd herdr-veil && python3 scripts/install.py --agent-only --from-source --yes
    ```
    `herdr-veil watch` automatically probes standard user bin paths (`~/.local/bin`, `~/.nix-profile/bin`, `/etc/profiles/per-user/$USER/bin`, `/usr/local/bin`, `/opt/homebrew/bin`) when invoking `herdr-veil meta|deliver` over `hc exec`, so minimal-`PATH` `herdr-core` daemons work out of the box.
 
