@@ -478,3 +478,118 @@ fn watch_deduplicates_repeated_events_for_same_req_id() {
 
     watch_child.terminate();
 }
+
+#[test]
+fn watch_auto_discovers_herdr_veil_under_local_bin_when_hc_path_is_minimal() {
+    let h = MockWatchHarness::new("minpath", "submit", "min-path-secret-42");
+
+    let fake_home = h.root.join("fake-home");
+    let local_bin = fake_home.join(".local").join("bin");
+    fs::create_dir_all(&local_bin).unwrap();
+    std::os::unix::fs::symlink(herdr_veil_bin(), local_bin.join("herdr-veil")).unwrap();
+
+    // Replace mock hc with one whose `exec` strips PATH to `/usr/bin:/bin` and sets HOME=fake_home.
+    let min_hc = h.root.join("hc-minpath");
+    let hc_script = format!(
+        r#"#!/bin/sh
+set -eu
+LOG_FILE="{log_path}"
+FEED_FILE="{feed_path}"
+SEQ_FILE="{seq_path}"
+
+line="ARGV:"
+for a in "$@"; do
+  line="$line [$a]"
+done
+printf '%s\n' "$line" >> "$LOG_FILE"
+
+cmd="${{1:-}}"
+shift || true
+case "$cmd" in
+  events)
+    exec tail -n +1 -f "$FEED_FILE"
+    ;;
+  label)
+    term="${{1:?}}"
+    kv="${{2:?}}"
+    key="${{kv%%=*}}"
+    val="${{kv#*=}}"
+    cur="$(cat "$SEQ_FILE" 2>/dev/null || echo 1)"
+    next=$((cur + 1))
+    printf '%s\n' "$next" > "$SEQ_FILE"
+    if [ -n "$val" ]; then
+      printf '{{"jsonrpc":"2.0","method":"event","params":{{"data":{{"labels":{{"%s":"%s"}}}},"seq":%s,"terminal":"%s","type":"labels"}}}}\n' "$key" "$val" "$next" "$term" >> "$FEED_FILE"
+    else
+      printf '{{"jsonrpc":"2.0","method":"event","params":{{"data":{{"labels":{{}}}},"seq":%s,"terminal":"%s","type":"labels"}}}}\n' "$next" "$term" >> "$FEED_FILE"
+    fi
+    exit 0
+    ;;
+  exec)
+    stdin_mode=0
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --on) shift 2 ;;
+        -i) stdin_mode=1; shift ;;
+        --) shift; break ;;
+        *) shift ;;
+      esac
+    done
+    export PATH="/usr/bin:/bin"
+    export HOME="{fake_home}"
+    if [ "$stdin_mode" -eq 1 ]; then
+      exec "$@"
+    else
+      exec "$@" </dev/null
+    fi
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+"#,
+        log_path = h.log_file.display(),
+        feed_path = h.feed_file.display(),
+        seq_path = h.root.join("events-seq.txt").display(),
+        fake_home = fake_home.display(),
+    );
+    fs::write(&min_hc, hc_script).unwrap();
+    fs::set_permissions(&min_hc, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut watch_cmd = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut watch_cmd);
+    watch_cmd
+        .env("HERDR_VEIL_HC_BIN", &min_hc)
+        .env_remove(REMOTE_VEIL_BIN_ENV)
+        .arg("watch")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut watch_child = ChildGuard::spawn(watch_cmd);
+    std::thread::sleep(Duration::from_millis(150));
+
+    let mut askpass_cmd = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut askpass_cmd);
+    askpass_cmd
+        .env("HERDR_VEIL_HC_BIN", &min_hc)
+        .env("HC_TERMINAL_ID", "t75")
+        .env("HERDR_VEIL_ASKPASS_TIMEOUT_SECS", "15")
+        .args(["askpass", "Sudo password:"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let out = askpass_cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "min-path-secret-42\n"
+    );
+    h.wait_until_clean(Duration::from_secs(3));
+    assert!(!h.read_log().contains("min-path-secret-42"));
+
+    watch_child.terminate();
+}

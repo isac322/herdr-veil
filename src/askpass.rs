@@ -289,8 +289,11 @@ where
 
 /// Executes the `herdr-veil askpass` lifecycle and writes the secret once to `stdout` on success.
 pub async fn run_askpass(prompt_args: Vec<String>) -> ExitCode {
-    let Some(terminal) = HcClient::current_terminal_id() else {
-        eprintln!("herdr-veil askpass: HC_TERMINAL_ID is not set");
+    let hc = HcClient::from_env();
+    let Some(terminal) = hc.resolve_terminal_id().await else {
+        eprintln!(
+            "herdr-veil askpass: unable to determine terminal id (HC_TERMINAL_ID unset and ancestor PID lookup failed)"
+        );
         return ExitCode::from(1);
     };
 
@@ -303,7 +306,6 @@ pub async fn run_askpass(prompt_args: Vec<String>) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let hc = HcClient::from_env();
 
     let outcome = match request_dialog_delivery(
         &runtime_dir,

@@ -38,7 +38,7 @@ python scripts\install.py --from-source --start-service --yes
    ```bash
    python3 scripts/install.py --agent-only --from-source --yes
    ```
-   Ensure `~/.local/bin` is in `PATH` on that host so `hc exec --on <machine> -- herdr-veil meta|deliver` resolves it.
+   `herdr-veil watch` automatically probes standard user bin paths (`~/.local/bin`, `~/.nix-profile/bin`, `/etc/profiles/per-user/$USER/bin`, `/usr/local/bin`, `/opt/homebrew/bin`) when invoking `herdr-veil meta|deliver` over `hc exec`, so minimal-`PATH` `herdr-core` daemons work out of the box.
 
 ## 4. Verification
 
@@ -50,7 +50,7 @@ python scripts\install.py --from-source --start-service --yes
    ```bash
    herdr-app check ~/.config/herdr-app/mods/herdr-veil
    ```
-3. Configure your coding agent's MCP server (`herdr-veil mcp`) or use `herdr-veil ask` / `herdr-veil-askpass` using the snippets printed by `install.py` (see `agents/SKILL.md`).
+3. Register `herdr-veil mcp` in your coding agent config (no `env_vars` overrides or `sudo` wrappers required; `SUDO_ASKPASS` / `agents/SKILL.md` are optional). See the snippets printed by `install.py` or `README.md`.
 
 ## 5. Uninstall
 

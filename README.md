@@ -35,7 +35,7 @@ python3 scripts/uninstall.py
 
 ### MCP Harnesses (`agy`, `claude`, `codex`, `omp`)
 
-Register `herdr-veil mcp` as a stdio MCP server in your harness configuration:
+Register `herdr-veil mcp` as a stdio MCP server with no extra wrapper scripts or `env_vars` overrides (`HC_TERMINAL_ID` is auto-discovered via ancestor PIDs, and `XDG_RUNTIME_DIR` mismatches fall back automatically):
 
 - **Claude Code / Agy / OMP (`mcpServers` JSON)**:
   ```json
@@ -61,7 +61,7 @@ The model calls `request_secret` and receives a single-use `ref_<instance_id>_<h
 herdr-veil exec --ref <ref_id> --env secret=API_TOKEN -- curl -fsS https://api.example.com
 ```
 
-`herdr-veil exec` auto-discovers the originating `mcp` session's restricted local IPC socket/pipe from `<instance_id>`, enforces any approved `bind_command`, injects secrets only into the child (`--env`, `--stdin`, or Unix `--fd`), and redacts raw, Base64, and URL-encoded forms from `stdout`/`stderr` with `[REDACTED]`.
+`herdr-veil exec` auto-discovers the originating `mcp` session's restricted local IPC socket/pipe from `<instance_id>`, enforces any approved `bind_command`, injects secrets only into the child (`--env`, `--stdin`, or Unix `--fd`), and redacts raw, Base64, and URL-encoded forms from `stdout`/`stderr` with `[REDACTED]` at synchronized line boundaries.
 
 ### Standalone `ask` (for non-MCP harnesses like `pi`)
 
@@ -73,9 +73,9 @@ herdr-veil ask \
   -- docker login ghcr.io -u octocat --password-stdin
 ```
 
-### Interactive Prompts (`sudo`, `ssh`, `git`)
+### Interactive Prompts (`sudo`, `ssh`, `git`) — Optional Shell Setup
 
-`scripts/install.py` installs a `herdr-veil-askpass` alias alongside `herdr-veil`:
+`scripts/install.py` installs `herdr-veil-askpass` alongside `herdr-veil`. Agents can pass it per command (`SUDO_ASKPASS=herdr-veil-askpass sudo -A ...`) without touching shell rc files, or you can export it globally:
 
 ```sh
 export SUDO_ASKPASS="$HOME/.local/bin/herdr-veil-askpass"

@@ -1,15 +1,18 @@
 //! `herdr-core` (`hc`) signaling, event/snapshot parsing, and stdin-pipe delivery bridge.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::Value;
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{
+    AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, BufReader,
+};
 use tokio::process::Command;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -478,6 +481,164 @@ impl VeilLabelTracker {
     }
 }
 
+/// Minimal terminal identity/PID record parsed from `hc ls --json`,
+/// `hc events --json` snapshots, or `hc get --json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalPidInfo {
+    pub address: String,
+    pub state: Option<String>,
+    pub pid: Option<u32>,
+    pub foreground_pid: Option<u32>,
+}
+
+fn parse_one_terminal_pid(obj: &serde_json::Map<String, Value>) -> Option<TerminalPidInfo> {
+    let address = obj.get("address").and_then(Value::as_str)?.to_owned();
+    let state = obj.get("state").and_then(Value::as_str).map(str::to_owned);
+    let pid = obj
+        .get("pid")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    let foreground_pid = obj
+        .get("foreground")
+        .and_then(Value::as_object)
+        .and_then(|fg| fg.get("pid"))
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    Some(TerminalPidInfo {
+        address,
+        state,
+        pid,
+        foreground_pid,
+    })
+}
+
+/// Parses terminal PID descriptors from `hc ls --json`, `hc events --json` snapshots,
+/// bare arrays, or `hc get <terminal> --json`.
+pub fn parse_terminals_pid_json(bytes: &[u8]) -> Result<Vec<TerminalPidInfo>, RemoteError> {
+    let value: Value = serde_json::from_slice(bytes)
+        .map_err(|err| RemoteError::InvalidEventJson(err.to_string()))?;
+    match value {
+        Value::Array(items) => Ok(items
+            .iter()
+            .filter_map(Value::as_object)
+            .filter_map(parse_one_terminal_pid)
+            .collect()),
+        Value::Object(ref obj) => {
+            if let Some(terms) = obj.get("terminals").and_then(Value::as_array) {
+                Ok(terms
+                    .iter()
+                    .filter_map(Value::as_object)
+                    .filter_map(parse_one_terminal_pid)
+                    .collect())
+            } else if let Some(single) = parse_one_terminal_pid(obj) {
+                Ok(vec![single])
+            } else {
+                Err(RemoteError::InvalidEventJson(
+                    "expected `terminals` array or terminal object".into(),
+                ))
+            }
+        }
+        _ => Err(RemoteError::InvalidEventJson(
+            "expected JSON array or object".into(),
+        )),
+    }
+}
+
+/// Selects the best matching local terminal for an ordered ancestor PID list
+/// (closest ancestor first), preferring `live` terminals.
+pub fn match_terminal_by_ancestor_pids(
+    terminals: &[TerminalPidInfo],
+    ancestors: &[u32],
+) -> Option<String> {
+    let mut best: Option<(u8, usize, &str)> = None;
+    for term in terminals {
+        if term.address.contains('/') {
+            continue;
+        }
+        let rank = [term.foreground_pid, term.pid]
+            .into_iter()
+            .flatten()
+            .filter_map(|tpid| ancestors.iter().position(|&anc| anc == tpid))
+            .min();
+        let Some(anc_idx) = rank else {
+            continue;
+        };
+        let state_tier = if term.state.as_deref() == Some("live") {
+            0u8
+        } else {
+            1u8
+        };
+        let candidate = (state_tier, anc_idx, term.address.as_str());
+        if best.is_none_or(|cur| candidate < cur) {
+            best = Some(candidate);
+        }
+    }
+    best.map(|(_, _, addr)| addr.to_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn read_ppid_proc(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rparen = stat.rfind(')')?;
+    let rest = stat.get(rparen + 1..)?.trim_start();
+    // Fields after `(comm)`: state ppid ...
+    let ppid_str = rest.split_whitespace().nth(1)?;
+    ppid_str.parse::<u32>().ok()
+}
+
+#[cfg(unix)]
+fn read_ppid_unix(pid: u32) -> Option<u32> {
+    if let Ok(out) = std::process::Command::new("ps")
+        .args(["-o", "ppid=", "-p", &pid.to_string()])
+        .stdin(Stdio::null())
+        .output()
+        && out.status.success()
+        && let Ok(ppid) = String::from_utf8_lossy(&out.stdout).trim().parse::<u32>()
+    {
+        return Some(ppid);
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(ppid) = read_ppid_proc(pid) {
+        return Some(ppid);
+    }
+    None
+}
+
+/// Collects the current process PID and its ancestor PIDs up to PID 1.
+pub fn collect_ancestor_pids() -> Vec<u32> {
+    let mut ancestors = Vec::new();
+    let mut seen = HashSet::new();
+    let mut pid = std::process::id();
+
+    #[cfg(unix)]
+    {
+        for _ in 0..64 {
+            if pid == 0 || !seen.insert(pid) {
+                break;
+            }
+            ancestors.push(pid);
+            if pid == 1 {
+                break;
+            }
+            let Some(ppid) = read_ppid_unix(pid) else {
+                break;
+            };
+            if ppid <= 1 || ppid == pid {
+                break;
+            }
+            pid = ppid;
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (&mut seen, pid);
+        ancestors.push(std::process::id());
+    }
+
+    ancestors
+}
+
 /// Thin wrapper around the `hc` (`herdr-core`) CLI.
 #[derive(Debug, Clone)]
 pub struct HcClient {
@@ -503,6 +664,100 @@ impl HcClient {
         std::env::var(HC_TERMINAL_ID_ENV)
             .ok()
             .filter(|v| !v.trim().is_empty())
+    }
+
+    /// Resolves the current terminal ID from `$HC_TERMINAL_ID`, falling back to
+    /// walking ancestor PIDs against `hc` terminal metadata when stripped by a harness.
+    pub async fn resolve_terminal_id(&self) -> Option<String> {
+        if let Some(id) = Self::current_terminal_id() {
+            return Some(id);
+        }
+        let ancestors = collect_ancestor_pids();
+        self.resolve_terminal_id_for_ancestors(&ancestors).await
+    }
+
+    /// Resolves a local terminal matching `ancestors` via `hc ls --json`,
+    /// `hc events --json` initial snapshot, or `hc get <addr> --json`.
+    pub async fn resolve_terminal_id_for_ancestors(&self, ancestors: &[u32]) -> Option<String> {
+        if ancestors.is_empty() {
+            return None;
+        }
+
+        let mut ls_live_addrs: Vec<String> = Vec::new();
+        if let Ok(out) = Command::new(&self.bin)
+            .args(["ls", "--json"])
+            .stdin(Stdio::null())
+            .output()
+            .await
+            && out.status.success()
+            && let Ok(terms) = parse_terminals_pid_json(&out.stdout)
+        {
+            if let Some(matched) = match_terminal_by_ancestor_pids(&terms, ancestors) {
+                return Some(matched);
+            }
+            ls_live_addrs = terms
+                .into_iter()
+                .filter(|t| !t.address.contains('/') && t.state.as_deref() == Some("live"))
+                .map(|t| t.address)
+                .collect();
+        }
+
+        // `hc ls --json` may omit `pid`/`foreground`; read the first snapshot line from `hc events --json`.
+        if let Some(matched) = self.match_from_events_snapshot(ancestors).await {
+            return Some(matched);
+        }
+
+        // Last-resort fallback: inspect individual live terminals via `hc get <addr> --json`.
+        for addr in ls_live_addrs {
+            if let Ok(out) = Command::new(&self.bin)
+                .args(["get", &addr, "--json"])
+                .stdin(Stdio::null())
+                .output()
+                .await
+                && out.status.success()
+                && let Ok(terms) = parse_terminals_pid_json(&out.stdout)
+                && let Some(matched) = match_terminal_by_ancestor_pids(&terms, ancestors)
+            {
+                return Some(matched);
+            }
+        }
+
+        None
+    }
+
+    async fn match_from_events_snapshot(&self, ancestors: &[u32]) -> Option<String> {
+        let mut child = Command::new(&self.bin)
+            .args(["events", "--json"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .ok()?;
+
+        let stdout = child.stdout.take()?;
+        let mut lines = BufReader::new(stdout).lines();
+
+        let matched = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Ok(Some(line)) = lines.next_line().await {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(terms) = parse_terminals_pid_json(trimmed.as_bytes()) {
+                    return match_terminal_by_ancestor_pids(&terms, ancestors);
+                }
+                break;
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten();
+
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        matched
     }
 
     /// Returns the configured executable path.
@@ -752,10 +1007,13 @@ where
         },
     };
 
-    let terminal_hint = ipc::read_metadata(runtime_dir, req_id)
+    let terminal_hint = match ipc::read_metadata(runtime_dir, req_id)
         .ok()
         .and_then(|meta| meta.terminal)
-        .or_else(HcClient::current_terminal_id);
+    {
+        Some(t) => Some(t),
+        None => hc.resolve_terminal_id().await,
+    };
 
     let send_res = ipc::send_delivery(runtime_dir, req_id, &msg).await;
     msg.zeroize_secrets();
@@ -778,7 +1036,7 @@ pub async fn run_deliver(req_id: String, mode: DeliverMode) -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let runtime_dir = match ipc::runtime_dir() {
+    let runtime_dir = match ipc::find_request_dir(&req_id) {
         Ok(dir) => dir,
         Err(err) => {
             eprintln!("herdr-veil deliver: {err}");
@@ -987,5 +1245,67 @@ mod tests {
             }]
         );
         assert!(tracker.active_requests().is_empty());
+    }
+
+    #[test]
+    fn ancestor_pid_matcher_handles_ls_events_get_and_prefers_live_local_closest() {
+        let payload = br#"{
+          "channel": null,
+          "seq": 67431,
+          "terminals": [
+            {"address": "mac-mini/t7", "state": "live", "pid": 4000, "foreground": {"pid": 4100}},
+            {"address": "t1old", "state": "finished", "pid": 4100, "foreground": null},
+            {"address": "t2parent", "state": "live", "pid": 3000, "foreground": {"pid": 3000}},
+            {"address": "t5m", "state": "live", "pid": 3000, "foreground": {"pid": 4100}}
+          ]
+        }"#;
+        let terms = parse_terminals_pid_json(payload).unwrap();
+        // Ancestors ordered child -> parent -> grandparent: [4200, 4100, 3000].
+        // t1old is finished, mac-mini/t7 is remote, t5m matches closer ancestor 4100 (idx 1) vs t2parent (idx 2).
+        let matched = match_terminal_by_ancestor_pids(&terms, &[4200, 4100, 3000]);
+        assert_eq!(matched.as_deref(), Some("t5m"));
+
+        // Single object `hc get --json` payload works too.
+        let get_payload = br#"{"address":"t9","state":"live","pid":111,"foreground":{"pid":222}}"#;
+        let get_terms = parse_terminals_pid_json(get_payload).unwrap();
+        assert_eq!(
+            match_terminal_by_ancestor_pids(&get_terms, &[222, 111]).as_deref(),
+            Some("t9")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resolve_terminal_id_falls_back_from_summary_ls_to_events_snapshot() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let pid = std::process::id();
+        let dir = PathBuf::from(format!("/tmp/hv-anc-test-{pid}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hc_bin = dir.join("hc");
+
+        let script = r#"#!/bin/sh
+case "$1" in
+  ls)
+    printf '{"hidden_finished":0,"terminals":[{"address":"t3w","state":"live"},{"address":"t5m","state":"live"}]}\n'
+    ;;
+  events)
+    printf '{"channel":null,"seq":10,"terminals":[{"address":"t3w","state":"live","pid":11111,"foreground":null},{"address":"t5m","state":"live","pid":22222,"foreground":{"pid":33333}}]}\n'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#;
+        std::fs::write(&hc_bin, script).unwrap();
+        std::fs::set_permissions(&hc_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let client = HcClient::new(&hc_bin);
+        let resolved = client
+            .resolve_terminal_id_for_ancestors(&[44444, 33333, 22222])
+            .await;
+        assert_eq!(resolved.as_deref(), Some("t5m"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

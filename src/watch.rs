@@ -655,12 +655,28 @@ async fn handle_http_connection(
     }
 }
 
+const REMOTE_VEIL_SH_RESOLVER: &str = r#"p=$(command -v herdr-veil 2>/dev/null || true)
+if [ -z "$p" ]; then
+  u=${USER:-$(id -un 2>/dev/null || true)}
+  for d in "$HOME/.local/bin" "$HOME/.nix-profile/bin" "/etc/profiles/per-user/$u/bin" /usr/local/bin /opt/homebrew/bin; do
+    if [ -n "$d" ] && [ -x "$d/herdr-veil" ]; then
+      p="$d/herdr-veil"
+      break
+    fi
+  done
+fi
+if [ -z "$p" ]; then
+  echo "herdr-veil: binary not found in PATH or standard user bin directories" >&2
+  exit 127
+fi
+exec "$p" "$@""#;
+
 /// Configuration for [`run_watch_loop`] and [`handle_veil_request`].
 #[derive(Debug, Clone)]
 pub struct WatchConfig {
     pub hc: HcClient,
     pub herdr_app_bin: PathBuf,
-    pub remote_veil_bin: String,
+    pub remote_veil_bin: Option<String>,
     pub state_dir: PathBuf,
     pub initial_backoff: Duration,
     pub max_backoff: Duration,
@@ -674,8 +690,8 @@ impl WatchConfig {
             .map_or_else(|| PathBuf::from("herdr-app"), PathBuf::from);
         let remote_veil_bin = std::env::var(REMOTE_VEIL_BIN_ENV)
             .ok()
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| "herdr-veil".to_owned());
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
 
         Ok(Self {
             hc: HcClient::from_env(),
@@ -685,6 +701,86 @@ impl WatchConfig {
             initial_backoff: INITIAL_BACKOFF,
             max_backoff: MAX_BACKOFF,
         })
+    }
+
+    fn build_sh_resolved_argv(&self, args: &[String]) -> Vec<String> {
+        let mut argv = Vec::with_capacity(4 + args.len());
+        argv.push("sh".to_owned());
+        argv.push("-c".to_owned());
+        argv.push(REMOTE_VEIL_SH_RESOLVER.to_owned());
+        argv.push("herdr-veil-resolve".to_owned());
+        argv.extend(args.iter().cloned());
+        argv
+    }
+
+    fn build_bare_argv(&self, args: &[String]) -> Vec<String> {
+        let bin = self
+            .remote_veil_bin
+            .as_deref()
+            .unwrap_or("herdr-veil")
+            .to_owned();
+        let mut argv = Vec::with_capacity(1 + args.len());
+        argv.push(bin);
+        argv.extend(args.iter().cloned());
+        argv
+    }
+
+    fn should_fallback_from_sh(err: &RemoteError) -> bool {
+        match err {
+            RemoteError::CommandFailed { status, stderr, .. } => {
+                if stderr.contains("herdr-veil: binary not found") {
+                    return false;
+                }
+                let lc = stderr.to_ascii_lowercase();
+                status.is_none()
+                    || lc.contains("spawn_failed")
+                    || lc.contains("no such file")
+                    || lc.contains("cannot find the file")
+                    || (lc.contains("sh") && lc.contains("not found"))
+            }
+            _ => false,
+        }
+    }
+
+    async fn exec_remote_stdout(
+        &self,
+        machine: Option<&str>,
+        args: &[String],
+    ) -> Result<Vec<u8>, RemoteError> {
+        if self.remote_veil_bin.is_some() {
+            let argv = self.build_bare_argv(args);
+            return self.hc.exec_stdout(machine, &argv).await;
+        }
+        let sh_argv = self.build_sh_resolved_argv(args);
+        match self.hc.exec_stdout(machine, &sh_argv).await {
+            Ok(out) => Ok(out),
+            Err(err) if Self::should_fallback_from_sh(&err) => {
+                let bare = self.build_bare_argv(args);
+                self.hc.exec_stdout(machine, &bare).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn exec_remote_stdin(
+        &self,
+        machine: Option<&str>,
+        args: &[String],
+        stdin_bytes: &[u8],
+    ) -> Result<Vec<u8>, RemoteError> {
+        if self.remote_veil_bin.is_some() {
+            let argv = self.build_bare_argv(args);
+            return self.hc.exec_stdin(machine, &argv, stdin_bytes).await;
+        }
+        let sh_argv = self.build_sh_resolved_argv(args);
+        match self.hc.exec_stdin(machine, &sh_argv, stdin_bytes).await {
+            Ok(out) => Ok(out),
+            Err(err) if Self::should_fallback_from_sh(&err) => {
+                let bare = self.build_bare_argv(args);
+                self.hc.exec_stdin(machine, &bare, stdin_bytes).await
+            }
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -712,25 +808,19 @@ async fn send_remote_cancel(
     req_id: &str,
     reason: &str,
 ) {
-    let argv = vec![
-        config.remote_veil_bin.clone(),
+    let args = vec![
         "deliver".into(),
         req_id.to_owned(),
         "--cancel".into(),
         "--reason".into(),
         reason.to_owned(),
     ];
-    let _ = config.hc.exec_stdout(machine, &argv).await;
+    let _ = config.exec_remote_stdout(machine, &args).await;
 }
 
 async fn send_remote_timeout(config: &WatchConfig, machine: Option<&str>, req_id: &str) {
-    let argv = vec![
-        config.remote_veil_bin.clone(),
-        "deliver".into(),
-        req_id.to_owned(),
-        "--timeout".into(),
-    ];
-    let _ = config.hc.exec_stdout(machine, &argv).await;
+    let args = vec!["deliver".into(), req_id.to_owned(), "--timeout".into()];
+    let _ = config.exec_remote_stdout(machine, &args).await;
 }
 
 async fn open_herdr_app_dialog(herdr_app_bin: &Path) -> Result<(), WatchError> {
@@ -766,12 +856,8 @@ where
     }
     let machine = address.machine.as_deref();
 
-    let meta_argv = vec![
-        config.remote_veil_bin.clone(),
-        "meta".into(),
-        req_id.to_owned(),
-    ];
-    let meta_bytes = config.hc.exec_stdout(machine, &meta_argv).await?;
+    let meta_args = vec!["meta".into(), req_id.to_owned()];
+    let meta_bytes = config.exec_remote_stdout(machine, &meta_args).await?;
     let meta: RequestMetadata = serde_json::from_slice(&meta_bytes)
         .map_err(|err| WatchError::InvalidMetadata(req_id.to_owned(), err.to_string()))?;
     if meta.req_id != req_id {
@@ -826,12 +912,10 @@ where
             msg.zeroize_secrets();
             drop(msg);
 
-            let deliver_argv = vec![
-                config.remote_veil_bin.clone(),
-                "deliver".into(),
-                req_id.to_owned(),
-            ];
-            let res = config.hc.exec_stdin(machine, &deliver_argv, &payload).await;
+            let deliver_args = vec!["deliver".into(), req_id.to_owned()];
+            let res = config
+                .exec_remote_stdin(machine, &deliver_args, &payload)
+                .await;
             payload.zeroize();
             res?;
             Ok(())

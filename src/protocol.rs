@@ -484,15 +484,7 @@ pub fn run_meta(req_id: &str) -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let dir = match crate::ipc::runtime_dir() {
-        Ok(dir) => dir,
-        Err(err) => {
-            eprintln!("herdr-veil meta: {err}");
-            return ExitCode::from(1);
-        }
-    };
-
-    let meta = match crate::ipc::read_metadata(&dir, req_id) {
+    let meta = match crate::ipc::read_metadata_from_candidates(req_id) {
         Ok(meta) => meta,
         Err(err) => {
             eprintln!("herdr-veil meta: {err}");

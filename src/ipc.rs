@@ -73,52 +73,102 @@ fn validate_req_id(req_id: &str) -> Result<(), IpcError> {
     Ok(())
 }
 
-/// Resolves the per-user runtime directory for non-secret metadata and local sockets.
-pub fn runtime_dir() -> Result<PathBuf, IpcError> {
-    if let Some(override_dir) = std::env::var_os(RUNTIME_DIR_ENV)
-        && !override_dir.is_empty()
+#[cfg(unix)]
+fn push_unix_candidate_if_fits(out: &mut Vec<PathBuf>, candidate: PathBuf) {
+    // Account for "/req_<32hex>.sock" (42 bytes) when enforcing Unix sun_path limits.
+    const SOCK_SUFFIX_BYTES: usize = 42;
+    if candidate.as_os_str().len() + SOCK_SUFFIX_BYTES <= MAX_UNIX_SOCK_PATH_BYTES
+        && !out.contains(&candidate)
     {
-        return Ok(PathBuf::from(override_dir));
+        out.push(candidate);
+    }
+}
+
+/// Pure helper computing ordered runtime directory candidates from explicit environment values.
+pub fn runtime_dir_candidates_from(
+    override_dir: Option<&std::ffi::OsStr>,
+    xdg_runtime_dir: Option<&std::ffi::OsStr>,
+    home_dir: Option<&std::ffi::OsStr>,
+    local_app_data: Option<&std::ffi::OsStr>,
+    euid: u32,
+) -> Result<Vec<PathBuf>, IpcError> {
+    if let Some(dir) = override_dir
+        && !dir.is_empty()
+    {
+        return Ok(vec![PathBuf::from(dir)]);
     }
 
     #[cfg(unix)]
     {
-        // Account for "/req_<32hex>.sock" (42 bytes) when enforcing Unix sun_path limits.
-        const SOCK_SUFFIX_BYTES: usize = 42;
-        let euid = unsafe { libc::geteuid() };
-
-        let candidate = if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR")
+        let _ = local_app_data;
+        let mut candidates = Vec::new();
+        if let Some(xdg) = xdg_runtime_dir
             && !xdg.is_empty()
         {
-            PathBuf::from(xdg).join("herdr-veil")
-        } else if let Some(home) = std::env::var_os("HOME")
+            push_unix_candidate_if_fits(&mut candidates, PathBuf::from(xdg).join("herdr-veil"));
+        }
+        if let Some(home) = home_dir
             && !home.is_empty()
         {
-            PathBuf::from(home)
-                .join(".local")
-                .join("state")
-                .join("herdr-veil")
-                .join("run")
-        } else {
-            return Err(IpcError::RuntimeDirUnavailable);
-        };
-
-        if candidate.as_os_str().len() + SOCK_SUFFIX_BYTES <= MAX_UNIX_SOCK_PATH_BYTES {
-            Ok(candidate)
-        } else {
-            Ok(PathBuf::from(format!("/tmp/herdr-veil-{euid}")))
+            push_unix_candidate_if_fits(
+                &mut candidates,
+                PathBuf::from(home)
+                    .join(".local")
+                    .join("state")
+                    .join("herdr-veil")
+                    .join("run"),
+            );
         }
+        let tmp_fallback = PathBuf::from(format!("/tmp/herdr-veil-{euid}"));
+        if !candidates.contains(&tmp_fallback) {
+            candidates.push(tmp_fallback);
+        }
+        Ok(candidates)
     }
 
     #[cfg(windows)]
     {
-        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA")
-            && !local_app_data.is_empty()
+        let _ = (xdg_runtime_dir, home_dir, euid);
+        let mut candidates = Vec::new();
+        if let Some(local) = local_app_data
+            && !local.is_empty()
         {
-            return Ok(PathBuf::from(local_app_data).join("herdr-veil").join("run"));
+            candidates.push(PathBuf::from(local).join("herdr-veil").join("run"));
         }
-        Ok(std::env::temp_dir().join("herdr-veil"))
+        let temp_fallback = std::env::temp_dir().join("herdr-veil");
+        if !candidates.contains(&temp_fallback) {
+            candidates.push(temp_fallback);
+        }
+        Ok(candidates)
     }
+}
+
+/// Returns ordered candidate per-user runtime directories for IPC/metadata fallback probing.
+pub fn runtime_dir_candidates() -> Result<Vec<PathBuf>, IpcError> {
+    let override_dir = std::env::var_os(RUNTIME_DIR_ENV);
+    let xdg = std::env::var_os("XDG_RUNTIME_DIR");
+    let home = std::env::var_os("HOME");
+    let local_app_data = std::env::var_os("LOCALAPPDATA");
+    #[cfg(unix)]
+    let euid = unsafe { libc::geteuid() };
+    #[cfg(not(unix))]
+    let euid = 0;
+
+    runtime_dir_candidates_from(
+        override_dir.as_deref(),
+        xdg.as_deref(),
+        home.as_deref(),
+        local_app_data.as_deref(),
+        euid,
+    )
+}
+
+/// Resolves the primary per-user runtime directory for non-secret metadata and local sockets.
+pub fn runtime_dir() -> Result<PathBuf, IpcError> {
+    runtime_dir_candidates()?
+        .into_iter()
+        .next()
+        .ok_or(IpcError::RuntimeDirUnavailable)
 }
 
 /// Ensures `dir` exists as a non-symlink directory owned by the current user with `0700` mode on Unix.
@@ -256,6 +306,56 @@ pub fn read_metadata(dir: &Path, req_id: &str) -> Result<RequestMetadata, IpcErr
         return Err(IpcError::RequestIdMismatch);
     }
     Ok(parsed)
+}
+
+/// Reads non-secret [`RequestMetadata`] for `req_id` by probing `dirs` in order.
+pub fn read_metadata_in_candidates(
+    dirs: &[PathBuf],
+    req_id: &str,
+) -> Result<RequestMetadata, IpcError> {
+    validate_req_id(req_id)?;
+    let mut last_err: Option<IpcError> = None;
+    for dir in dirs {
+        match read_metadata(dir, req_id) {
+            Ok(meta) => return Ok(meta),
+            Err(IpcError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
+                last_err = Some(IpcError::Io(err));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or(IpcError::RuntimeDirUnavailable))
+}
+
+/// Reads non-secret [`RequestMetadata`] for `req_id` across [`runtime_dir_candidates`].
+pub fn read_metadata_from_candidates(req_id: &str) -> Result<RequestMetadata, IpcError> {
+    let dirs = runtime_dir_candidates()?;
+    read_metadata_in_candidates(&dirs, req_id)
+}
+
+/// Finds the runtime directory holding `req_id`'s socket or metadata across `dirs`.
+pub fn find_request_dir_in_candidates(dirs: &[PathBuf], req_id: &str) -> Result<PathBuf, IpcError> {
+    validate_req_id(req_id)?;
+    for dir in dirs {
+        #[cfg(unix)]
+        if let Ok(sock) = socket_path(dir, req_id)
+            && sock.exists()
+        {
+            return Ok(dir.clone());
+        }
+        if let Ok(meta) = metadata_path(dir, req_id)
+            && meta.exists()
+        {
+            return Ok(dir.clone());
+        }
+    }
+    dirs.first().cloned().ok_or(IpcError::RuntimeDirUnavailable)
+}
+
+/// Finds the runtime directory holding `req_id` across [`runtime_dir_candidates`].
+pub fn find_request_dir(req_id: &str) -> Result<PathBuf, IpcError> {
+    let dirs = runtime_dir_candidates()?;
+    find_request_dir_in_candidates(&dirs, req_id)
 }
 
 /// Removes the metadata file for `req_id`, ignoring missing files.
@@ -618,8 +718,26 @@ mod platform {
         connect_and_take_path(&path, ref_id, invoked_argv).await
     }
 
+    /// Takes `ref_id` by probing `dirs` in order for `mcp-<instance_id>.sock`.
+    pub async fn take_from_vault_ipc_in_candidates(
+        dirs: &[PathBuf],
+        ref_id: &str,
+        invoked_argv: &[String],
+    ) -> Result<SecretBundle, IpcError> {
+        let instance_id = parse_ref_id_instance(ref_id).ok_or(IpcError::InvalidRefId)?;
+        for dir in dirs {
+            if let Ok(path) = mcp_socket_path(dir, instance_id)
+                && path.exists()
+            {
+                return connect_and_take_path(&path, ref_id, invoked_argv).await;
+            }
+        }
+        let first = dirs.first().ok_or(IpcError::RuntimeDirUnavailable)?;
+        take_from_vault_ipc_in_dir(first, ref_id, invoked_argv).await
+    }
+
     /// Takes `ref_id` from the vault IPC endpoint (`HERDR_VEIL_IPC` override or auto-discovered
-    /// from `<instance_id>` embedded in `ref_<instance_id>_<32hex>`).
+    /// from `<instance_id>` embedded in `ref_<instance_id>_<32hex>` across candidate runtime dirs).
     pub async fn take_from_vault_ipc(
         ref_id: &str,
         invoked_argv: &[String],
@@ -632,8 +750,8 @@ mod platform {
         {
             return connect_and_take_path(Path::new(&override_path), ref_id, invoked_argv).await;
         }
-        let dir = runtime_dir()?;
-        take_from_vault_ipc_in_dir(&dir, ref_id, invoked_argv).await
+        let dirs = runtime_dir_candidates()?;
+        take_from_vault_ipc_in_candidates(&dirs, ref_id, invoked_argv).await
     }
 }
 
@@ -766,6 +884,16 @@ mod platform {
     }
 
     /// Takes `ref_id` from the session vault Named Pipe associated with `ref_id`.
+    pub async fn take_from_vault_ipc_in_candidates(
+        dirs: &[PathBuf],
+        ref_id: &str,
+        invoked_argv: &[String],
+    ) -> Result<SecretBundle, IpcError> {
+        let first = dirs.first().ok_or(IpcError::RuntimeDirUnavailable)?;
+        take_from_vault_ipc_in_dir(first, ref_id, invoked_argv).await
+    }
+
+    /// Takes `ref_id` from the session vault Named Pipe associated with `ref_id`.
     pub async fn take_from_vault_ipc_in_dir(
         _dir: &Path,
         ref_id: &str,
@@ -880,7 +1008,8 @@ where
 }
 
 pub use platform::{
-    RequestListener, VaultIpcServer, send_delivery, take_from_vault_ipc, take_from_vault_ipc_in_dir,
+    RequestListener, VaultIpcServer, send_delivery, take_from_vault_ipc,
+    take_from_vault_ipc_in_candidates, take_from_vault_ipc_in_dir,
 };
 
 #[cfg(unix)]
@@ -1148,5 +1277,81 @@ mod tests {
         srv_handle.await.unwrap().unwrap();
         #[cfg(unix)]
         assert!(!sock_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn candidate_probing_recovers_from_xdg_runtime_dir_mismatch() {
+        use crate::protocol::generate_instance_id;
+        use std::ffi::OsStr;
+
+        let xdg_dir = TempRuntimeDir::new("xdg_miss");
+        let home_fallback = TempRuntimeDir::new("home_hit");
+        ensure_runtime_dir(&xdg_dir.path).unwrap();
+        ensure_runtime_dir(&home_fallback.path).unwrap();
+
+        let dirs = runtime_dir_candidates_from(
+            None,
+            Some(OsStr::new("/tmp/xdg-short")),
+            Some(OsStr::new("/tmp/h-short")),
+            None,
+            501,
+        )
+        .unwrap();
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/tmp/xdg-short/herdr-veil"),
+                PathBuf::from("/tmp/h-short/.local/state/herdr-veil/run"),
+                PathBuf::from("/tmp/herdr-veil-501"),
+            ]
+        );
+
+        // Bind vault & metadata only in the second candidate (e.g. XDG_RUNTIME_DIR was stripped).
+        let instance_id = generate_instance_id().unwrap();
+        let vault = SharedMemoryVault::with_instance_id(&instance_id).unwrap();
+        let mut bundle = SecretBundle::new();
+        bundle.insert("tok", b"fallback-secret".to_vec());
+        let (ref_id, _) = vault.insert_generated(bundle, None, Some(60)).unwrap();
+
+        let server = VaultIpcServer::bind(&home_fallback.path, &instance_id).unwrap();
+        let (tx, mut rx) = tokio::sync::watch::channel(false);
+        let vault_srv = vault.clone();
+        let srv_handle = tokio::spawn(async move {
+            server
+                .serve(vault_srv, async move {
+                    let _ = rx.wait_for(|v| *v).await;
+                })
+                .await
+        });
+
+        let candidates = vec![xdg_dir.path.clone(), home_fallback.path.clone()];
+        let taken = take_from_vault_ipc_in_candidates(&candidates, &ref_id, &[])
+            .await
+            .unwrap();
+        assert_eq!(taken.get("tok"), Some(b"fallback-secret".as_slice()));
+
+        // Metadata and request dir probing also fall back across candidates.
+        let req_id = generate_req_id().unwrap();
+        let meta = RequestMetadata {
+            req_id: req_id.clone(),
+            machine: None,
+            terminal: Some("t5m".into()),
+            purpose: "Fallback probe".into(),
+            fields: vec![FieldSpec::secret("password", "Password")],
+            bind_command: None,
+            ttl_secs: 60,
+            expires_at_ms: 1_700_000_000_000,
+        };
+        write_metadata(&home_fallback.path, &meta).unwrap();
+        let loaded = read_metadata_in_candidates(&candidates, &req_id).unwrap();
+        assert_eq!(loaded, meta);
+        assert_eq!(
+            find_request_dir_in_candidates(&candidates, &req_id).unwrap(),
+            home_fallback.path
+        );
+
+        let _ = tx.send(true);
+        srv_handle.await.unwrap().unwrap();
     }
 }

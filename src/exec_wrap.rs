@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::io::{self, Write as _};
 use std::process::{ExitCode, Stdio};
+use std::sync::Arc;
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use base64::Engine as _;
@@ -15,6 +16,7 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_encode};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::process::Command;
+use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -30,6 +32,7 @@ pub const DEFAULT_MIN_REDACT_LEN: usize = 4;
 const MIN_CUSTOM_FD: i32 = 3;
 const MAX_CUSTOM_FD: i32 = 1024;
 const STREAM_CHUNK_BYTES: usize = 8192;
+const MAX_LINE_BUFFER_BYTES: usize = 64 * 1024;
 
 /// RFC 3986 unreserved characters (`ALPHA / DIGIT / "-" / "." / "_" / "~"`).
 const RFC3986_UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
@@ -274,41 +277,80 @@ impl StreamingRedactor {
     }
 }
 
-/// Streams `reader` through `redactor` into `writer` until EOF, flushing redacted chunks promptly.
-pub async fn pipe_redacted<R, W>(
+async fn write_redacted_segment<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    bytes: &[u8],
+    write_lock: Option<&Mutex<()>>,
+) -> io::Result<()> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    if let Some(lock) = write_lock {
+        let _guard = lock.lock().await;
+        writer.write_all(bytes).await?;
+        writer.flush().await?;
+    } else {
+        writer.write_all(bytes).await?;
+        writer.flush().await?;
+    }
+    Ok(())
+}
+
+/// Streams `reader` through `redactor` into `writer` until EOF, flushing redacted output on
+/// line boundaries (and synchronizing writes with `write_lock` when sharing a parent PTY/console).
+pub async fn pipe_redacted_synced<R, W>(
     mut reader: R,
     mut writer: W,
     mut redactor: StreamingRedactor,
+    write_lock: Option<Arc<Mutex<()>>>,
 ) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
     let mut read_buf = Zeroizing::new(vec![0u8; STREAM_CHUNK_BYTES]);
-    let mut out_buf = Vec::with_capacity(STREAM_CHUNK_BYTES);
+    let mut line_buf = Vec::with_capacity(STREAM_CHUNK_BYTES);
 
     loop {
         let n = reader.read(&mut read_buf).await?;
         if n == 0 {
-            redactor.finish(&mut out_buf);
-            if !out_buf.is_empty() {
-                writer.write_all(&out_buf).await?;
-                out_buf.clear();
+            redactor.finish(&mut line_buf);
+            if !line_buf.is_empty() {
+                write_redacted_segment(&mut writer, &line_buf, write_lock.as_deref()).await?;
+                line_buf.clear();
+            } else {
+                writer.flush().await?;
             }
-            writer.flush().await?;
             break;
         }
 
-        redactor.push_chunk(&read_buf[..n], &mut out_buf);
-        if !out_buf.is_empty() {
-            writer.write_all(&out_buf).await?;
-            writer.flush().await?;
-            out_buf.clear();
+        redactor.push_chunk(&read_buf[..n], &mut line_buf);
+        if let Some(last_nl) = line_buf.iter().rposition(|&b| b == b'\n') {
+            let split = last_nl + 1;
+            write_redacted_segment(&mut writer, &line_buf[..split], write_lock.as_deref()).await?;
+            line_buf.drain(..split);
+        }
+        if line_buf.len() >= MAX_LINE_BUFFER_BYTES {
+            write_redacted_segment(&mut writer, &line_buf, write_lock.as_deref()).await?;
+            line_buf.clear();
         }
     }
 
     read_buf.zeroize();
     Ok(())
+}
+
+/// Streams `reader` through `redactor` into `writer` until EOF.
+pub async fn pipe_redacted<R, W>(
+    reader: R,
+    writer: W,
+    redactor: StreamingRedactor,
+) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    pipe_redacted_synced(reader, writer, redactor, None).await
 }
 
 /// Masks exact occurrences of each non-empty string in `secrets`.
@@ -755,8 +797,19 @@ where
         Ok::<(), io::Error>(())
     };
 
-    let stdout_fut = pipe_redacted(child_stdout, stdout_sink, stdout_redactor);
-    let stderr_fut = pipe_redacted(child_stderr, stderr_sink, stderr_redactor);
+    let output_lock = Arc::new(Mutex::new(()));
+    let stdout_fut = pipe_redacted_synced(
+        child_stdout,
+        stdout_sink,
+        stdout_redactor,
+        Some(output_lock.clone()),
+    );
+    let stderr_fut = pipe_redacted_synced(
+        child_stderr,
+        stderr_sink,
+        stderr_redactor,
+        Some(output_lock),
+    );
     let wait_fut = child.wait();
 
     let ((), (), (), (), status) =
@@ -1010,5 +1063,98 @@ mod tests {
 
         let dbg = format!("{redactor:?}");
         assert!(!dbg.contains("abc"));
+    }
+
+    #[tokio::test]
+    async fn pipe_redacted_synced_prevents_mid_line_interleaving_across_concurrent_streams() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct SharedSink(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl AsyncWrite for SharedSink {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        struct ChunkedReader {
+            data: Vec<u8>,
+            pos: usize,
+            step: usize,
+        }
+        impl AsyncRead for ChunkedReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if self.pos >= self.data.len() {
+                    return Poll::Ready(Ok(()));
+                }
+                let end = (self.pos + self.step).min(self.data.len());
+                let take = (end - self.pos).min(buf.remaining());
+                buf.put_slice(&self.data[self.pos..self.pos + take]);
+                self.pos += take;
+                cx.waker().wake_by_ref();
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let secret = b"top-secret-xyz";
+        let b64 = B64_STD.encode(secret);
+        let mut stdout_data = Vec::new();
+        let mut stderr_data = Vec::new();
+        for _ in 0..40 {
+            stdout_data.extend_from_slice(format!("B64_LEAK={b64}\n").as_bytes());
+            stderr_data.extend_from_slice(format!("STDERR_LEAK={}\n", "top-secret-xyz").as_bytes());
+        }
+
+        let merged = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let lock = Arc::new(Mutex::new(()));
+        let r1 = StreamingRedactor::new([secret.as_slice()], &RedactorConfig::default()).unwrap();
+        let r2 = StreamingRedactor::new([secret.as_slice()], &RedactorConfig::default()).unwrap();
+
+        let f1 = pipe_redacted_synced(
+            ChunkedReader {
+                data: stdout_data,
+                pos: 0,
+                step: 3,
+            },
+            SharedSink(merged.clone()),
+            r1,
+            Some(lock.clone()),
+        );
+        let f2 = pipe_redacted_synced(
+            ChunkedReader {
+                data: stderr_data,
+                pos: 0,
+                step: 5,
+            },
+            SharedSink(merged.clone()),
+            r2,
+            Some(lock),
+        );
+        tokio::try_join!(f1, f2).unwrap();
+
+        let out = String::from_utf8(merged.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 80);
+        for line in lines {
+            assert!(
+                line == "B64_LEAK=[REDACTED]" || line == "STDERR_LEAK=[REDACTED]",
+                "unexpected interleaved line: {line:?}"
+            );
+        }
     }
 }

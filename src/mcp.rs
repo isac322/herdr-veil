@@ -133,7 +133,7 @@ struct FieldArg {
 fn tool_definition() -> Value {
     json!({
         "name": REQUEST_SECRET_TOOL,
-        "description": "Prompt the human user via Herdr.app for ephemeral secrets without exposing values to the model. Returns a single-use ref_id for `herdr-veil exec --ref <ref_id>`.",
+        "description": "Prompt the user via Herdr.app for ephemeral secrets without exposing values to the model or chat. Never ask for secrets in chat. Returns a single-use, auto-expiring ref_id; run the target command via `herdr-veil exec --ref <ref_id> --env FIELD=VAR -- <cmd> [args...]` (or `--stdin[=FIELD]` / Unix `--fd 3[:FIELD]`). Outputs (stdout/stderr) are automatically redacted for raw, Base64, and URL-encoded forms. Prefer setting `bind_command` when known. For sudo: use `SUDO_ASKPASS=herdr-veil-askpass sudo -A <cmd>` (no MCP call needed) or `herdr-veil exec --ref <ref_id> --stdin -- sudo -S <cmd>`.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
@@ -282,9 +282,9 @@ where
         timeout,
     } = parse_request_secret_args(raw_args).map_err(|msg| (-32602, msg))?;
 
-    let Some(terminal) = HcClient::current_terminal_id() else {
+    let Some(terminal) = hc.resolve_terminal_id().await else {
         let err_res = RequestSecretResult::Error {
-            message: "HC_TERMINAL_ID is not set".into(),
+            message: "unable to determine terminal id (HC_TERMINAL_ID unset and ancestor PID lookup found no hc terminal)".into(),
         };
         return Ok(format_tool_result(&err_res, true));
     };

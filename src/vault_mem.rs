@@ -478,8 +478,11 @@ pub async fn run_ask(
         fields
     };
 
-    let Some(terminal) = HcClient::current_terminal_id() else {
-        eprintln!("herdr-veil ask: HC_TERMINAL_ID is not set");
+    let hc = HcClient::from_env();
+    let Some(terminal) = hc.resolve_terminal_id().await else {
+        eprintln!(
+            "herdr-veil ask: unable to determine terminal id (HC_TERMINAL_ID unset and ancestor PID lookup failed)"
+        );
         return ExitCode::from(1);
     };
 
@@ -490,7 +493,6 @@ pub async fn run_ask(
             return ExitCode::from(1);
         }
     };
-    let hc = HcClient::from_env();
 
     let outcome = match request_dialog_delivery(
         &runtime_dir,

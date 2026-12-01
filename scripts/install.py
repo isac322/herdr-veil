@@ -111,16 +111,18 @@ def print_snippets(installed_bin: Path, askpass_path: Path, root: Path) -> None:
     bin_str = str(installed_bin)
     askpass_str = str(askpass_path)
     skill_path = root / "agents" / "SKILL.md"
-    print("\n--- Optional Non-Destructive Setup Snippets ---")
-    print("MCP server (agy / claude / codex / omp):")
+    print("\n--- Minimal Setup Snippets (Zero Custom Env Wrappers Needed) ---")
+    print("MCP server (agy / claude / omp):")
     print(json.dumps({"mcpServers": {"herdr-veil": {"command": bin_str, "args": ["mcp"]}}}, indent=2))
-    print("\nAskpass environment variables:")
+    print("\nCodex (~/.codex/config.toml — no env_vars needed; HC_TERMINAL_ID & runtime dir auto-discovered):")
+    print(f'  [mcp_servers.herdr-veil]\n  command = "{bin_str}"\n  args = ["mcp"]')
+    print("\nOptional askpass environment variables (or invoke per-command without shell rc edits):")
     print(f'  export SUDO_ASKPASS="{askpass_str}"')
     print(f'  export SSH_ASKPASS="{askpass_str}"')
     print('  export SSH_ASKPASS_REQUIRE="force"')
     print(f'  export GIT_ASKPASS="{askpass_str}"')
     print('  export GIT_TERMINAL_PROMPT="0"')
-    print(f"\nAgent skill guide: {skill_path}")
+    print(f"\nOptional agent skill guide: {skill_path}")
 
 
 def main(argv: list[str] | None = None) -> int:
