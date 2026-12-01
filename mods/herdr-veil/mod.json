@@ -1,0 +1,8 @@
+{
+  "place": "none",
+  "title": "Herdr Veil",
+  "overlay": {
+    "kind": "dialog",
+    "width": 540
+  }
+}

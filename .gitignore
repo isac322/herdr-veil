@@ -1,0 +1,9 @@
+/target
+.DS_Store
+*.swp
+*.swo
+.env*
+*.sock
+*.pid
+*.log
+herdr-shot.png
