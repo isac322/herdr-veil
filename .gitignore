@@ -7,3 +7,5 @@
 *.pid
 *.log
 herdr-shot.png
+__pycache__/
+*.py[cod]
