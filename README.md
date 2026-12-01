@@ -1,6 +1,10 @@
 # herdr-veil
 
-Keep passwords, API tokens, and sudo passphrases out of AI coding agent prompts, transcripts, logs, and disk. `herdr-veil` prompts you in a masked dialog inside [Herdr](https://herdr.dev) and injects secrets straight into the target command's memory (`--env`, `--stdin`, or Unix `--fd`), on both the local machine and remote `hc` hosts across Linux, macOS, and Windows.
+Keep passwords, API tokens, and sudo passphrases out of AI coding agent prompts, transcripts, logs, and disk. When an agent or command needs a credential, `herdr-veil` opens a masked input dialog inside [Herdr](https://herdr.dev) and injects the secret straight into the target child process (`--env`, `--stdin`, or Unix `--fd`), on the local machine or any remote `hc` host across Linux, macOS, and Windows.
+
+![herdr-veil prompting in Herdr.app with a masked dialog and redacting secret output in the terminal](assets/media/clips/herdr-veil-demo.png)
+
+*Recorded in `herdr-app`: requesting a staging deploy token, typing into the masked dialog, injecting via memory, and redacting both raw and Base64 output on `stdout`.*
 
 ## Install with an agent
 
@@ -15,16 +19,40 @@ Paste either prompt into your coding agent (`claude`, `codex`, `agy`, or `omp`):
   Read https://raw.githubusercontent.com/isac322/herdr-veil/main/RECIPE.md and install herdr-veil (--agent-only) from https://github.com/isac322/herdr-veil on this server, then verify with `herdr-veil --version`.
   ```
 
-See [RECIPE.md](RECIPE.md) for the security disclosure, approval checklist, and verification commands.
+See [RECIPE.md](RECIPE.md) for the security disclosure, approval steps, and verification commands.
+
+## When herdr-veil runs
+
+`herdr-veil` triggers only when a credential is actually needed, across both local shells and remote `hc` machines:
+
+| Trigger | How it is invoked | What the model sees |
+|---|---|---|
+| MCP tool call | Agent (`claude`, `codex`, `agy`, `omp`) calls `request_secret` and runs the command with `herdr-veil exec --ref ...` | Single-use `ref_id` handle, bound command, and redacted `stdout`/`stderr` |
+| Askpass prompt | `sudo -A`, `ssh`, or `git` invokes `herdr-veil-askpass` via `SUDO_ASKPASS`, `SSH_ASKPASS`, or `GIT_ASKPASS` | Only the command's exit code and normal output |
+| One-shot CLI | Non-MCP harness (`pi`) or shell script runs `herdr-veil ask --purpose ... -- <cmd>` | Only redacted child output and exit code |
+
+On MCP calls, `request_secret` supports `bind_command`. The dialog shows the exact command you are authorizing, and `herdr-veil exec` destroys the `ref_id` immediately if an agent tries to run anything else.
+
+## Inside Herdr
+
+When a request arrives from any local or remote terminal, `herdr-veil watch` wakes on the `veil.req` terminal label, opens a one-shot loopback endpoint (`127.0.0.1` with a per-request 256-bit Bearer token), and pops the `Herdr Veil` dialog over the current workspace:
+
+![Herdr Veil dialog showing source terminal, purpose, bound command, masked input, and countdown timer](assets/media/stills/herdr-veil-dialog.png)
+
+The dialog displays the source terminal address (`t1`), the agent's stated `purpose`, the approved command binding, masked inputs with an explicit `Show` toggle, and a live countdown timer (up to 300 seconds by default).
+
+As soon as you press Enter or click `Submit`, the dialog closes, `herdr-veil watch` shuts down the temporary HTTP listener and pipes the bytes straight to the waiting terminal via `hc exec [-i]`, and Herdr confirms delivery in memory. Any accidental echo of the secret or its Base64 or URL-encoded form in `stdout` or `stderr` is replaced with `[REDACTED]`:
+
+![Terminal after submission showing redacted stdout lines and the memory-only delivery notification](assets/media/stills/herdr-veil-redacted.png)
 
 ## Why herdr-veil
 
-- Models never see plaintext secrets. `request_secret` returns an opaque, single-use handle (`ref_<instance_id>_<hex>`) instead of the credential.
-- Secrets stay in memory only. `herdr-veil` writes nothing to disk, `.env` files, shell history, or OS keychains, and zeroizes secret buffers with `zeroize` on take, expiration, or exit.
-- Agent hosts run no background daemon. `askpass` and `ask` exit when their command finishes, and `herdr-veil mcp` runs only for the lifetime of the coding agent session.
-- Remote hosts need no extra SSH tunnels. `herdr-veil` signals across `hc label`, `hc events`, and `hc exec [--on <machine>] -i`.
-- Minimal harness setup works out of the box. The MCP server resolves `HC_TERMINAL_ID` through ancestor PIDs, falls back across `XDG_RUNTIME_DIR` differences, and probes standard user `bin` directories on remote hosts even when `herdr-core` has a minimal `PATH`.
-- Independent from `herdr-keep`. The UI side ships as a standalone `"place": "none"` dialog mod (`mods/herdr-veil`) that leaves existing layouts and mods untouched.
+- Models never read plaintext credentials. Plaintext never enters prompts, transcripts, scrollback (`hc read`), CLI `argv` (`ps`), or tool responses.
+- Zero persistent storage. `herdr-veil` never writes secrets to disk, `.env` files, shell history, or OS keychains, and clears memory buffers with `zeroize` on take, expiration, cancel, or exit.
+- Zero agent-host daemons. `askpass` and `ask` live only for one command, and `herdr-veil mcp` starts and stops with its coding agent session.
+- Zero extra SSH tunnels. Signaling reuses `hc label` and `hc events`, and secret delivery streams through `hc exec [--on <machine>] -i`.
+- Minimal configuration. `herdr-veil mcp` discovers `HC_TERMINAL_ID` through ancestor PIDs, handles `XDG_RUNTIME_DIR` differences, and resolves user `bin` directories on remote hosts even when `herdr-core` has a minimal `PATH`.
+- Independent from `herdr-keep`. Ships as a standalone `"place": "none"` overlay mod (`mods/herdr-veil`) that coexists with any Herdr layout.
 
 ## How it works
 
@@ -45,13 +73,13 @@ Agent host (Linux / macOS / Windows)          UI host (Linux / macOS / Windows)
    memory and redacts stdout/stderr.
 ```
 
-While idle, `herdr-veil watch` blocks on `hc events --json` with zero open HTTP ports. The loopback listener on `127.0.0.1` exists only while the dialog is open.
+While idle, `herdr-veil watch` blocks on `hc events --json` with zero open HTTP ports.
 
 ## Usage
 
 ### MCP harnesses (`agy`, `claude`, `codex`, `omp`)
 
-Register `herdr-veil mcp` as a stdio MCP server. No wrapper scripts or custom `env_vars` allowlists are required. Because `request_secret` waits up to 300 seconds by default for human input, raise the MCP tool timeout above 300 seconds in harnesses with shorter defaults.
+Register `herdr-veil mcp` as a stdio MCP server with no wrapper scripts or custom `env_vars` allowlists. Because `request_secret` waits up to 300 seconds by default for human input, raise the MCP tool timeout above 300 seconds in harnesses with shorter defaults.
 
 Claude Code / Agy (`mcpServers` JSON):
 
@@ -89,11 +117,7 @@ args = ["mcp"]
 tool_timeout_sec = 330
 ```
 
-Typical agent flow:
-
-1. The agent calls `request_secret` with `purpose`, optional `fields`, optional `ttl_secs` (`1..=300`, default `60`), and optional `bind_command` (for example `["curl", "-fsS", "https://api.example.com"]`).
-2. You enter the credential in Herdr's masked dialog. The tool returns `{ "status": "ok", "ref_id": "ref_...", "expires_in_secs": 60, "fields": [...], "bound_command": [...] }`.
-3. The agent runs the command through `herdr-veil exec`, which validates `bind_command`, destroys `ref_id` on single-use take, injects the secret only into the child, and replaces raw, Base64, and URL-encoded occurrences in `stdout` and `stderr` with `[REDACTED]` at synchronized line boundaries:
+In a session, the model calls `request_secret` (with `purpose`, optional `fields`, `ttl_secs` `1..=300`, and `bind_command`), receives `ref_<instance_id>_<hex>`, and invokes the target command once:
 
 ```sh
 herdr-veil exec --ref <ref_id> --env secret=API_TOKEN -- curl -fsS https://api.example.com
@@ -102,8 +126,6 @@ herdr-veil exec --ref <ref_id> --fd 3 -- mytool --token-file /dev/fd/3
 ```
 
 ### Standalone CLI (`pi` and scripts)
-
-When a harness has no MCP client, run `herdr-veil ask` to prompt and inject in one process:
 
 ```sh
 herdr-veil ask \
@@ -117,15 +139,13 @@ Add `--field NAME:plain` for non-secret inputs such as usernames, `--env FIELD=V
 
 ### Interactive prompts (`sudo`, `ssh`, `git`)
 
-`scripts/install.py` installs a `herdr-veil-askpass` multicall alias next to `herdr-veil`. Agents can pass it per command without modifying shell startup files:
+`scripts/install.py` installs `herdr-veil-askpass` next to `herdr-veil`. Agents can pass it per command without modifying shell startup files:
 
 ```sh
 SUDO_ASKPASS=herdr-veil-askpass sudo -A id
 SSH_ASKPASS=herdr-veil-askpass SSH_ASKPASS_REQUIRE=force ssh user@host
 GIT_ASKPASS=herdr-veil-askpass GIT_TERMINAL_PROMPT=0 git fetch
 ```
-
-To enable askpass globally in interactive shells, add those exports to your shell profile.
 
 ## Manual installation
 
@@ -155,7 +175,7 @@ cd herdr-veil
 python3 scripts/install.py --agent-only --from-source
 ```
 
-See [agents/SKILL.md](agents/SKILL.md) if you want to give agents explicit usage instructions.
+See [agents/SKILL.md](agents/SKILL.md) for optional coding-agent instructions.
 
 ## Uninstall
 
@@ -181,6 +201,7 @@ python3 scripts/uninstall.py
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): v1 protocol, cross-platform matrix, transport diagram, and security design.
 - [RECIPE.md](RECIPE.md): Agent installation workflow, security disclosure, and remote deployment steps.
 - [agents/SKILL.md](agents/SKILL.md): Concise usage rules for coding agents.
+- [assets/media/capture/NOTES.md](assets/media/capture/NOTES.md): Demo capture script, frame checks, and timings.
 
 Run the test suite after source edits:
 
