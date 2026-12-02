@@ -21,6 +21,9 @@ pub const ID_RANDOM_BYTES: usize = 16;
 pub const INSTANCE_ID_BYTES: usize = 8;
 /// Number of random bytes in per-request Bearer tokens (256-bit).
 pub const BEARER_TOKEN_BYTES: usize = 32;
+/// Maximum total plaintext secret + field-name byte budget accepted per bundle
+/// so Base64 + JSON framing always remains below the 1 MiB IPC limit.
+pub const MAX_RAW_SECRET_BUNDLE_BYTES: usize = 512 * 1024;
 
 const REDACTED_DEBUG: &str = "[REDACTED]";
 
@@ -182,6 +185,8 @@ pub struct RequestMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     pub ttl_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
     #[serde(default)]
     pub expires_at_ms: u64,
 }
@@ -332,6 +337,45 @@ impl SecretBundle {
     pub fn clear(&mut self) {
         self.zeroize();
     }
+
+    /// Returns total bytes across field names and plaintext secret values.
+    pub fn total_secret_bytes(&self) -> usize {
+        self.fields.iter().fold(0usize, |acc, (k, v)| {
+            acc.saturating_add(k.len()).saturating_add(v.len())
+        })
+    }
+
+    /// Checks whether all injection field requirements can be resolved against this bundle.
+    pub fn validate_requirements(&self, reqs: &[FieldRequirement]) -> Result<(), String> {
+        for req in reqs {
+            match req {
+                FieldRequirement::Exact(name) => {
+                    if self.get(name).is_none() {
+                        return Err(format!("missing secret field '{name}'"));
+                    }
+                }
+                FieldRequirement::SingleOrExact(fallback) => {
+                    if self.get(fallback).is_none() && self.len() != 1 {
+                        return Err(if self.is_empty() {
+                            "missing secret field '<any>'".to_owned()
+                        } else {
+                            "ambiguous secret field: bundle has multiple fields, specify field name explicitly".to_owned()
+                        });
+                    }
+                }
+                FieldRequirement::Single => {
+                    if self.len() != 1 {
+                        return Err(if self.is_empty() {
+                            "missing secret field '<any>'".to_owned()
+                        } else {
+                            "ambiguous secret field: bundle has multiple fields, specify field name explicitly".to_owned()
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Zeroize for SecretBundle {
@@ -394,6 +438,16 @@ impl DeliverMessage {
             fields.clear();
         }
     }
+
+    /// Returns total secret + field-name bytes carried by a `Submit` payload.
+    pub fn total_secret_bytes(&self) -> usize {
+        match self {
+            Self::Submit { fields, .. } => fields.iter().fold(0usize, |acc, (k, v)| {
+                acc.saturating_add(k.len()).saturating_add(v.len())
+            }),
+            Self::Cancel { .. } | Self::Timeout { .. } => 0,
+        }
+    }
 }
 
 impl fmt::Debug for DeliverMessage {
@@ -427,6 +481,15 @@ pub enum VaultErrorCode {
     Internal,
 }
 
+/// Field resolution requirement pre-checked by the vault before burning a single-use `ref_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", content = "name", rename_all = "snake_case")]
+pub enum FieldRequirement {
+    Exact(String),
+    SingleOrExact(String),
+    Single,
+}
+
 /// Request sent from `herdr-veil exec` to the session-scoped `mcp` / `ask` vault IPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -434,6 +497,8 @@ pub enum VaultIpcRequest {
     Take {
         ref_id: String,
         invoked_argv: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        required_fields: Vec<FieldRequirement>,
     },
 }
 
@@ -548,6 +613,7 @@ mod tests {
             agent: Some("Claude Code".into()),
             cwd: Some("~/infra".into()),
             ttl_secs: 60,
+            timeout_secs: Some(300),
             expires_at_ms: 1_700_000_060_000,
         };
         assert!(meta.fields[0].masked);
@@ -564,6 +630,7 @@ mod tests {
         assert_eq!(legacy_parsed.caller_command, None);
         assert_eq!(legacy_parsed.agent, None);
         assert_eq!(legacy_parsed.cwd, None);
+        assert_eq!(legacy_parsed.timeout_secs, None);
     }
 
     #[test]

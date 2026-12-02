@@ -329,6 +329,7 @@ pub enum VeilSignal {
     Cleared {
         address: TerminalAddress,
         req_id: String,
+        replaced: bool,
     },
 }
 
@@ -344,6 +345,12 @@ impl VeilLabelTracker {
     /// Creates an empty tracker.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Resets the sequence floor across an `hc events --json` stream reconnect while
+    /// retaining previously active requests so the next `Snapshot` can detect disappeared labels.
+    pub fn reset_seq_for_reconnect(&mut self) {
+        self.min_seq = None;
     }
 
     /// Returns currently tracked `(terminal_address, req_id)` entries.
@@ -371,6 +378,7 @@ impl VeilLabelTracker {
                 signals.push(VeilSignal::Cleared {
                     address: address.clone(),
                     req_id: prev,
+                    replaced: true,
                 });
                 self.active.insert(terminal.to_owned(), next.clone());
                 signals.push(VeilSignal::Requested {
@@ -390,6 +398,7 @@ impl VeilLabelTracker {
                 signals.push(VeilSignal::Cleared {
                     address,
                     req_id: prev,
+                    replaced: false,
                 });
             }
             (None, None) => {}
@@ -424,6 +433,7 @@ impl VeilLabelTracker {
                 signals.push(VeilSignal::Cleared {
                     address,
                     req_id: prev_req.clone(),
+                    replaced: next_active.contains_key(term),
                 });
             }
         }
@@ -482,6 +492,7 @@ impl VeilLabelTracker {
                     Ok(address) => vec![VeilSignal::Cleared {
                         address,
                         req_id: prev,
+                        replaced: false,
                     }],
                     Err(_) => Vec::new(),
                 }
@@ -596,34 +607,46 @@ fn read_ppid_proc(pid: u32) -> Option<u32> {
     ppid_str.parse::<u32>().ok()
 }
 
-#[cfg(unix)]
-fn read_ppid_unix(pid: u32) -> Option<u32> {
-    #[cfg(target_os = "linux")]
-    if let Some(ppid) = read_ppid_proc(pid) {
-        return Some(ppid);
+/// Parses `ps -axo pid=,ppid=` output into a `pid -> ppid` map.
+pub fn parse_ps_ppid_table(stdout: &str) -> BTreeMap<u32, u32> {
+    let mut table = BTreeMap::new();
+    for line in stdout.lines() {
+        let mut cols = line.split_whitespace();
+        if let (Some(p_str), Some(pp_str)) = (cols.next(), cols.next())
+            && let (Ok(p), Ok(pp)) = (p_str.parse::<u32>(), pp_str.parse::<u32>())
+        {
+            table.insert(p, pp);
+        }
     }
+    table
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn load_ppid_snapshot() -> BTreeMap<u32, u32> {
     let ps_bin = if cfg!(target_os = "macos") {
         "/bin/ps"
     } else {
         "ps"
     };
-    if let Ok(out) = std::process::Command::new(ps_bin)
-        .args(["-o", "ppid=", "-p", &pid.to_string()])
+    let Ok(out) = std::process::Command::new(ps_bin)
+        .args(["-axo", "pid=,ppid="])
         .stdin(Stdio::null())
+        .stderr(Stdio::null())
         .output()
-        && out.status.success()
-        && let Ok(ppid) = String::from_utf8_lossy(&out.stdout).trim().parse::<u32>()
-    {
-        return Some(ppid);
+    else {
+        return BTreeMap::new();
+    };
+    if !out.status.success() {
+        return BTreeMap::new();
     }
-    None
+    parse_ps_ppid_table(&String::from_utf8_lossy(&out.stdout))
 }
 
 /// Collects the current process PID and its ancestor PIDs up to PID 1.
 pub fn collect_ancestor_pids() -> Vec<u32> {
     let mut ancestors = Vec::new();
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         let mut seen = HashSet::new();
         let mut pid = std::process::id();
@@ -635,7 +658,30 @@ pub fn collect_ancestor_pids() -> Vec<u32> {
             if pid == 1 {
                 break;
             }
-            let Some(ppid) = read_ppid_unix(pid) else {
+            let Some(ppid) = read_ppid_proc(pid) else {
+                break;
+            };
+            if ppid <= 1 || ppid == pid {
+                break;
+            }
+            pid = ppid;
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let snapshot = load_ppid_snapshot();
+        let mut seen = HashSet::new();
+        let mut pid = std::process::id();
+        for _ in 0..64 {
+            if pid == 0 || !seen.insert(pid) {
+                break;
+            }
+            ancestors.push(pid);
+            if pid == 1 {
+                break;
+            }
+            let Some(&ppid) = snapshot.get(&pid) else {
                 break;
             };
             if ppid <= 1 || ppid == pid {
@@ -686,6 +732,70 @@ pub fn parse_terminal_context_json(bytes: &[u8]) -> Option<(Option<String>, Opti
     Some((agent, cwd))
 }
 
+fn resolve_hc_binary() -> PathBuf {
+    if let Some(path) = std::env::var_os(HC_BIN_ENV)
+        && !path.is_empty()
+    {
+        return PathBuf::from(path);
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        let exe_name = if cfg!(windows) { "hc.exe" } else { "hc" };
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(exe_name);
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        let mut candidates: Vec<PathBuf> = vec![
+            PathBuf::from("/run/current-system/sw/bin/hc"),
+            PathBuf::from("/opt/homebrew/bin/hc"),
+            PathBuf::from("/usr/local/bin/hc"),
+        ];
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            let h = PathBuf::from(home);
+            candidates.push(h.join(".nix-profile/bin/hc"));
+            candidates.push(h.join(".local/bin/hc"));
+        }
+        if let Some(user) = std::env::var_os("USER")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("SUDO_USER").filter(|v| !v.is_empty()))
+        {
+            candidates.push(PathBuf::from(format!(
+                "/etc/profiles/per-user/{}/bin/hc",
+                user.to_string_lossy()
+            )));
+        }
+        for cand in candidates {
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+    PathBuf::from("hc")
+}
+
+const HC_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+const HC_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn run_command_with_timeout(
+    mut cmd: Command,
+    timeout: Duration,
+    label: &str,
+) -> Result<std::process::Output, RemoteError> {
+    cmd.kill_on_drop(true);
+    match tokio::time::timeout(timeout, cmd.output()).await {
+        Ok(res) => res.map_err(RemoteError::Io),
+        Err(_) => Err(RemoteError::CommandFailed {
+            command: label.to_owned(),
+            status: None,
+            stderr: format!("timed out after {}s", timeout.as_secs()),
+        }),
+    }
+}
+
 /// Thin wrapper around the `hc` (`herdr-core`) CLI.
 #[derive(Debug, Clone)]
 pub struct HcClient {
@@ -698,12 +808,9 @@ impl HcClient {
         Self { bin: bin.into() }
     }
 
-    /// Resolves the `hc` binary from `HERDR_VEIL_HC_BIN` or defaults to `"hc"`.
+    /// Resolves the `hc` binary from `HERDR_VEIL_HC_BIN`, `PATH`, or standard Nix/Homebrew directories.
     pub fn from_env() -> Self {
-        match std::env::var_os(HC_BIN_ENV) {
-            Some(path) if !path.is_empty() => Self::new(PathBuf::from(path)),
-            _ => Self::new("hc"),
-        }
+        Self::new(resolve_hc_binary())
     }
 
     /// Returns `$HC_TERMINAL_ID` when running inside a `herdr-core` terminal.
@@ -719,7 +826,9 @@ impl HcClient {
         if let Some(id) = Self::current_terminal_id() {
             return Some(id);
         }
-        let ancestors = collect_ancestor_pids();
+        let ancestors = tokio::task::spawn_blocking(collect_ancestor_pids)
+            .await
+            .ok()?;
         self.resolve_terminal_id_for_ancestors(&ancestors).await
     }
 
@@ -731,11 +840,9 @@ impl HcClient {
         }
 
         let mut ls_live_addrs: Vec<String> = Vec::new();
-        if let Ok(out) = Command::new(&self.bin)
-            .args(["ls", "--json"])
-            .stdin(Stdio::null())
-            .output()
-            .await
+        let mut ls_cmd = Command::new(&self.bin);
+        ls_cmd.args(["ls", "--json"]).stdin(Stdio::null());
+        if let Ok(out) = run_command_with_timeout(ls_cmd, HC_QUERY_TIMEOUT, "hc ls --json").await
             && out.status.success()
             && let Ok(terms) = parse_terminals_pid_json(&out.stdout)
         {
@@ -756,11 +863,10 @@ impl HcClient {
 
         // Last-resort fallback: inspect individual live terminals via `hc get <addr> --json`.
         for addr in ls_live_addrs {
-            if let Ok(out) = Command::new(&self.bin)
-                .args(["get", &addr, "--json"])
-                .stdin(Stdio::null())
-                .output()
-                .await
+            let mut get_cmd = Command::new(&self.bin);
+            get_cmd.args(["get", &addr, "--json"]).stdin(Stdio::null());
+            if let Ok(out) =
+                run_command_with_timeout(get_cmd, HC_QUERY_TIMEOUT, "hc get --json").await
                 && out.status.success()
                 && let Ok(terms) = parse_terminals_pid_json(&out.stdout)
                 && let Some(matched) = match_terminal_by_ancestor_pids(&terms, ancestors)
@@ -820,18 +926,50 @@ impl HcClient {
         if parse_terminal_address(terminal_wire).is_err() {
             return (None, None);
         }
-        let Ok(out) = Command::new(&self.bin)
-            .args(["get", terminal_wire, "--json"])
-            .stdin(Stdio::null())
-            .output()
-            .await
-        else {
+        let mut cmd = Command::new(&self.bin);
+        cmd.args(["get", terminal_wire, "--json"])
+            .stdin(Stdio::null());
+        let Ok(out) = run_command_with_timeout(cmd, HC_QUERY_TIMEOUT, "hc get").await else {
             return (None, None);
         };
         if !out.status.success() {
             return (None, None);
         }
         parse_terminal_context_json(&out.stdout).unwrap_or((None, None))
+    }
+
+    /// Queries `key` on `terminal` via `hc get <terminal> --json`.
+    /// Returns `Some(Some(val))` when set, `Some(None)` when absent on a valid terminal JSON
+    /// response, or `None` if `hc get` failed or returned non-JSON.
+    pub async fn try_get_terminal_label(
+        &self,
+        terminal: &str,
+        key: &str,
+    ) -> Option<Option<String>> {
+        if parse_terminal_address(terminal).is_err() {
+            return None;
+        }
+        let mut cmd = Command::new(&self.bin);
+        cmd.args(["get", terminal, "--json"]).stdin(Stdio::null());
+        let out = run_command_with_timeout(cmd, HC_QUERY_TIMEOUT, "hc get")
+            .await
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let val: Value = serde_json::from_slice(&out.stdout).ok()?;
+        let found = val
+            .get("labels")
+            .and_then(Value::as_object)
+            .and_then(|m| m.get(key))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        Some(found)
+    }
+
+    /// Reads the current label value `key` on `terminal`, if set.
+    pub async fn get_terminal_label(&self, terminal: &str, key: &str) -> Option<String> {
+        self.try_get_terminal_label(terminal, key).await.flatten()
     }
 
     /// Sets `key=value` on `terminal` via `hc label <terminal> <key>=<value>`.
@@ -843,11 +981,14 @@ impl HcClient {
     ) -> Result<(), RemoteError> {
         let _ = parse_terminal_address(terminal)?;
         let arg = format!("{key}={value}");
-        let output = Command::new(&self.bin)
-            .args(["label", terminal, &arg])
-            .stdin(Stdio::null())
-            .output()
-            .await?;
+        let mut cmd = Command::new(&self.bin);
+        cmd.args(["label", terminal, &arg]).stdin(Stdio::null());
+        let output = run_command_with_timeout(
+            cmd,
+            HC_QUERY_TIMEOUT,
+            &format!("{} label", self.bin.display()),
+        )
+        .await?;
         if !output.status.success() {
             return Err(RemoteError::CommandFailed {
                 command: format!("{} label {terminal} {key}=...", self.bin.display()),
@@ -862,11 +1003,14 @@ impl HcClient {
     pub async fn clear_label(&self, terminal: &str, key: &str) -> Result<(), RemoteError> {
         let _ = parse_terminal_address(terminal)?;
         let arg = format!("{key}=");
-        let output = Command::new(&self.bin)
-            .args(["label", terminal, &arg])
-            .stdin(Stdio::null())
-            .output()
-            .await?;
+        let mut cmd = Command::new(&self.bin);
+        cmd.args(["label", terminal, &arg]).stdin(Stdio::null());
+        let output = run_command_with_timeout(
+            cmd,
+            HC_QUERY_TIMEOUT,
+            &format!("{} label", self.bin.display()),
+        )
+        .await?;
         if !output.status.success() {
             return Err(RemoteError::CommandFailed {
                 command: format!("{} label {terminal} {key}=", self.bin.display()),
@@ -877,21 +1021,50 @@ impl HcClient {
         Ok(())
     }
 
-    /// Synchronous label removal for RAII `Drop` cleanup guards.
-    pub fn clear_label_blocking(&self, terminal: &str, key: &str) -> Result<(), RemoteError> {
-        let _ = parse_terminal_address(terminal)?;
-        let arg = format!("{key}=");
-        let output = std::process::Command::new(&self.bin)
-            .args(["label", terminal, &arg])
-            .stdin(Stdio::null())
-            .output()?;
-        if !output.status.success() {
-            return Err(RemoteError::CommandFailed {
-                command: format!("{} label {terminal} {key}=", self.bin.display()),
-                status: output.status.code(),
-                stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-            });
+    /// Removes `key` on `terminal` only when `hc get` proves the label currently holds `expected_value`.
+    pub async fn clear_label_if_matching(
+        &self,
+        terminal: &str,
+        key: &str,
+        expected_value: &str,
+    ) -> Result<(), RemoteError> {
+        let Some(Some(current)) = self.try_get_terminal_label(terminal, key).await else {
+            return Ok(());
+        };
+        if current != expected_value {
+            return Ok(());
         }
+        self.clear_label(terminal, key).await
+    }
+
+    /// Best-effort non-blocking compare-and-clear label removal safe for RAII `Drop`,
+    /// running `clear_label_if_matching` in a detached bounded runtime thread.
+    pub fn clear_label_nonblocking(
+        &self,
+        terminal: &str,
+        key: &str,
+        expected_value: &str,
+    ) -> Result<(), RemoteError> {
+        let _ = parse_terminal_address(terminal)?;
+        let hc = self.clone();
+        let term = terminal.to_owned();
+        let k = key.to_owned();
+        let expected = expected_value.to_owned();
+
+        std::thread::spawn(move || {
+            if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                rt.block_on(async move {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(12),
+                        hc.clear_label_if_matching(&term, &k, &expected),
+                    )
+                    .await;
+                });
+            }
+        });
         Ok(())
     }
 
@@ -914,7 +1087,12 @@ impl HcClient {
         cmd.args(argv);
         cmd.stdin(Stdio::null());
 
-        let output = cmd.output().await?;
+        let output = run_command_with_timeout(
+            cmd,
+            HC_RPC_TIMEOUT,
+            &format!("{} exec {}", self.bin.display(), argv[0]),
+        )
+        .await?;
         if !output.status.success() {
             return Err(RemoteError::CommandFailed {
                 command: format!("{} exec {}", self.bin.display(), argv[0]),
@@ -946,32 +1124,99 @@ impl HcClient {
         cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
+        cmd.kill_on_drop(true);
 
         let mut child = cmd.spawn()?;
-        if let Some(mut sin) = child.stdin.take() {
-            let write_res = sin.write_all(stdin_bytes).await;
-            let shut_res = sin.shutdown().await;
-            if let Err(err) = write_res
-                && err.kind() != io::ErrorKind::BrokenPipe
-            {
-                return Err(err.into());
-            }
-            if let Err(err) = shut_res
-                && err.kind() != io::ErrorKind::BrokenPipe
-            {
-                return Err(err.into());
-            }
-        }
+        let label = format!("{} exec -i {}", self.bin.display(), argv[0]);
+        let mut child_stdin = child.stdin.take();
+        let mut child_stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| RemoteError::Io(io::Error::other("missing child stdout")))?;
+        let mut child_stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| RemoteError::Io(io::Error::other("missing child stderr")))?;
 
-        let output = child.wait_with_output().await?;
-        if !output.status.success() {
+        let (status, stdout, stderr) = match tokio::time::timeout(HC_RPC_TIMEOUT, async {
+            let write_fut = async {
+                if let Some(mut sin) = child_stdin.take() {
+                    let write_res = sin.write_all(stdin_bytes).await;
+                    let shut_res = sin.shutdown().await;
+                    if let Err(err) = write_res
+                        && err.kind() != io::ErrorKind::BrokenPipe
+                    {
+                        return Err(RemoteError::Io(err));
+                    }
+                    if let Err(err) = shut_res
+                        && err.kind() != io::ErrorKind::BrokenPipe
+                    {
+                        return Err(RemoteError::Io(err));
+                    }
+                }
+                Ok::<(), RemoteError>(())
+            };
+            let out_fut = async {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 8192];
+                loop {
+                    let n = child_stdout
+                        .read(&mut chunk)
+                        .await
+                        .map_err(RemoteError::Io)?;
+                    if n == 0 {
+                        break;
+                    }
+                    if buf.len().saturating_add(n) > MAX_IPC_MESSAGE_BYTES.saturating_mul(4) {
+                        return Err(RemoteError::PayloadTooLarge);
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Ok::<Vec<u8>, RemoteError>(buf)
+            };
+            let err_fut = async {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = child_stderr
+                        .read(&mut chunk)
+                        .await
+                        .map_err(RemoteError::Io)?;
+                    if n == 0 {
+                        break;
+                    }
+                    let take = n.min(65_536usize.saturating_sub(buf.len()));
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+                Ok::<Vec<u8>, RemoteError>(buf)
+            };
+            let wait_fut = async { child.wait().await.map_err(RemoteError::Io) };
+
+            let ((), out, err, st) = tokio::try_join!(write_fut, out_fut, err_fut, wait_fut)?;
+            Ok::<_, RemoteError>((st, out, err))
+        })
+        .await
+        {
+            Ok(res) => res?,
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(RemoteError::CommandFailed {
+                    command: label,
+                    status: None,
+                    stderr: format!("timed out after {}s", HC_RPC_TIMEOUT.as_secs()),
+                });
+            }
+        };
+
+        if !status.success() {
             return Err(RemoteError::CommandFailed {
-                command: format!("{} exec -i {}", self.bin.display(), argv[0]),
-                status: output.status.code(),
-                stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+                command: label,
+                status: status.code(),
+                stderr: String::from_utf8_lossy(&stderr).trim().to_owned(),
             });
         }
-        Ok(output.stdout)
+        Ok(stdout)
     }
 }
 
@@ -1087,7 +1332,16 @@ where
     let send_res = ipc::send_delivery(runtime_dir, req_id, &msg).await;
     msg.zeroize_secrets();
 
-    if let Some(ref terminal) = terminal_hint {
+    // Waiter cleans its own label via `RequestCleanupGuard`; only clear orphaned labels when delivery
+    // failed to reach any waiter AND the label still carries this exact `req_id`.
+    if send_res.is_err()
+        && let Some(ref terminal) = terminal_hint
+        && hc
+            .get_terminal_label(terminal, VEIL_REQUEST_LABEL)
+            .await
+            .as_deref()
+            == Some(req_id)
+    {
         let _ = hc.clear_label(terminal, VEIL_REQUEST_LABEL).await;
     }
 
@@ -1297,6 +1551,7 @@ mod tests {
                     terminal: "t3w".into(),
                 },
                 req_id: REQ_B.into(),
+                replaced: false,
             }]
         );
 
@@ -1322,6 +1577,7 @@ mod tests {
                     terminal: "t7".into(),
                 },
                 req_id: REQ_A.into(),
+                replaced: false,
             }]
         );
         assert!(tracker.active_requests().is_empty());
@@ -1415,5 +1671,59 @@ esac
             parse_terminal_context_json(shell_only_json),
             Some((None, Some("/tmp/work".into())))
         );
+    }
+
+    #[test]
+    fn ps_ppid_snapshot_parser_extracts_pid_parent_pairs() {
+        let sample = "  PID  PPID\n    1     0\n  421     1\n 1002   421\n";
+        let map = parse_ps_ppid_table(sample);
+        assert_eq!(map.get(&1), Some(&0));
+        assert_eq!(map.get(&421), Some(&1));
+        assert_eq!(map.get(&1002), Some(&421));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn deliver_from_reader_preserves_waiter_label_on_success() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let pid = std::process::id();
+        let dir = PathBuf::from(format!("/tmp/hv-deliv-test-{pid}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rt_dir = dir.join("rt");
+        let log_path = dir.join("hc.log");
+        let hc_bin = dir.join("hc");
+
+        let script = format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nexit 0\n",
+            log_path.display()
+        );
+        std::fs::write(&hc_bin, script).unwrap();
+        std::fs::set_permissions(&hc_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let req_id = crate::protocol::generate_req_id().unwrap();
+        let mut listener = ipc::RequestListener::bind(&rt_dir, &req_id).unwrap();
+        let rt_c = rt_dir.clone();
+        let hc_c = HcClient::new(&hc_bin);
+        let id_c = req_id.clone();
+
+        let deliver_task = tokio::spawn(async move {
+            let body = r#"{"fields":{"tok":"secret-val"}}"#;
+            deliver_from_reader(&rt_c, &hc_c, &id_c, DeliverMode::Stdin, body.as_bytes()).await
+        });
+        let msg = listener
+            .accept_delivery(Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(matches!(msg, DeliverMessage::Submit { .. }));
+        assert_eq!(deliver_task.await.unwrap().unwrap(), DeliveryOutcome::Ok);
+
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(
+            !log.contains("veil.req="),
+            "deliver must not race-clear waiter label on successful delivery: {log}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -192,7 +192,7 @@ pub fn render_macos_launchd_plist(binary_path: &Path) -> String {
 pub fn render_windows_task_xml(binary_path: &Path) -> String {
     let escaped_bin = xml_escape(&binary_path.to_string_lossy());
     format!(
-        r#"<?xml version="1.0" encoding="UTF-16"?>
+        r#"<?xml version="1.0" encoding="UTF-8"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
     <Description>Herdr Veil UI-host secret handoff watcher</Description>
@@ -702,6 +702,7 @@ mod tests {
         assert!(macos.contains("<key>RunAtLoad</key>"));
 
         let windows = render_manifest(ServiceTarget::WindowsTaskScheduler, &bin);
+        assert!(windows.contains(r#"encoding="UTF-8""#));
         assert!(windows.contains("<LogonTrigger>"));
         assert!(
             windows.contains("<Command>/opt/herdr&amp;veil/&quot;bin&quot;/herdr-veil</Command>")

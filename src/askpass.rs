@@ -157,19 +157,21 @@ impl RequestCleanupGuard {
         self.label_set = true;
     }
 
-    /// Performs async cleanup of metadata and `veil.req=` label (idempotent).
+    /// Performs async compare-and-clear cleanup of metadata and `veil.req=` label (idempotent).
+    /// Marks `cleaned = true` only after `clear_label_if_matching` finishes so async
+    /// cancellation mid-RPC still falls back to `Drop` nonblocking cleanup.
     pub async fn cleanup(&mut self) {
         if self.cleaned {
             return;
         }
-        self.cleaned = true;
         let _ = ipc::remove_metadata(&self.runtime_dir, &self.req_id);
         if self.label_set {
             let _ = self
                 .hc
-                .clear_label(&self.terminal, VEIL_REQUEST_LABEL)
+                .clear_label_if_matching(&self.terminal, VEIL_REQUEST_LABEL, &self.req_id)
                 .await;
         }
+        self.cleaned = true;
     }
 }
 
@@ -181,9 +183,9 @@ impl Drop for RequestCleanupGuard {
         self.cleaned = true;
         let _ = ipc::remove_metadata(&self.runtime_dir, &self.req_id);
         if self.label_set {
-            let _ = self
-                .hc
-                .clear_label_blocking(&self.terminal, VEIL_REQUEST_LABEL);
+            let _ =
+                self.hc
+                    .clear_label_nonblocking(&self.terminal, VEIL_REQUEST_LABEL, &self.req_id);
         }
     }
 }
@@ -323,6 +325,7 @@ where
     let req_id = generate_req_id()?;
     let mut listener = RequestListener::bind(runtime_dir, &req_id)?;
 
+    let timeout_secs_rel = timeout.as_secs().max(1);
     let expires_at_ms =
         current_unix_ms().saturating_add(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX));
     let meta = RequestMetadata {
@@ -337,6 +340,7 @@ where
         agent: context.agent,
         cwd: context.cwd,
         ttl_secs,
+        timeout_secs: Some(timeout_secs_rel),
         expires_at_ms,
     };
 
@@ -348,8 +352,9 @@ where
     );
 
     ipc::write_metadata(runtime_dir, &meta)?;
-    hc.set_label(terminal, VEIL_REQUEST_LABEL, &req_id).await?;
+    // Arm label cleanup before `set_label` so an early cancellation/drop mid-RPC still clears it.
     guard.mark_label_set();
+    hc.set_label(terminal, VEIL_REQUEST_LABEL, &req_id).await?;
 
     let delivery_result = tokio::select! {
         res = listener.accept_delivery(timeout) => Some(res),

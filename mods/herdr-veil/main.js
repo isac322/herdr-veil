@@ -21,6 +21,19 @@ import { customSkins } from "./custom_skins.js";
 var HANDOFF_REL = "/.local/state/herdr-veil/ui-request.json";
 var CANCEL_REASON = "cancelled";
 var CLOSED_REASON = "closed";
+function resolveHandoffPath() {
+  try {
+    const p = props();
+    if (p && typeof p.handoff_path === "string" && p.handoff_path.trim()) {
+      return p.handoff_path.trim();
+    }
+    if (p && typeof p.state_dir === "string" && p.state_dir.trim()) {
+      const base = p.state_dir.trim().replace(/[\\/]+$/, "");
+      return `${base}/ui-request.json`;
+    }
+  } catch {}
+  return `${home()}${HANDOFF_REL}`;
+}
 var SAMPLE = {
   req_id: "check",
   machine: null,
@@ -340,7 +353,7 @@ class HerdrVeilDialog extends View {
         return;
       let req = null;
       try {
-        const raw = await readTextFile(home() + HANDOFF_REL);
+        const raw = await readTextFile(resolveHandoffPath());
         req = raw ? JSON.parse(raw) : null;
       } catch {
         req = null;
@@ -351,6 +364,7 @@ class HerdrVeilDialog extends View {
         this.state = "empty";
         this.finished = true;
         c.notify();
+        this.handle?.focus();
         this.scheduleAfter(c, 2500, () => closeCurrentOverlay());
         return;
       }
@@ -383,10 +397,11 @@ class HerdrVeilDialog extends View {
     });
   }
   scheduleCountdownTick(cx) {
-    if (this._closed || this.finished || !this.req?.deadline_ms)
+    if (this._closed || this.finished || this.state === "submitting" || !this.req?.deadline_ms) {
       return;
+    }
     this.scheduleAfter(cx, 1000, (c2) => {
-      if (this._closed || this.finished)
+      if (this._closed || this.finished || this.state === "submitting")
         return;
       const rem = this.updateRemainingSecs();
       if (rem !== null && rem <= 0) {
@@ -420,6 +435,8 @@ class HerdrVeilDialog extends View {
         }
       });
       state.on("submit", (_ev, c) => {
+        if (this.state !== "form" || this.finished || this._closed)
+          return;
         if (idx + 1 < this.inputs.length) {
           this.focusField(idx + 1, c);
         } else {
@@ -462,20 +479,24 @@ class HerdrVeilDialog extends View {
   }
   postCancelBeacon(reason) {
     if (!this.req?.bridge_url || !this.req?.token)
-      return;
-    fetch(`${this.req.bridge_url}/cancel`, {
+      return Promise.resolve();
+    return fetch(`${this.req.bridge_url}/cancel`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${this.req.token}`
       },
       body: JSON.stringify({ req_id: this.req.req_id, reason })
-    }).catch(() => null);
+    }).then(() => {
+      return;
+    }, () => {
+      return;
+    });
   }
   submit(cx) {
     if (this._closed || this.finished || this.state !== "form" || !this.req)
       return;
-    const payload = {};
+    const payload = Object.create(null);
     for (let i = 0;i < this.req.fields.length; i++) {
       const field = this.req.fields[i];
       const input = this.inputs[i];
@@ -490,9 +511,11 @@ class HerdrVeilDialog extends View {
       payload[field.name] = val;
     }
     this.state = "submitting";
+    this.clearInputs();
     cx?.notify();
     const targetReq = this.req;
-    cx?.spawn(async (c) => {
+    const serializedBody = JSON.stringify({ req_id: targetReq.req_id, fields: payload });
+    cx?.spawn(async (_c) => {
       try {
         const res = await fetch(`${targetReq.bridge_url}/submit`, {
           method: "POST",
@@ -500,10 +523,12 @@ class HerdrVeilDialog extends View {
             "Content-Type": "application/json",
             Authorization: `Bearer ${targetReq.token}`
           },
-          body: JSON.stringify({ req_id: targetReq.req_id, fields: payload })
+          body: serializedBody
         });
         if (!res.ok)
           throw new Error(`HTTP ${res.status}`);
+        if (this._closed)
+          return;
         this.finished = true;
         this.clearInputs();
         setBadge(null);
@@ -516,13 +541,21 @@ class HerdrVeilDialog extends View {
       } catch (err) {
         if (this._closed)
           return;
-        this.state = "form";
-        this.error = `Delivery failed: ${String(err)}`;
-        c.notify();
+        this.finished = true;
+        this.clearInputs();
+        setBadge(null);
+        notify({
+          title: "Secret delivery failed",
+          body: `Could not deliver the secret (${String(err)}). Re-run the command to request again.`,
+          level: "error"
+        });
+        closeCurrentOverlay();
       }
     });
   }
-  cancel(reason = CANCEL_REASON, _cx) {
+  cancel(reason = CANCEL_REASON, cx) {
+    if (this.state === "submitting")
+      return;
     if (this.finished || !this.req) {
       closeCurrentOverlay();
       return;
@@ -530,8 +563,20 @@ class HerdrVeilDialog extends View {
     this.finished = true;
     this.clearInputs();
     setBadge(null);
-    this.postCancelBeacon(reason);
-    closeCurrentOverlay();
+    let closedOnce = false;
+    const finishClose = () => {
+      if (closedOnce || this._closed)
+        return;
+      closedOnce = true;
+      closeCurrentOverlay();
+    };
+    const beacon = this.postCancelBeacon(reason);
+    if (cx?.timer?.after) {
+      this.scheduleAfter(cx, 250, finishClose);
+      beacon.finally(finishClose);
+    } else {
+      beacon.finally(finishClose);
+    }
   }
   close(_cx) {
     this._closed = true;
@@ -561,18 +606,16 @@ class HerdrVeilDialog extends View {
     const nk = normalizeKey(ev);
     if (nk.key === "escape" && nk.unmodified) {
       cx?.stop_propagation();
-      this.cancel(CANCEL_REASON, cx);
-    } else if (nk.key === "tab" && nk.noPrimaryMods && this.inputs.length > 0) {
+      if (this.state !== "submitting") {
+        this.cancel(CANCEL_REASON, cx);
+      }
+    } else if (nk.key === "tab" && nk.noPrimaryMods && this.state === "form" && this.inputs.length > 0) {
       cx?.stop_propagation();
       const delta = nk.shift ? -1 : 1;
       this.focusField(this.focusedIdx + delta, cx);
-    } else if (nk.key === "enter" && nk.unmodified && this.state === "form") {
+    } else if (nk.key === "enter" && nk.unmodified && this.state === "empty") {
       cx?.stop_propagation();
-      if (this.focusedIdx + 1 < this.inputs.length) {
-        this.focusField(this.focusedIdx + 1, cx);
-      } else {
-        this.submit(cx);
-      }
+      closeCurrentOverlay();
     }
   }
   renderHeader(c, sz, opts) {
@@ -745,7 +788,11 @@ class HerdrVeilDialog extends View {
       actions: {
         submit: (_ev, cx) => this.submit(cx),
         cancel: (_ev, cx) => this.cancel(CANCEL_REASON, cx),
-        close: () => closeCurrentOverlay(),
+        close: () => {
+          if (this.state !== "submitting") {
+            closeCurrentOverlay();
+          }
+        },
         toggleMask: (idx, cx) => this.toggleMask(idx, cx)
       }
     };

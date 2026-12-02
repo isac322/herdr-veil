@@ -6,8 +6,8 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use herdr_veil::exec_wrap::{
-    ExecError, ExecSpec, InjectionTarget, RedactorConfig, execute_with_secrets, parse_env_spec,
-    parse_fd_spec, parse_stdin_spec,
+    ExecError, ExecSpec, InjectionTarget, RedactorConfig, TtyMode, execute_with_secrets_os,
+    parse_env_spec, parse_fd_spec, parse_stdin_spec, preflight_command_exists,
 };
 use herdr_veil::protocol::{FieldSpec, is_valid_ref_id};
 use herdr_veil::remote::DeliverMode;
@@ -110,6 +110,24 @@ struct DeliverArgs {
     timeout: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+enum TtyCliMode {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
+impl From<TtyCliMode> for TtyMode {
+    fn from(value: TtyCliMode) -> Self {
+        match value {
+            TtyCliMode::Auto => Self::Auto,
+            TtyCliMode::Always => Self::Always,
+            TtyCliMode::Never => Self::Never,
+        }
+    }
+}
+
 #[derive(Debug, Args, PartialEq, Eq)]
 struct InjectionFlags {
     /// Inject secret into child environment (`FIELD=VAR` or `VAR`)
@@ -129,6 +147,10 @@ struct InjectionFlags {
     /// Stream secret field to Unix child file descriptor (`N` or `N:FIELD`)
     #[arg(long = "fd", value_name = "N[:FIELD]")]
     fd: Vec<String>,
+
+    /// PTY allocation policy (`auto` attaches PTY only when all stdio FDs share one TTY)
+    #[arg(long = "tty", value_enum, default_value_t = TtyCliMode::Auto)]
+    tty: TtyCliMode,
 
     /// Command and arguments to execute
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
@@ -186,13 +208,14 @@ fn build_exec_spec(target: &InjectionFlags) -> Result<ExecSpec, ExecError> {
         injections,
         command: target.command.clone(),
         inherit_stdin: target.stdin.is_none(),
+        tty_mode: target.tty.into(),
         redactor_config: RedactorConfig::default(),
     };
     spec.validate()?;
     Ok(spec)
 }
 
-async fn run_exec_cli(args: ExecArgs) -> ExitCode {
+fn run_exec_cli(args: ExecArgs) -> ExitCode {
     if !is_valid_ref_id(&args.ref_id) {
         eprintln!(
             "herdr-veil exec: invalid --ref '{}': expected ref_<16-hex>_<32-hex>",
@@ -209,7 +232,30 @@ async fn run_exec_cli(args: ExecArgs) -> ExitCode {
         }
     };
 
-    let secrets = match ipc::take_from_vault_ipc(&args.ref_id, &spec.command).await {
+    if let Err(err) = preflight_command_exists(&spec.command[0]) {
+        eprintln!("herdr-veil exec: {err}");
+        return ExitCode::from(1);
+    }
+
+    let reqs = spec.field_requirements();
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("herdr-veil: failed to initialize async runtime: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let secrets_res = rt.block_on(ipc::take_from_vault_ipc_with_requirements(
+        &args.ref_id,
+        &spec.command,
+        &reqs,
+    ));
+    drop(rt);
+
+    let secrets = match secrets_res {
         Ok(secrets) => secrets,
         Err(err) => {
             eprintln!("herdr-veil exec: {err}");
@@ -217,8 +263,12 @@ async fn run_exec_cli(args: ExecArgs) -> ExitCode {
         }
     };
 
-    match execute_with_secrets(&spec, secrets, tokio::io::stdout(), tokio::io::stderr()).await {
+    match execute_with_secrets_os(&spec, secrets) {
         Ok(outcome) => {
+            #[cfg(unix)]
+            if let Some(sig) = outcome.terminating_signal {
+                os_priv::reraise_signal(sig);
+            }
             if outcome.exit_code == 0 {
                 ExitCode::SUCCESS
             } else {
@@ -296,7 +346,7 @@ fn main() -> ExitCode {
         }
         Commands::Exec(args) => {
             os_priv::harden_process(false);
-            run_with_tokio(run_exec_cli(args))
+            run_exec_cli(args)
         }
         Commands::Mcp => {
             os_priv::harden_process(true);

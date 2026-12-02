@@ -195,7 +195,7 @@ rm -f install.py
 
 ### Build from source (fallback)
 
-Prerequisites: Rust 1.85+ (`cargo`), Python 3, and Herdr (`mods/herdr-veil/main.js` is committed precompiled, so `bun` is only needed when editing `ui/*.ts`). On macOS builds outside Nix, set `LIBRARY_PATH="$(xcrun --show-sdk-path)/usr/lib"` if the linker cannot locate system libraries.
+Prerequisites: Rust 1.88+ (`cargo`), Python 3, and Herdr (`mods/herdr-veil/main.js` is committed precompiled, so `bun` is only needed when editing `ui/*.ts`). On macOS builds outside Nix, set `LIBRARY_PATH="$(xcrun --show-sdk-path)/usr/lib"` if the linker cannot locate system libraries.
 
 ```bash
 git clone https://github.com/isac322/herdr-veil.git

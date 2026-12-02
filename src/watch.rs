@@ -12,6 +12,8 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
@@ -25,8 +27,8 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::askpass::wait_for_termination_signal;
 use crate::ipc::{self, IpcError, MAX_IPC_MESSAGE_BYTES};
 use crate::protocol::{
-    CancelPayload, DeliverMessage, ProtocolError, RequestMetadata, UiHandoffDescriptor,
-    generate_bearer_token, is_valid_req_id,
+    CancelPayload, DeliverMessage, MAX_RAW_SECRET_BUNDLE_BYTES, ProtocolError, RequestMetadata,
+    SecretBundle, UiHandoffDescriptor, VaultIpcResponse, generate_bearer_token, is_valid_req_id,
 };
 use crate::remote::{
     HcClient, RemoteError, TerminalAddress, VeilLabelTracker, VeilSignal, parse_hc_event_line,
@@ -70,6 +72,8 @@ pub enum WatchError {
     Ipc(#[from] IpcError),
     #[error(transparent)]
     Remote(#[from] RemoteError),
+    #[error("remote secret delivery failed: {0}")]
+    DeliveryFailed(RemoteError),
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
 }
@@ -181,6 +185,27 @@ impl fmt::Debug for BridgeResolution {
     }
 }
 
+/// Deferred HTTP response handle held while `herdr-veil watch` delivers a submitted secret
+/// bundle over `hc exec ... herdr-veil deliver`, ensuring the UI learns true delivery outcome.
+pub struct SubmitResponder(TcpStream);
+
+impl SubmitResponder {
+    /// Completes the deferred `/submit` request with HTTP `200 OK`.
+    pub async fn send_ok(mut self) {
+        let _ = write_http_response(&mut self.0, "200 OK", r#"{"status":"ok"}"#).await;
+    }
+
+    /// Completes the deferred `/submit` request with HTTP `502 Bad Gateway` when remote delivery fails.
+    pub async fn send_bad_gateway(mut self) {
+        let _ = write_http_response(
+            &mut self.0,
+            "502 Bad Gateway",
+            r#"{"error":"remote delivery failed"}"#,
+        )
+        .await;
+    }
+}
+
 /// On-demand local `127.0.0.1:0` HTTP bridge authenticated by a per-request 256-bit Bearer token.
 pub struct EphemeralHttpBridge {
     listener: TcpListener,
@@ -221,6 +246,74 @@ impl EphemeralHttpBridge {
         &self.token
     }
 
+    async fn wait_inner<F>(
+        self,
+        timeout: Duration,
+        shutdown: F,
+        defer_submit_ack: bool,
+    ) -> Result<(BridgeResolution, Option<SubmitResponder>), WatchError>
+    where
+        F: Future<Output = ()>,
+    {
+        const MAX_CONCURRENT_HTTP_CONNS: usize = 16;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let expected_port = self.addr.port();
+        let req_id = Arc::new(self.req_id.clone());
+        let token = Arc::new(Zeroizing::new(self.token.as_str().to_owned()));
+        let claimed = Arc::new(AtomicBool::new(false));
+        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_HTTP_CONNS));
+        let (res_tx, mut res_rx) = mpsc::channel::<(BridgeResolution, Option<SubmitResponder>)>(1);
+        tokio::pin!(shutdown);
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut shutdown => return Err(WatchError::Shutdown),
+                maybe_res = res_rx.recv() => {
+                    if let Some(pair) = maybe_res {
+                        return Ok(pair);
+                    }
+                    return Err(WatchError::Shutdown);
+                }
+                accept_res = tokio::time::timeout_at(deadline, self.listener.accept()) => {
+                    let (stream, _peer) = match accept_res {
+                        Ok(Ok(pair)) => pair,
+                        Ok(Err(_)) => continue,
+                        Err(_) => return Ok((BridgeResolution::Timeout, None)),
+                    };
+                    let Ok(permit) = sem.clone().try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    let io_timeout = remaining.min(Duration::from_secs(5));
+                    let req_id_c = req_id.clone();
+                    let token_c = token.clone();
+                    let claimed_c = claimed.clone();
+                    let tx_c = res_tx.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        if let Ok(Ok(Some(pair))) = tokio::time::timeout(
+                            io_timeout,
+                            handle_http_connection_inner(
+                                stream,
+                                expected_port,
+                                &req_id_c,
+                                &token_c,
+                                &claimed_c,
+                                defer_submit_ack,
+                            ),
+                        )
+                        .await
+                        {
+                            let _ = tx_c.try_send(pair);
+                        }
+                    });
+                }
+            }
+        }
+    }
+
     /// Serves requests until one valid single-use `/submit` or `/cancel` arrives,
     /// `timeout` expires, or `shutdown` completes. Consumes `self` so the listener
     /// closes and the Bearer token is zeroized immediately upon return.
@@ -232,54 +325,22 @@ impl EphemeralHttpBridge {
     where
         F: Future<Output = ()>,
     {
-        const MAX_CONCURRENT_HTTP_CONNS: usize = 8;
-        let deadline = tokio::time::Instant::now() + timeout;
-        let expected_port = self.addr.port();
-        let req_id = std::sync::Arc::new(self.req_id.clone());
-        let token = std::sync::Arc::new(Zeroizing::new(self.token.as_str().to_owned()));
-        let sem = std::sync::Arc::new(Semaphore::new(MAX_CONCURRENT_HTTP_CONNS));
-        let (res_tx, mut res_rx) = mpsc::channel::<BridgeResolution>(1);
-        tokio::pin!(shutdown);
+        self.wait_inner(timeout, shutdown, false)
+            .await
+            .map(|(res, _)| res)
+    }
 
-        loop {
-            tokio::select! {
-                biased;
-                _ = &mut shutdown => return Err(WatchError::Shutdown),
-                maybe_res = res_rx.recv() => {
-                    if let Some(resolution) = maybe_res {
-                        return Ok(resolution);
-                    }
-                    return Err(WatchError::Shutdown);
-                }
-                accept_res = tokio::time::timeout_at(deadline, self.listener.accept()) => {
-                    let (stream, _peer) = match accept_res {
-                        Ok(Ok(pair)) => pair,
-                        Ok(Err(_)) => continue,
-                        Err(_) => return Ok(BridgeResolution::Timeout),
-                    };
-                    let Ok(permit) = sem.clone().try_acquire_owned() else {
-                        drop(stream);
-                        continue;
-                    };
-                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    let io_timeout = remaining.min(Duration::from_secs(5));
-                    let req_id_c = req_id.clone();
-                    let token_c = token.clone();
-                    let tx_c = res_tx.clone();
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        if let Ok(Ok(Some(resolution))) = tokio::time::timeout(
-                            io_timeout,
-                            handle_http_connection(stream, expected_port, &req_id_c, &token_c),
-                        )
-                        .await
-                        {
-                            let _ = tx_c.try_send(resolution);
-                        }
-                    });
-                }
-            }
-        }
+    /// Serves requests while returning a [`SubmitResponder`] on `/submit` so the caller can
+    /// defer the HTTP `200 OK` / `502 Bad Gateway` response until remote delivery completes.
+    pub async fn wait_for_resolution_with_deferred_submit_ack<F>(
+        self,
+        timeout: Duration,
+        shutdown: F,
+    ) -> Result<(BridgeResolution, Option<SubmitResponder>), WatchError>
+    where
+        F: Future<Output = ()>,
+    {
+        self.wait_inner(timeout, shutdown, true).await
     }
 
     /// Waits up to `timeout` for a valid single-use submission or cancellation.
@@ -438,20 +499,60 @@ fn sanitize_cancel_reason(raw: &str) -> String {
     }
 }
 
+#[cfg(test)]
 async fn handle_http_connection(
+    stream: TcpStream,
+    expected_port: u16,
+    expected_req_id: &str,
+    expected_token: &str,
+    claimed: &AtomicBool,
+) -> Result<Option<BridgeResolution>, WatchError> {
+    handle_http_connection_inner(
+        stream,
+        expected_port,
+        expected_req_id,
+        expected_token,
+        claimed,
+        false,
+    )
+    .await
+    .map(|opt| opt.map(|(res, _)| res))
+}
+
+async fn handle_http_connection_inner(
     mut stream: TcpStream,
     expected_port: u16,
     expected_req_id: &str,
     expected_token: &str,
-) -> Result<Option<BridgeResolution>, WatchError> {
+    claimed: &AtomicBool,
+    defer_submit_ack: bool,
+) -> Result<Option<(BridgeResolution, Option<SubmitResponder>)>, WatchError> {
     let mut buf = Zeroizing::new(Vec::with_capacity(2048));
     let mut chunk = Zeroizing::new([0u8; 2048]);
-    let header_end = loop {
-        if let Some(idx) = find_header_end(&buf) {
-            break idx;
+    let header_end = match tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(idx) = find_header_end(&buf) {
+                return Ok::<usize, io::Error>(idx);
+            }
+            if buf.len() >= MAX_HTTP_HEADER_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "headers too large",
+                ));
+            }
+            let n = stream.read(&mut *chunk).await?;
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof"));
+            }
+            buf.extend_from_slice(&chunk[..n]);
         }
-        if buf.len() >= MAX_HTTP_HEADER_BYTES {
+    })
+    .await
+    {
+        Ok(Ok(idx)) => idx,
+        Ok(Err(err)) if err.kind() == io::ErrorKind::InvalidData => {
             buf.zeroize();
+            chunk.zeroize();
             let _ = write_http_response(
                 &mut stream,
                 "431 Request Header Fields Too Large",
@@ -460,12 +561,11 @@ async fn handle_http_connection(
             .await;
             return Ok(None);
         }
-        let n = stream.read(&mut *chunk).await?;
-        if n == 0 {
+        Ok(Err(_)) | Err(_) => {
             buf.zeroize();
+            chunk.zeroize();
             return Ok(None);
         }
-        buf.extend_from_slice(&chunk[..n]);
     };
     chunk.zeroize();
 
@@ -686,10 +786,71 @@ async fn handle_http_connection(
             return Ok(None);
         }
 
-        let _ = write_http_response(&mut stream, "200 OK", r#"{"status":"ok"}"#).await;
-        return Ok(Some(BridgeResolution::Submit {
-            fields: payload.fields,
-        }));
+        let mut bundle_check = SecretBundle::from_utf8_map(payload.fields.clone());
+        let raw_bytes = bundle_check.total_secret_bytes();
+        let ipc_resp_check = VaultIpcResponse::from_bundle(&bundle_check);
+        bundle_check.clear();
+        let mut resp_json = Zeroizing::new(serde_json::to_vec(&ipc_resp_check).unwrap_or_default());
+        drop(ipc_resp_check);
+        let resp_len = resp_json.len();
+        resp_json.zeroize();
+
+        let mut deliver_check = DeliverMessage::Submit {
+            req_id: expected_req_id.to_owned(),
+            fields: payload.fields.clone(),
+        };
+        let mut deliver_json =
+            Zeroizing::new(serde_json::to_vec(&deliver_check).unwrap_or_default());
+        deliver_check.zeroize_secrets();
+        let deliver_len = deliver_json.len();
+        deliver_json.zeroize();
+
+        if raw_bytes > MAX_RAW_SECRET_BUNDLE_BYTES
+            || resp_len > MAX_IPC_MESSAGE_BYTES
+            || deliver_len > MAX_IPC_MESSAGE_BYTES
+        {
+            for v in payload.fields.values_mut() {
+                v.zeroize();
+            }
+            payload.fields.clear();
+            let _ = write_http_response(
+                &mut stream,
+                "413 Payload Too Large",
+                r#"{"error":"secret bundle exceeds receiver capacity"}"#,
+            )
+            .await;
+            return Ok(None);
+        }
+
+        if claimed
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            for v in payload.fields.values_mut() {
+                v.zeroize();
+            }
+            payload.fields.clear();
+            let _ = write_http_response(
+                &mut stream,
+                "409 Conflict",
+                r#"{"error":"request already resolved"}"#,
+            )
+            .await;
+            return Ok(None);
+        }
+
+        let responder = if defer_submit_ack {
+            Some(SubmitResponder(stream))
+        } else {
+            let _ = write_http_response(&mut stream, "200 OK", r#"{"status":"ok"}"#).await;
+            None
+        };
+        return Ok(Some((
+            BridgeResolution::Submit {
+                fields: payload.fields,
+            },
+            responder,
+        )));
     }
 
     // /cancel
@@ -717,14 +878,30 @@ async fn handle_http_connection(
         return Ok(None);
     }
 
+    if claimed
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        let _ = write_http_response(
+            &mut stream,
+            "409 Conflict",
+            r#"{"error":"request already resolved"}"#,
+        )
+        .await;
+        return Ok(None);
+    }
+
     let _ = write_http_response(&mut stream, "200 OK", r#"{"status":"ok"}"#).await;
     let sanitized_reason = sanitize_cancel_reason(&payload.reason);
     if sanitized_reason == "timeout" {
-        Ok(Some(BridgeResolution::Timeout))
+        Ok(Some((BridgeResolution::Timeout, None)))
     } else {
-        Ok(Some(BridgeResolution::Cancel {
-            reason: sanitized_reason,
-        }))
+        Ok(Some((
+            BridgeResolution::Cancel {
+                reason: sanitized_reason,
+            },
+            None,
+        )))
     }
 }
 
@@ -865,13 +1042,26 @@ fn current_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+const MAX_DIALOG_TIMEOUT_SECS: u64 = 600;
+
 fn compute_deadline_and_timeout(meta: &RequestMetadata) -> (u64, Duration) {
     let now_ms = current_unix_ms();
+    if let Some(secs) = meta.timeout_secs {
+        let clamped_secs = secs.clamp(1, MAX_DIALOG_TIMEOUT_SECS);
+        let rem_ms = clamped_secs.saturating_mul(1000);
+        return (now_ms.saturating_add(rem_ms), Duration::from_millis(rem_ms));
+    }
     if meta.expires_at_ms > 0 {
-        let rem_ms = meta.expires_at_ms.saturating_sub(now_ms);
-        (meta.expires_at_ms, Duration::from_millis(rem_ms))
+        let rem_ms = meta
+            .expires_at_ms
+            .saturating_sub(now_ms)
+            .min(MAX_DIALOG_TIMEOUT_SECS * 1000);
+        (now_ms.saturating_add(rem_ms), Duration::from_millis(rem_ms))
     } else {
-        let ttl_ms = meta.ttl_secs.max(1).saturating_mul(1000);
+        let ttl_ms = meta
+            .ttl_secs
+            .clamp(1, MAX_DIALOG_TIMEOUT_SECS)
+            .saturating_mul(1000);
         (now_ms.saturating_add(ttl_ms), Duration::from_millis(ttl_ms))
     }
 }
@@ -890,20 +1080,31 @@ async fn send_remote_cancel(
         "--reason".into(),
         clean_reason,
     ];
-    let _ = config.exec_remote_stdout(machine, &args).await;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(5),
+        config.exec_remote_stdout(machine, &args),
+    )
+    .await;
 }
 
 async fn send_remote_timeout(config: &WatchConfig, machine: Option<&str>, req_id: &str) {
     let args = vec!["deliver".into(), req_id.to_owned(), "--timeout".into()];
-    let _ = config.exec_remote_stdout(machine, &args).await;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(5),
+        config.exec_remote_stdout(machine, &args),
+    )
+    .await;
 }
 
-async fn open_herdr_app_dialog(herdr_app_bin: &Path) -> Result<(), WatchError> {
-    let output = Command::new(herdr_app_bin)
-        .args(["do", "mod.open", "--name", "herdr-veil"])
+async fn open_herdr_app_dialog(herdr_app_bin: &Path, state_dir: &Path) -> Result<(), WatchError> {
+    let mut cmd = Command::new(herdr_app_bin);
+    cmd.args(["do", "mod.open", "--name", "herdr-veil"])
+        .env(STATE_DIR_ENV, state_dir)
         .stdin(Stdio::null())
-        .output()
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(10), cmd.output())
         .await
+        .map_err(|_| WatchError::HerdrAppFailed("timed out opening herdr-veil overlay".into()))?
         .map_err(|err| WatchError::HerdrAppFailed(err.to_string()))?;
 
     if !output.status.success() {
@@ -921,6 +1122,57 @@ pub async fn handle_veil_request<F>(
     config: &WatchConfig,
     address: &TerminalAddress,
     req_id: &str,
+    shutdown: F,
+) -> Result<(), WatchError>
+where
+    F: Future<Output = ()>,
+{
+    handle_veil_request_inner(config, address, req_id, None, shutdown).await
+}
+
+#[derive(Default)]
+struct RecentReqDeduper {
+    seen: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl RecentReqDeduper {
+    fn insert_if_new(&mut self, req_id: &str) -> bool {
+        if self.seen.contains(req_id) {
+            return false;
+        }
+        if self.order.len() >= MAX_RECENT_REQ_IDS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.seen.remove(&oldest);
+        }
+        self.seen.insert(req_id.to_owned());
+        self.order.push_back(req_id.to_owned());
+        true
+    }
+
+    fn release(&mut self, req_id: &str) {
+        self.seen.remove(req_id);
+    }
+}
+
+#[derive(Default)]
+struct WatchQueueState {
+    queue: VecDeque<(TerminalAddress, String, u8)>,
+    active: Option<(
+        TerminalAddress,
+        String,
+        tokio::sync::watch::Sender<Option<bool>>,
+    )>,
+    deduper: RecentReqDeduper,
+    closed: bool,
+}
+
+async fn handle_veil_request_inner<F>(
+    config: &WatchConfig,
+    address: &TerminalAddress,
+    req_id: &str,
+    label_cleared: Option<tokio::sync::watch::Receiver<Option<bool>>>,
     shutdown: F,
 ) -> Result<(), WatchError>
 where
@@ -980,20 +1232,37 @@ where
     let mut handoff_guard = HandoffFileGuard::create(&config.state_dir, &descriptor)?;
     descriptor.token.zeroize();
 
-    if let Err(err) = open_herdr_app_dialog(&config.herdr_app_bin).await {
+    if let Err(err) = open_herdr_app_dialog(&config.herdr_app_bin, &config.state_dir).await {
         drop(bridge);
         handoff_guard.remove_now();
         send_remote_cancel(config, machine, req_id, "herdr_app_unavailable").await;
         return Err(err);
     }
 
+    // `cleared_state`: None = still active, Some(false) = cleared/aborted, Some(true) = superseded.
+    let cleared_state = Arc::new(std::sync::Mutex::new(None::<bool>));
+    let cleared_state_w = cleared_state.clone();
     let resolution_res = bridge
-        .wait_for_resolution_with_shutdown(remaining, shutdown)
+        .wait_for_resolution_with_deferred_submit_ack(remaining, async move {
+            match label_cleared {
+                Some(mut cleared_rx) => {
+                    tokio::select! {
+                        _ = shutdown => {}
+                        res = cleared_rx.wait_for(|v| v.is_some()) => {
+                            if let Ok(val) = res {
+                                *cleared_state_w.lock().unwrap_or_else(|p| p.into_inner()) = *val;
+                            }
+                        }
+                    }
+                }
+                None => shutdown.await,
+            }
+        })
         .await;
     handoff_guard.remove_now();
 
     match resolution_res {
-        Ok(BridgeResolution::Submit { fields }) => {
+        Ok((BridgeResolution::Submit { fields }, responder)) => {
             let mut msg = DeliverMessage::Submit {
                 req_id: req_id.to_owned(),
                 fields,
@@ -1008,47 +1277,50 @@ where
                 .exec_remote_stdin(machine, &deliver_args, &payload)
                 .await;
             payload.zeroize();
-            res?;
-            Ok(())
+            match res {
+                Ok(_) => {
+                    if let Some(r) = responder {
+                        r.send_ok().await;
+                    }
+                    Ok(())
+                }
+                Err(err) => {
+                    if let Some(r) = responder {
+                        r.send_bad_gateway().await;
+                    }
+                    Err(WatchError::DeliveryFailed(err))
+                }
+            }
         }
-        Ok(BridgeResolution::Cancel { reason }) => {
+        Ok((BridgeResolution::Cancel { reason }, _)) => {
             send_remote_cancel(config, machine, req_id, &reason).await;
             Ok(())
         }
-        Ok(BridgeResolution::Timeout) => {
+        Ok((BridgeResolution::Timeout, _)) => {
             send_remote_timeout(config, machine, req_id).await;
             Ok(())
         }
         Err(WatchError::Shutdown) => {
-            send_remote_cancel(config, machine, req_id, "watch_shutdown").await;
-            Err(WatchError::Shutdown)
+            let cleared_val = *cleared_state.lock().unwrap_or_else(|p| p.into_inner());
+            match cleared_val {
+                None => {
+                    send_remote_cancel(config, machine, req_id, "watch_shutdown").await;
+                    Err(WatchError::Shutdown)
+                }
+                Some(true) => {
+                    send_remote_cancel(config, machine, req_id, "superseded").await;
+                    Ok(())
+                }
+                Some(false) => {
+                    send_remote_cancel(config, machine, req_id, "label_cleared").await;
+                    Ok(())
+                }
+            }
         }
         Err(err) => {
             send_remote_cancel(config, machine, req_id, "bridge_error").await;
             Err(err)
         }
-    }
-}
-
-#[derive(Default)]
-struct RecentReqDeduper {
-    seen: HashSet<String>,
-    order: VecDeque<String>,
-}
-
-impl RecentReqDeduper {
-    fn insert_if_new(&mut self, req_id: &str) -> bool {
-        if self.seen.contains(req_id) {
-            return false;
-        }
-        if self.order.len() >= MAX_RECENT_REQ_IDS
-            && let Some(oldest) = self.order.pop_front()
-        {
-            self.seen.remove(&oldest);
-        }
-        self.seen.insert(req_id.to_owned());
-        self.order.push_back(req_id.to_owned());
-        true
     }
 }
 
@@ -1058,25 +1330,86 @@ pub async fn run_watch_loop<F>(config: WatchConfig, shutdown: F) -> Result<(), W
 where
     F: Future<Output = ()>,
 {
-    let (tx, mut rx) = mpsc::channel::<(TerminalAddress, String)>(128);
+    let state = Arc::new(std::sync::Mutex::new(WatchQueueState::default()));
+    let notify = Arc::new(tokio::sync::Notify::new());
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let worker_cfg = config.clone();
+    let worker_state = state.clone();
+    let worker_notify = notify.clone();
 
     let worker = tokio::spawn(async move {
         let mut worker_stop = stop_rx;
         loop {
-            let next_item = tokio::select! {
-                _ = worker_stop.wait_for(|v| *v) => None,
-                item = rx.recv() => item,
+            let next_job = {
+                let mut guard = worker_state.lock().unwrap_or_else(|p| p.into_inner());
+                if guard.closed || *worker_stop.borrow() {
+                    None
+                } else if let Some((addr, req_id, attempt)) = guard.queue.pop_front() {
+                    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(None);
+                    guard.active = Some((addr.clone(), req_id.clone(), cancel_tx));
+                    Some((addr, req_id, attempt, cancel_rx))
+                } else {
+                    None
+                }
             };
-            let Some((address, req_id)) = next_item else {
-                break;
+
+            let Some((address, req_id, attempt, cancel_rx)) = next_job else {
+                let is_closed = {
+                    let guard = worker_state.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.closed || *worker_stop.borrow()
+                };
+                if is_closed {
+                    break;
+                }
+                tokio::select! {
+                    _ = worker_stop.wait_for(|v| *v) => break,
+                    _ = worker_notify.notified() => continue,
+                }
             };
+
             let mut dialog_stop = worker_stop.clone();
-            let res = handle_veil_request(&worker_cfg, &address, &req_id, async move {
-                let _ = dialog_stop.wait_for(|v| *v).await;
-            })
+            let res = handle_veil_request_inner(
+                &worker_cfg,
+                &address,
+                &req_id,
+                Some(cancel_rx),
+                async move {
+                    let _ = dialog_stop.wait_for(|v| *v).await;
+                },
+            )
             .await;
+
+            let mut schedule_retry = false;
+            {
+                let mut guard = worker_state.lock().unwrap_or_else(|p| p.into_inner());
+                guard.active = None;
+                // Transient `hc meta` transport failure must allow bounded retry for the same req_id.
+                if matches!(res, Err(WatchError::Remote(_))) {
+                    guard.deduper.release(&req_id);
+                    schedule_retry = attempt < 1 && !guard.closed;
+                }
+            }
+            if schedule_retry {
+                let retry_state = worker_state.clone();
+                let retry_notify = worker_notify.clone();
+                let retry_addr = address.clone();
+                let retry_id = req_id.clone();
+                let mut retry_stop = worker_stop.clone();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = retry_stop.wait_for(|v| *v) => {}
+                        _ = tokio::time::sleep(Duration::from_millis(300)) => {
+                            let mut guard = retry_state.lock().unwrap_or_else(|p| p.into_inner());
+                            if !guard.closed && guard.deduper.insert_if_new(&retry_id) {
+                                guard.queue.push_back((retry_addr, retry_id, attempt + 1));
+                                drop(guard);
+                                retry_notify.notify_one();
+                            }
+                        }
+                    }
+                });
+            }
+
             if let Err(WatchError::Shutdown) = res {
                 break;
             }
@@ -1086,18 +1419,18 @@ where
         }
     });
 
-    let mut deduper = RecentReqDeduper::default();
     let mut backoff = config.initial_backoff;
-
+    let mut tracker = VeilLabelTracker::new();
     let loop_shutdown = shutdown;
     tokio::pin!(loop_shutdown);
 
     'outer: loop {
+        tracker.reset_seq_for_reconnect();
         let mut cmd = Command::new(config.hc.bin());
         cmd.args(["events", "--json"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .kill_on_drop(true);
 
         let mut child = match cmd.spawn() {
@@ -1118,7 +1451,6 @@ where
             break 'outer;
         };
         let mut lines = BufReader::new(stdout);
-        let mut tracker = VeilLabelTracker::new();
 
         loop {
             let line_res = tokio::select! {
@@ -1134,12 +1466,57 @@ where
                 Ok(Some(line)) => match parse_hc_event_line(&line) {
                     Ok(Some(event)) => {
                         backoff = config.initial_backoff;
-                        for signal in tracker.apply(&event) {
-                            if let VeilSignal::Requested { address, req_id } = signal
-                                && deduper.insert_if_new(&req_id)
-                                && tx.send((address, req_id)).await.is_err()
-                            {
-                                break 'outer;
+                        let signals = tracker.apply(&event);
+                        if !signals.is_empty() {
+                            let mut woke = false;
+                            let mut superseded_queued = Vec::new();
+                            let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+                            for signal in signals {
+                                match signal {
+                                    VeilSignal::Requested { address, req_id } => {
+                                        if guard.deduper.insert_if_new(&req_id) {
+                                            guard.queue.push_back((address, req_id, 0));
+                                            woke = true;
+                                        }
+                                    }
+                                    VeilSignal::Cleared {
+                                        address,
+                                        req_id,
+                                        replaced,
+                                    } => {
+                                        let before = guard.queue.len();
+                                        guard.queue.retain(|(addr, id, _)| {
+                                            !(*addr == address && *id == req_id)
+                                        });
+                                        if replaced && guard.queue.len() < before {
+                                            superseded_queued
+                                                .push((address.clone(), req_id.clone()));
+                                        }
+                                        if let Some((ref act_addr, ref act_id, ref cancel_tx)) =
+                                            guard.active
+                                            && *act_addr == address
+                                            && *act_id == req_id
+                                        {
+                                            let _ = cancel_tx.send(Some(replaced));
+                                        }
+                                    }
+                                }
+                            }
+                            drop(guard);
+                            for (sup_addr, sup_id) in superseded_queued {
+                                let sup_cfg = config.clone();
+                                tokio::spawn(async move {
+                                    send_remote_cancel(
+                                        &sup_cfg,
+                                        sup_addr.machine.as_deref(),
+                                        &sup_id,
+                                        "superseded",
+                                    )
+                                    .await;
+                                });
+                            }
+                            if woke {
+                                notify.notify_one();
                             }
                         }
                     }
@@ -1168,8 +1545,12 @@ where
         backoff = (backoff * 2).min(config.max_backoff);
     }
 
+    {
+        let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.closed = true;
+    }
     let _ = stop_tx.send(true);
-    drop(tx);
+    notify.notify_waiters();
     let _ = worker.await;
     Ok(())
 }
@@ -1421,5 +1802,218 @@ mod tests {
             waiter2.await.unwrap().unwrap(),
             BridgeResolution::Submit { .. }
         ));
+    }
+
+    #[test]
+    fn compute_deadline_prefers_relative_timeout_secs_over_skewed_expires_at() {
+        let req_id = generate_req_id().unwrap();
+        let meta = RequestMetadata {
+            req_id,
+            machine: Some("remote-linux".into()),
+            terminal: Some("t1".into()),
+            purpose: "Clock skew test".into(),
+            fields: vec![crate::protocol::FieldSpec::secret("pw", "Password")],
+            bind_command: None,
+            trigger_kind: None,
+            caller_command: None,
+            agent: None,
+            cwd: None,
+            ttl_secs: 60,
+            timeout_secs: Some(120),
+            expires_at_ms: 1, // severely skewed far in the past vs UI host clock
+        };
+        let (deadline_ms, remaining) = compute_deadline_and_timeout(&meta);
+        assert_eq!(remaining, Duration::from_secs(120));
+        assert!(deadline_ms > current_unix_ms() + 110_000);
+    }
+
+    #[tokio::test]
+    async fn bridge_returns_409_conflict_on_duplicate_claim() {
+        let req_id = generate_req_id().unwrap();
+        let bridge = EphemeralHttpBridge::bind(&req_id).await.unwrap();
+        let addr = bridge.local_addr();
+        let token = bridge.token().to_owned();
+        let claimed = Arc::new(AtomicBool::new(false));
+        let (stream1, _) = tokio::join!(TcpStream::connect(addr), async {
+            let (s, _) = bridge.listener.accept().await.unwrap();
+            let claimed_c = claimed.clone();
+            let req_c = req_id.clone();
+            let tok_c = token.clone();
+            tokio::spawn(async move {
+                handle_http_connection(s, addr.port(), &req_c, &tok_c, &claimed_c).await
+            });
+        });
+        let body = format!(r#"{{"req_id":"{req_id}","fields":{{"pw":"s1"}}}}"#);
+        let req1 = post_request("/submit", Some(&token), &body);
+        let mut s1 = stream1.unwrap();
+        s1.write_all(req1.as_bytes()).await.unwrap();
+        let mut resp1 = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut s1, &mut resp1)
+            .await
+            .unwrap();
+        assert!(resp1.contains("200 OK"));
+
+        let (stream2, _) = tokio::join!(TcpStream::connect(addr), async {
+            let (s, _) = bridge.listener.accept().await.unwrap();
+            let claimed_c = claimed.clone();
+            let req_c = req_id.clone();
+            let tok_c = token.clone();
+            tokio::spawn(async move {
+                handle_http_connection(s, addr.port(), &req_c, &tok_c, &claimed_c).await
+            });
+        });
+        let req2 = post_request("/submit", Some(&token), &body);
+        let mut s2 = stream2.unwrap();
+        s2.write_all(req2.as_bytes()).await.unwrap();
+        let mut resp2 = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut s2, &mut resp2)
+            .await
+            .unwrap();
+        assert!(resp2.contains("409 Conflict"));
+    }
+
+    #[test]
+    fn deduper_allows_retry_after_transient_release() {
+        let mut d = RecentReqDeduper::default();
+        assert!(d.insert_if_new("req_a"));
+        assert!(!d.insert_if_new("req_a"));
+        d.release("req_a");
+        assert!(d.insert_if_new("req_a"));
+    }
+
+    #[tokio::test]
+    async fn compute_deadline_clamps_extreme_timeout_and_bridge_returns_413_before_claim() {
+        let req_id = generate_req_id().unwrap();
+        let meta = RequestMetadata {
+            req_id: req_id.clone(),
+            machine: None,
+            terminal: Some("t1".into()),
+            purpose: "Clamp test".into(),
+            fields: vec![crate::protocol::FieldSpec::secret("pw", "Password")],
+            bind_command: None,
+            trigger_kind: None,
+            caller_command: None,
+            agent: None,
+            cwd: None,
+            ttl_secs: u64::MAX,
+            timeout_secs: Some(u64::MAX),
+            expires_at_ms: u64::MAX,
+        };
+        let (_deadline_ms, remaining) = compute_deadline_and_timeout(&meta);
+        assert_eq!(remaining, Duration::from_secs(MAX_DIALOG_TIMEOUT_SECS));
+        let _ = tokio::time::Instant::now() + remaining;
+
+        // Oversized secret exceeding 512 KiB must fail with 413 without consuming claim flag.
+        let bridge = EphemeralHttpBridge::bind(&req_id).await.unwrap();
+        let addr = bridge.local_addr();
+        let token = bridge.token().to_owned();
+        let claimed = Arc::new(AtomicBool::new(false));
+        let (stream1, _) = tokio::join!(TcpStream::connect(addr), async {
+            let (s, _) = bridge.listener.accept().await.unwrap();
+            let claimed_c = claimed.clone();
+            let req_c = req_id.clone();
+            let tok_c = token.clone();
+            tokio::spawn(async move {
+                handle_http_connection(s, addr.port(), &req_c, &tok_c, &claimed_c).await
+            });
+        });
+        let huge_val = "A".repeat(MAX_RAW_SECRET_BUNDLE_BYTES + 1024);
+        let huge_body = format!(r#"{{"req_id":"{req_id}","fields":{{"pw":"{huge_val}"}}}}"#);
+        let req1 = post_request("/submit", Some(&token), &huge_body);
+        let mut s1 = stream1.unwrap();
+        s1.write_all(req1.as_bytes()).await.unwrap();
+        let mut resp1 = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut s1, &mut resp1)
+            .await
+            .unwrap();
+        assert!(resp1.contains("413 Payload Too Large"), "{resp1}");
+        assert!(!claimed.load(Ordering::SeqCst));
+
+        // Subsequent normal submit must still succeed with 200 OK.
+        let (stream2, _) = tokio::join!(TcpStream::connect(addr), async {
+            let (s, _) = bridge.listener.accept().await.unwrap();
+            let claimed_c = claimed.clone();
+            let req_c = req_id.clone();
+            let tok_c = token.clone();
+            tokio::spawn(async move {
+                handle_http_connection(s, addr.port(), &req_c, &tok_c, &claimed_c).await
+            });
+        });
+        let ok_body = format!(r#"{{"req_id":"{req_id}","fields":{{"pw":"valid_secret"}}}}"#);
+        let req2 = post_request("/submit", Some(&token), &ok_body);
+        let mut s2 = stream2.unwrap();
+        s2.write_all(req2.as_bytes()).await.unwrap();
+        let mut resp2 = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut s2, &mut resp2)
+            .await
+            .unwrap();
+        assert!(resp2.contains("200 OK"), "{resp2}");
+    }
+
+    #[tokio::test]
+    async fn deferred_submit_ack_returns_502_on_failure_and_200_on_success() {
+        // 1. Remote delivery failure -> deferred responder sends HTTP 502 Bad Gateway.
+        let req_id_fail = generate_req_id().unwrap();
+        let bridge_fail = EphemeralHttpBridge::bind(&req_id_fail).await.unwrap();
+        let addr_fail = bridge_fail.local_addr();
+        let tok_fail = bridge_fail.token().to_owned();
+        let drv_fail = tokio::spawn(async move {
+            bridge_fail
+                .wait_for_resolution_with_deferred_submit_ack(
+                    Duration::from_secs(5),
+                    std::future::pending(),
+                )
+                .await
+        });
+
+        let body_fail = format!(r#"{{"req_id":"{req_id_fail}","fields":{{"pw":"topsecret"}}}}"#);
+        let req_fail = post_request("/submit", Some(&tok_fail), &body_fail);
+        let mut s_fail = TcpStream::connect(addr_fail).await.unwrap();
+        s_fail.write_all(req_fail.as_bytes()).await.unwrap();
+
+        let (res_fail, resp_fail_opt) = drv_fail.await.unwrap().unwrap();
+        assert!(matches!(res_fail, BridgeResolution::Submit { .. }));
+        resp_fail_opt
+            .expect("deferred submit responder for 502")
+            .send_bad_gateway()
+            .await;
+
+        let mut raw_fail = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut s_fail, &mut raw_fail)
+            .await
+            .unwrap();
+        assert!(raw_fail.contains("502 Bad Gateway"), "{raw_fail}");
+
+        // 2. Remote delivery success -> deferred responder sends HTTP 200 OK.
+        let req_id_ok = generate_req_id().unwrap();
+        let bridge_ok = EphemeralHttpBridge::bind(&req_id_ok).await.unwrap();
+        let addr_ok = bridge_ok.local_addr();
+        let tok_ok = bridge_ok.token().to_owned();
+        let drv_ok = tokio::spawn(async move {
+            bridge_ok
+                .wait_for_resolution_with_deferred_submit_ack(
+                    Duration::from_secs(5),
+                    std::future::pending(),
+                )
+                .await
+        });
+
+        let body_ok = format!(r#"{{"req_id":"{req_id_ok}","fields":{{"pw":"topsecret"}}}}"#);
+        let req_ok = post_request("/submit", Some(&tok_ok), &body_ok);
+        let mut s_ok = TcpStream::connect(addr_ok).await.unwrap();
+        s_ok.write_all(req_ok.as_bytes()).await.unwrap();
+
+        let (res_ok, resp_ok_opt) = drv_ok.await.unwrap().unwrap();
+        assert!(matches!(res_ok, BridgeResolution::Submit { .. }));
+        resp_ok_opt
+            .expect("deferred submit responder for 200")
+            .send_ok()
+            .await;
+
+        let mut raw_ok = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut s_ok, &mut raw_ok)
+            .await
+            .unwrap();
+        assert!(raw_ok.contains("200 OK"), "{raw_ok}");
     }
 }

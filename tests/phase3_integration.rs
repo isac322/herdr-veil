@@ -85,10 +85,26 @@ case "$cmd" in
     next=$((cur + 1))
     printf '%s\n' "$next" > "$SEQ_FILE"
     if [ -n "$val" ]; then
+      printf '%s\n' "$key=$val" > "${{LOG_FILE}}.lbl"
       printf '{{"jsonrpc":"2.0","method":"event","params":{{"data":{{"labels":{{"%s":"%s"}}}},"seq":%s,"terminal":"%s","type":"labels"}}}}\n' "$key" "$val" "$next" "$term" >> "$FEED_FILE"
     else
+      rm -f "${{LOG_FILE}}.lbl"
       printf '{{"jsonrpc":"2.0","method":"event","params":{{"data":{{"labels":{{}}}},"seq":%s,"terminal":"%s","type":"labels"}}}}\n' "$next" "$term" >> "$FEED_FILE"
     fi
+    exit 0
+    ;;
+  get)
+    lbl="$(cat "${{LOG_FILE}}.lbl" 2>/dev/null || true)"
+    case "$lbl" in
+      *=*)
+        k="${{lbl%%=*}}"
+        v="${{lbl#*=}}"
+        printf '{{"labels":{{"%s":"%s"}}}}\n' "$k" "$v"
+        ;;
+      *)
+        printf '{{"labels":{{}}}}\n'
+        ;;
+    esac
     exit 0
     ;;
   exec)
@@ -518,10 +534,26 @@ case "$cmd" in
     next=$((cur + 1))
     printf '%s\n' "$next" > "$SEQ_FILE"
     if [ -n "$val" ]; then
+      printf '%s\n' "$key=$val" > "${{LOG_FILE}}.lbl"
       printf '{{"jsonrpc":"2.0","method":"event","params":{{"data":{{"labels":{{"%s":"%s"}}}},"seq":%s,"terminal":"%s","type":"labels"}}}}\n' "$key" "$val" "$next" "$term" >> "$FEED_FILE"
     else
+      rm -f "${{LOG_FILE}}.lbl"
       printf '{{"jsonrpc":"2.0","method":"event","params":{{"data":{{"labels":{{}}}},"seq":%s,"terminal":"%s","type":"labels"}}}}\n' "$next" "$term" >> "$FEED_FILE"
     fi
+    exit 0
+    ;;
+  get)
+    lbl="$(cat "${{LOG_FILE}}.lbl" 2>/dev/null || true)"
+    case "$lbl" in
+      *=*)
+        k="${{lbl%%=*}}"
+        v="${{lbl#*=}}"
+        printf '{{"labels":{{"%s":"%s"}}}}\n' "$k" "$v"
+        ;;
+      *)
+        printf '{{"labels":{{}}}}\n'
+        ;;
+    esac
     exit 0
     ;;
   exec)
@@ -591,5 +623,296 @@ esac
     h.wait_until_clean(Duration::from_secs(3));
     assert!(!h.read_log().contains("min-path-secret-42"));
 
+    watch_child.terminate();
+}
+
+#[test]
+fn watch_survives_stderr_flood_and_cancels_active_dialog_on_label_cleared() {
+    let h = MockWatchHarness::new("flood", "submit", "flood-secret");
+    let flood_hc = h.root.join("hc-flood");
+    let orig_hc = fs::read_to_string(&h.hc_bin).unwrap();
+    let patched = orig_hc.replace(
+        "  events)\n    exec tail -n +1 -f \"$FEED_FILE\"",
+        "  events)\n    python3 -c 'import sys; sys.stderr.write(\"E\"*200000+\"\\n\"); sys.stderr.flush()'\n    exec tail -n +1 -f \"$FEED_FILE\"",
+    );
+    fs::write(&flood_hc, patched).unwrap();
+    fs::set_permissions(&flood_hc, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Test 1: stderr flood must not deadlock `hc events` delivery.
+    let mut watch_cmd = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut watch_cmd);
+    watch_cmd
+        .env("HERDR_VEIL_HC_BIN", &flood_hc)
+        .arg("watch")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut watch_child = ChildGuard::spawn(watch_cmd);
+    std::thread::sleep(Duration::from_millis(200));
+
+    let mut askpass_cmd = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut askpass_cmd);
+    askpass_cmd
+        .env("HERDR_VEIL_HC_BIN", &flood_hc)
+        .env("HC_TERMINAL_ID", "t76")
+        .env("HERDR_VEIL_ASKPASS_TIMEOUT_SECS", "15")
+        .args(["askpass", "Flood test:"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out = askpass_cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "flood-secret\n");
+    watch_child.terminate();
+
+    // Test 2: VeilSignal::Cleared cancels an active stalled dialog & removes ui-request.json.
+    let hc_stall = MockWatchHarness::new("cleared", "submit", "unused");
+    fs::write(&hc_stall.herdr_app_bin, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&hc_stall.herdr_app_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut watch_cmd2 = StdCommand::new(herdr_veil_bin());
+    hc_stall.apply_env(&mut watch_cmd2);
+    watch_cmd2
+        .arg("watch")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut watch_child2 = ChildGuard::spawn(watch_cmd2);
+    std::thread::sleep(Duration::from_millis(150));
+
+    let fake_req = "req_0123456789abcdef0123456789abcdef";
+    let mut listener = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let l =
+                herdr_veil::ipc::RequestListener::bind(&hc_stall.runtime_dir, fake_req).unwrap();
+            let meta = herdr_veil::protocol::RequestMetadata {
+                req_id: fake_req.into(),
+                machine: None,
+                terminal: Some("t77".into()),
+                purpose: "Cleared cancellation test".into(),
+                fields: vec![herdr_veil::protocol::FieldSpec::secret("pw", "Password")],
+                bind_command: None,
+                trigger_kind: None,
+                caller_command: None,
+                agent: None,
+                cwd: None,
+                ttl_secs: 60,
+                timeout_secs: Some(60),
+                expires_at_ms: 0,
+            };
+            herdr_veil::ipc::write_metadata(&hc_stall.runtime_dir, &meta).unwrap();
+            l
+        });
+
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&hc_stall.feed_file)
+        .unwrap()
+        .write_all(
+            format!("{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{{\"data\":{{\"labels\":{{\"{VEIL_REQUEST_LABEL}\":\"{fake_req}\"}}}},\"seq\":2,\"terminal\":\"t77\",\"type\":\"labels\"}}}}\n").as_bytes(),
+        )
+        .unwrap();
+
+    let d1 = Instant::now() + Duration::from_secs(3);
+    while !hc_stall.ui_request_path().exists() {
+        assert!(Instant::now() < d1, "ui-request.json never appeared");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&hc_stall.feed_file)
+        .unwrap()
+        .write_all(
+            b"{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"data\":{\"labels\":{}},\"seq\":3,\"terminal\":\"t77\",\"type\":\"labels\"}}\n",
+        )
+        .unwrap();
+    hc_stall.wait_until_clean(Duration::from_secs(3));
+    let _ = &mut listener;
+    watch_child2.terminate();
+}
+
+#[test]
+fn standalone_ask_forwards_sigterm_without_orphan_and_preserves_signal_exit() {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    let h = MockWatchHarness::new("ask_sigterm", "submit", "ask-sig-secret");
+    let pid_file = h.root.join("ask-child.pid");
+
+    let mut watch_cmd = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut watch_cmd);
+    watch_cmd
+        .arg("watch")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut watch_child = ChildGuard::spawn(watch_cmd);
+    std::thread::sleep(Duration::from_millis(150));
+
+    let mut ask_cmd = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut ask_cmd);
+    ask_cmd
+        .env("HC_TERMINAL_ID", "t78")
+        .args([
+            "ask",
+            "--purpose",
+            "Ask SIGTERM orphan check",
+            "--tty=never",
+            "--env",
+            "TOK",
+            "--",
+            "sh",
+            "-c",
+            &format!("echo $$ > '{}'; exec sleep 25", pid_file.display()),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut ask_child = ask_cmd.spawn().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let target_pid: i32 = loop {
+        if let Ok(s) = fs::read_to_string(&pid_file)
+            && let Ok(p) = s.trim().parse::<i32>()
+        {
+            break p;
+        }
+        if let Some(status) = ask_child.try_wait().unwrap() {
+            panic!("ask child exited early with {status} before starting target");
+        }
+        assert!(Instant::now() < deadline, "ask child never started");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+
+    let _ = StdCommand::new("kill")
+        .args(["-TERM", &ask_child.id().to_string()])
+        .status();
+    let status = ask_child.wait().unwrap();
+    assert_eq!(status.signal(), Some(15));
+
+    std::thread::sleep(Duration::from_millis(100));
+    let alive = StdCommand::new("kill")
+        .args(["-0", &target_pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success();
+    assert!(
+        !alive,
+        "orphan child PID {target_pid} remained alive after ask SIGTERM!"
+    );
+
+    watch_child.terminate();
+}
+
+#[test]
+fn watch_reconnect_snapshot_cancels_disappeared_active_dialog() {
+    let h = MockWatchHarness::new("reconnect_clear", "submit", "unused");
+    fs::write(&h.herdr_app_bin, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&h.herdr_app_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let count_file = h.root.join("events_count.txt");
+    let fake_req = "req_fedcba9876543210fedcba9876543210";
+    let recon_hc = h.root.join("hc-recon");
+    let hc_script = format!(
+        r#"#!/bin/sh
+set -eu
+COUNT_FILE="{count_file}"
+FEED_FILE="{feed_path}"
+REQ_ID="{fake_req}"
+
+cmd="${{1:-}}"
+shift || true
+case "$cmd" in
+  events)
+    cur="$(cat "$COUNT_FILE" 2>/dev/null || echo 0)"
+    next=$((cur + 1))
+    printf '%s\n' "$next" > "$COUNT_FILE"
+    if [ "$next" -eq 1 ]; then
+      printf '{{"seq":1,"terminals":[{{"address":"t79","labels":{{"{label}":"%s"}}}}]}}\n' "$REQ_ID"
+      # Wait until ui-request.json exists, then simulate unexpected disconnect before Cleared.
+      i=0
+      while [ ! -f "{ui_req}" ] && [ "$i" -lt 100 ]; do
+        sleep 0.02
+        i=$((i + 1))
+      done
+      exit 0
+    else
+      printf '{{"seq":1,"terminals":[{{"address":"t79","labels":{{}}}}]}}\n'
+      exec tail -n +1 -f "$FEED_FILE"
+    fi
+    ;;
+  exec)
+    exec "{veil}" meta "$REQ_ID"
+    ;;
+  ls)
+    printf '[]\n'
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"#,
+        count_file = count_file.display(),
+        feed_path = h.feed_file.display(),
+        fake_req = fake_req,
+        label = VEIL_REQUEST_LABEL,
+        ui_req = h.ui_request_path().display(),
+        veil = herdr_veil_bin().display(),
+    );
+    fs::write(&recon_hc, hc_script).unwrap();
+    fs::set_permissions(&recon_hc, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut listener = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let l = herdr_veil::ipc::RequestListener::bind(&h.runtime_dir, fake_req).unwrap();
+            let meta = herdr_veil::protocol::RequestMetadata {
+                req_id: fake_req.into(),
+                machine: None,
+                terminal: Some("t79".into()),
+                purpose: "Reconnect snapshot cleanup test".into(),
+                fields: vec![herdr_veil::protocol::FieldSpec::secret("pw", "Password")],
+                bind_command: None,
+                trigger_kind: None,
+                caller_command: None,
+                agent: None,
+                cwd: None,
+                ttl_secs: 60,
+                timeout_secs: Some(60),
+                expires_at_ms: 0,
+            };
+            herdr_veil::ipc::write_metadata(&h.runtime_dir, &meta).unwrap();
+            l
+        });
+
+    let mut watch_cmd = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut watch_cmd);
+    watch_cmd
+        .env("HERDR_VEIL_HC_BIN", &recon_hc)
+        .arg("watch")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut watch_child = ChildGuard::spawn(watch_cmd);
+
+    let d1 = Instant::now() + Duration::from_secs(3);
+    while !h.ui_request_path().exists() {
+        assert!(Instant::now() < d1, "ui-request.json never appeared");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    h.wait_until_clean(Duration::from_secs(5));
+    let _ = &mut listener;
     watch_child.terminate();
 }

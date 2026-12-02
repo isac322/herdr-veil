@@ -39,7 +39,7 @@ Invoke-WebRequest -Uri https://raw.githubusercontent.com/isac322/herdr-veil/main
 python install.py --release --start-service --yes
 ```
 
-Fallback when no release archive is published yet or on an unsupported OS/architecture (requires Rust `1.85+`; `mods/herdr-veil/main.js` is already precompiled in the repository so `bun` is still not needed):
+Fallback when no release archive is published yet or on an unsupported OS/architecture (requires Rust `1.88+`; `mods/herdr-veil/main.js` is already precompiled in the repository so `bun` is still not needed):
 
 ```bash
 git clone https://github.com/isac322/herdr-veil.git

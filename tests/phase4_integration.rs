@@ -79,10 +79,26 @@ case "$cmd" in
     next=$((cur + 1))
     printf '%s\n' "$next" > "$SEQ_FILE"
     if [ -n "$val" ]; then
+      printf '%s\n' "$key=$val" > "${{LOG_FILE}}.lbl"
       printf '{{"jsonrpc":"2.0","method":"event","params":{{"data":{{"labels":{{"%s":"%s"}}}},"seq":%s,"terminal":"%s","type":"labels"}}}}\n' "$key" "$val" "$next" "$term" >> "$FEED_FILE"
     else
+      rm -f "${{LOG_FILE}}.lbl"
       printf '{{"jsonrpc":"2.0","method":"event","params":{{"data":{{"labels":{{}}}},"seq":%s,"terminal":"%s","type":"labels"}}}}\n' "$next" "$term" >> "$FEED_FILE"
     fi
+    exit 0
+    ;;
+  get)
+    lbl="$(cat "${{LOG_FILE}}.lbl" 2>/dev/null || true)"
+    case "$lbl" in
+      *=*)
+        k="${{lbl%%=*}}"
+        v="${{lbl#*=}}"
+        printf '{{"labels":{{"%s":"%s"}}}}\n' "$k" "$v"
+        ;;
+      *)
+        printf '{{"labels":{{}}}}\n'
+        ;;
+    esac
     exit 0
     ;;
   exec)

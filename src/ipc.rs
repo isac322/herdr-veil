@@ -15,9 +15,9 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::protocol::{
-    DeliverMessage, DeliveryOutcome, ProtocolError, RequestMetadata, SecretBundle, VaultErrorCode,
-    VaultIpcRequest, VaultIpcResponse, is_valid_instance_id, is_valid_ref_id, is_valid_req_id,
-    parse_ref_id_instance,
+    DeliverMessage, DeliveryOutcome, FieldRequirement, MAX_RAW_SECRET_BUNDLE_BYTES, ProtocolError,
+    RequestMetadata, SecretBundle, VaultErrorCode, VaultIpcRequest, VaultIpcResponse,
+    is_valid_instance_id, is_valid_ref_id, is_valid_req_id, parse_ref_id_instance,
 };
 use crate::vault_mem::SharedMemoryVault;
 
@@ -497,14 +497,27 @@ where
     }
 }
 
-async fn handle_accepted_stream<S>(
-    mut stream: S,
+async fn write_delivery_outcome<S>(
+    stream: &mut S,
+    outcome: &DeliveryOutcome,
+) -> Result<(), IpcError>
+where
+    S: AsyncWrite + Unpin,
+{
+    let ack = serde_json::to_vec(outcome).map_err(ProtocolError::from)?;
+    write_framed_message(stream, &ack).await?;
+    shutdown_ignoring_disconnect(stream).await?;
+    Ok(())
+}
+
+async fn read_valid_delivery<S>(
+    stream: &mut S,
     expected_req_id: &str,
 ) -> Result<DeliverMessage, IpcError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut raw = read_bounded_zeroizing(&mut stream, MAX_IPC_MESSAGE_BYTES).await?;
+    let mut raw = read_bounded_zeroizing(stream, MAX_IPC_MESSAGE_BYTES).await?;
     let parsed = serde_json::from_slice::<DeliverMessage>(&raw).map_err(ProtocolError::from);
     raw.zeroize();
     drop(raw);
@@ -515,10 +528,7 @@ where
             let outcome = DeliveryOutcome::Failed {
                 message: "invalid delivery payload".into(),
             };
-            if let Ok(bytes) = serde_json::to_vec(&outcome) {
-                let _ = write_framed_message(&mut stream, &bytes).await;
-                let _ = shutdown_ignoring_disconnect(&mut stream).await;
-            }
+            let _ = write_delivery_outcome(stream, &outcome).await;
             return Err(err.into());
         }
     };
@@ -528,21 +538,19 @@ where
         let outcome = DeliveryOutcome::Failed {
             message: "request id mismatch".into(),
         };
-        if let Ok(bytes) = serde_json::to_vec(&outcome) {
-            let _ = write_framed_message(&mut stream, &bytes).await;
-            let _ = shutdown_ignoring_disconnect(&mut stream).await;
-        }
+        let _ = write_delivery_outcome(stream, &outcome).await;
         return Err(IpcError::RequestIdMismatch);
     }
 
-    let ack = serde_json::to_vec(&DeliveryOutcome::Ok).map_err(ProtocolError::from)?;
-    if let Err(err) = write_framed_message(&mut stream, &ack).await {
+    if msg.total_secret_bytes() > MAX_RAW_SECRET_BUNDLE_BYTES {
         msg.zeroize_secrets();
-        return Err(err.into());
-    }
-    if let Err(err) = shutdown_ignoring_disconnect(&mut stream).await {
-        msg.zeroize_secrets();
-        return Err(err.into());
+        let outcome = DeliveryOutcome::Failed {
+            message: format!(
+                "secret bundle exceeds maximum {MAX_RAW_SECRET_BUNDLE_BYTES} byte limit"
+            ),
+        };
+        let _ = write_delivery_outcome(stream, &outcome).await;
+        return Err(IpcError::PayloadTooLarge);
     }
 
     Ok(msg)
@@ -599,35 +607,80 @@ mod platform {
         }
 
         /// Waits up to `timeout` for a single valid same-UID delivery message,
-        /// ignoring malformed or unauthorized connection attempts until the deadline expires.
+        /// handling up to 4 concurrent local attempts so one stalled peer cannot block a valid sender.
         pub async fn accept_delivery(
             &mut self,
             timeout: Duration,
         ) -> Result<DeliverMessage, IpcError> {
+            const MAX_INFLIGHT: usize = 4;
             let deadline = tokio::time::Instant::now() + timeout;
             let expected_uid = crate::os_priv::effective_uid();
+            let mut inflight = tokio::task::JoinSet::new();
 
             loop {
-                let (stream, _addr) = tokio::time::timeout_at(deadline, self.listener.accept())
-                    .await
-                    .map_err(|_| IpcError::Timeout)??;
-
-                let Ok(cred) = stream.peer_cred() else {
-                    continue;
-                };
-                if cred.uid() != expected_uid {
-                    continue;
-                }
-
-                match tokio::time::timeout_at(
-                    deadline,
-                    handle_accepted_stream(stream, &self.req_id),
-                )
-                .await
-                {
-                    Ok(Ok(msg)) => return Ok(msg),
-                    Ok(Err(_)) => continue,
-                    Err(_) => return Err(IpcError::Timeout),
+                tokio::select! {
+                    accept_res = tokio::time::timeout_at(deadline, self.listener.accept()), if inflight.len() < MAX_INFLIGHT => {
+                        let Ok(accepted) = accept_res else {
+                            return Err(IpcError::Timeout);
+                        };
+                        let (stream, _addr) = accepted?;
+                        let Ok(cred) = stream.peer_cred() else {
+                            continue;
+                        };
+                        if cred.uid() != expected_uid {
+                            continue;
+                        }
+                        let req_id = self.req_id.clone();
+                        let conn_deadline =
+                            deadline.min(tokio::time::Instant::now() + Duration::from_secs(5));
+                        inflight.spawn(async move {
+                            let mut stream = stream;
+                            let res = tokio::time::timeout_at(
+                                conn_deadline,
+                                read_valid_delivery(&mut stream, &req_id),
+                            )
+                            .await;
+                            match res {
+                                Ok(Ok(msg)) => Ok((stream, msg)),
+                                Ok(Err(err)) => Err(err),
+                                Err(_) => Err(IpcError::Timeout),
+                            }
+                        });
+                    }
+                    Some(joined) = inflight.join_next(), if !inflight.is_empty() => {
+                        if let Ok(Ok((mut win_stream, mut msg))) = joined {
+                            if write_delivery_outcome(&mut win_stream, &DeliveryOutcome::Ok)
+                                .await
+                                .is_err()
+                            {
+                                msg.zeroize_secrets();
+                                if tokio::time::Instant::now() >= deadline && inflight.is_empty() {
+                                    return Err(IpcError::Timeout);
+                                }
+                                continue;
+                            }
+                            while let Some(loser) = inflight.try_join_next() {
+                                if let Ok(Ok((mut lose_stream, mut lose_msg))) = loser {
+                                    lose_msg.zeroize_secrets();
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_millis(200),
+                                        write_delivery_outcome(
+                                            &mut lose_stream,
+                                            &DeliveryOutcome::Failed {
+                                                message: "request already resolved".into(),
+                                            },
+                                        ),
+                                    )
+                                    .await;
+                                }
+                            }
+                            inflight.abort_all();
+                            return Ok(msg);
+                        }
+                        if tokio::time::Instant::now() >= deadline && inflight.is_empty() {
+                            return Err(IpcError::Timeout);
+                        }
+                    }
                 }
             }
         }
@@ -800,6 +853,7 @@ mod platform {
         path: &Path,
         ref_id: &str,
         invoked_argv: &[String],
+        required_fields: &[FieldRequirement],
     ) -> Result<SecretBundle, IpcError> {
         let meta = fs::symlink_metadata(path)?;
         if meta.file_type().is_symlink() {
@@ -826,7 +880,7 @@ mod platform {
             )));
         }
 
-        send_vault_take_request(&mut stream, ref_id, invoked_argv).await
+        send_vault_take_request(&mut stream, ref_id, invoked_argv, required_fields).await
     }
 
     /// Takes `ref_id` from the session vault IPC endpoint inside `dir`.
@@ -837,7 +891,7 @@ mod platform {
     ) -> Result<SecretBundle, IpcError> {
         let instance_id = parse_ref_id_instance(ref_id).ok_or(IpcError::InvalidRefId)?;
         let path = mcp_socket_path(dir, instance_id)?;
-        connect_and_take_path(&path, ref_id, invoked_argv).await
+        connect_and_take_path(&path, ref_id, invoked_argv, &[]).await
     }
 
     /// Takes `ref_id` by probing `dirs` in order for `mcp-<instance_id>.sock`.
@@ -846,16 +900,57 @@ mod platform {
         ref_id: &str,
         invoked_argv: &[String],
     ) -> Result<SecretBundle, IpcError> {
+        take_from_vault_ipc_in_candidates_with_requirements(dirs, ref_id, invoked_argv, &[]).await
+    }
+
+    async fn take_from_vault_ipc_in_candidates_with_requirements(
+        dirs: &[PathBuf],
+        ref_id: &str,
+        invoked_argv: &[String],
+        required_fields: &[FieldRequirement],
+    ) -> Result<SecretBundle, IpcError> {
         let instance_id = parse_ref_id_instance(ref_id).ok_or(IpcError::InvalidRefId)?;
         for dir in dirs {
             if let Ok(path) = mcp_socket_path(dir, instance_id)
                 && path.exists()
             {
-                return connect_and_take_path(&path, ref_id, invoked_argv).await;
+                return connect_and_take_path(&path, ref_id, invoked_argv, required_fields).await;
             }
         }
         let first = dirs.first().ok_or(IpcError::RuntimeDirUnavailable)?;
-        take_from_vault_ipc_in_dir(first, ref_id, invoked_argv).await
+        let path = mcp_socket_path(first, instance_id)?;
+        connect_and_take_path(&path, ref_id, invoked_argv, required_fields).await
+    }
+
+    /// Takes `ref_id` from the vault IPC endpoint (`HERDR_VEIL_IPC` override or auto-discovered
+    /// from `<instance_id>` embedded in `ref_<instance_id>_<32hex>`), validating `required_fields`.
+    pub async fn take_from_vault_ipc_with_requirements(
+        ref_id: &str,
+        invoked_argv: &[String],
+        required_fields: &[FieldRequirement],
+    ) -> Result<SecretBundle, IpcError> {
+        if !is_valid_ref_id(ref_id) {
+            return Err(IpcError::InvalidRefId);
+        }
+        if let Some(override_path) = std::env::var_os(VAULT_IPC_ENV)
+            && !override_path.is_empty()
+        {
+            return connect_and_take_path(
+                Path::new(&override_path),
+                ref_id,
+                invoked_argv,
+                required_fields,
+            )
+            .await;
+        }
+        let dirs = runtime_dir_candidates()?;
+        take_from_vault_ipc_in_candidates_with_requirements(
+            &dirs,
+            ref_id,
+            invoked_argv,
+            required_fields,
+        )
+        .await
     }
 
     /// Takes `ref_id` from the vault IPC endpoint (`HERDR_VEIL_IPC` override or auto-discovered
@@ -864,22 +959,14 @@ mod platform {
         ref_id: &str,
         invoked_argv: &[String],
     ) -> Result<SecretBundle, IpcError> {
-        if !is_valid_ref_id(ref_id) {
-            return Err(IpcError::InvalidRefId);
-        }
-        if let Some(override_path) = std::env::var_os(VAULT_IPC_ENV)
-            && !override_path.is_empty()
-        {
-            return connect_and_take_path(Path::new(&override_path), ref_id, invoked_argv).await;
-        }
-        let dirs = runtime_dir_candidates()?;
-        take_from_vault_ipc_in_candidates(&dirs, ref_id, invoked_argv).await
+        take_from_vault_ipc_with_requirements(ref_id, invoked_argv, &[]).await
     }
 }
 
 #[cfg(windows)]
 mod platform {
     use super::*;
+    use std::os::windows::io::AsRawHandle as _;
     use tokio::net::windows::named_pipe::{
         ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
     };
@@ -889,7 +976,12 @@ mod platform {
         let mut attempts = 0usize;
         loop {
             match ClientOptions::new().open(pipe) {
-                Ok(client) => return Ok(client),
+                Ok(client) => {
+                    crate::os_priv::verify_named_pipe_server_is_current_user(
+                        client.as_raw_handle(),
+                    )?;
+                    return Ok(client);
+                }
                 Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts < 20 => {
                     attempts += 1;
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -933,29 +1025,71 @@ mod platform {
         }
 
         /// Waits up to `timeout` for a single valid delivery message over the Named Pipe,
-        /// ignoring malformed payloads until the deadline expires.
+        /// backing off and recovering the pipe instance on transient accept failures.
         pub async fn accept_delivery(
             &mut self,
             timeout: Duration,
         ) -> Result<DeliverMessage, IpcError> {
             let deadline = tokio::time::Instant::now() + timeout;
+            let name = pipe_name(&self.req_id)?;
+            let mut consecutive_errs = 0u32;
             loop {
-                tokio::time::timeout_at(deadline, self.server.connect())
-                    .await
-                    .map_err(|_| IpcError::Timeout)??;
+                match tokio::time::timeout_at(deadline, self.server.connect()).await {
+                    Ok(Ok(())) => {
+                        consecutive_errs = 0;
+                    }
+                    Ok(Err(_)) => {
+                        let _ = self.server.disconnect();
+                        consecutive_errs = consecutive_errs.saturating_add(1);
+                        if consecutive_errs >= 5 {
+                            let mut opts = ServerOptions::new();
+                            opts.reject_remote_clients(true);
+                            if let Ok(fresh) =
+                                crate::os_priv::create_owner_only_named_pipe(&opts, &name)
+                            {
+                                self.server = fresh;
+                                consecutive_errs = 0;
+                            }
+                        }
+                        if tokio::time::Instant::now() >= deadline {
+                            return Err(IpcError::Timeout);
+                        }
+                        let sleep_until =
+                            deadline.min(tokio::time::Instant::now() + Duration::from_millis(25));
+                        tokio::time::sleep_until(sleep_until).await;
+                        if tokio::time::Instant::now() >= deadline {
+                            return Err(IpcError::Timeout);
+                        }
+                        continue;
+                    }
+                    Err(_) => return Err(IpcError::Timeout),
+                }
+                let conn_deadline =
+                    deadline.min(tokio::time::Instant::now() + Duration::from_secs(5));
                 match tokio::time::timeout_at(
-                    deadline,
-                    handle_accepted_stream(&mut self.server, &self.req_id),
+                    conn_deadline,
+                    read_valid_delivery(&mut self.server, &self.req_id),
                 )
                 .await
                 {
-                    Ok(Ok(msg)) => return Ok(msg),
-                    Ok(Err(_)) => {
-                        self.server.disconnect()?;
-                    }
-                    Err(_) => {
+                    Ok(Ok(mut msg)) => {
+                        if write_delivery_outcome(&mut self.server, &DeliveryOutcome::Ok)
+                            .await
+                            .is_ok()
+                        {
+                            return Ok(msg);
+                        }
+                        msg.zeroize_secrets();
                         let _ = self.server.disconnect();
-                        return Err(IpcError::Timeout);
+                        if tokio::time::Instant::now() >= deadline {
+                            return Err(IpcError::Timeout);
+                        }
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        let _ = self.server.disconnect();
+                        if tokio::time::Instant::now() >= deadline {
+                            return Err(IpcError::Timeout);
+                        }
                     }
                 }
             }
@@ -1016,11 +1150,32 @@ mod platform {
         {
             const MAX_CONCURRENT_IPC_CONNS: usize = 16;
             let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_IPC_CONNS));
+            let mut consecutive_errs = 0u32;
             tokio::pin!(shutdown);
             loop {
                 tokio::select! {
                     _ = &mut shutdown => break,
-                    res = self.server.connect() => res?,
+                    res = self.server.connect() => {
+                        if let Err(err) = res {
+                            consecutive_errs = consecutive_errs.saturating_add(1);
+                            if consecutive_errs == 1 || consecutive_errs.is_multiple_of(16) {
+                                eprintln!("herdr-veil ipc: named pipe connect failed: {err}");
+                            }
+                            let _ = self.server.disconnect();
+                            if consecutive_errs >= 5 {
+                                let mut opts = ServerOptions::new();
+                                opts.reject_remote_clients(true);
+                                self.server = crate::os_priv::create_owner_only_named_pipe(&opts, &self.pipe)?;
+                                consecutive_errs = 0;
+                            }
+                            tokio::select! {
+                                _ = &mut shutdown => break,
+                                _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                            }
+                            continue;
+                        }
+                        consecutive_errs = 0;
+                    }
                 }
                 let mut opts = ServerOptions::new();
                 opts.reject_remote_clients(true);
@@ -1063,14 +1218,15 @@ mod platform {
         let instance_id = parse_ref_id_instance(ref_id).ok_or(IpcError::InvalidRefId)?;
         let pipe = mcp_pipe_name(instance_id)?;
         let mut client = open_named_pipe(&pipe).await?;
-        send_vault_take_request(&mut client, ref_id, invoked_argv).await
+        send_vault_take_request(&mut client, ref_id, invoked_argv, &[]).await
     }
 
     /// Takes `ref_id` from the vault IPC endpoint (`HERDR_VEIL_IPC` override or auto-discovered
-    /// from `<instance_id>` embedded in `ref_<instance_id>_<32hex>`).
-    pub async fn take_from_vault_ipc(
+    /// from `<instance_id>` embedded in `ref_<instance_id>_<32hex>`), validating `required_fields`.
+    pub async fn take_from_vault_ipc_with_requirements(
         ref_id: &str,
         invoked_argv: &[String],
+        required_fields: &[FieldRequirement],
     ) -> Result<SecretBundle, IpcError> {
         if !is_valid_ref_id(ref_id) {
             return Err(IpcError::InvalidRefId);
@@ -1084,7 +1240,15 @@ mod platform {
             mcp_pipe_name(instance_id)?
         };
         let mut client = open_named_pipe(&pipe).await?;
-        send_vault_take_request(&mut client, ref_id, invoked_argv).await
+        send_vault_take_request(&mut client, ref_id, invoked_argv, required_fields).await
+    }
+
+    /// Takes `ref_id` from the vault IPC endpoint.
+    pub async fn take_from_vault_ipc(
+        ref_id: &str,
+        invoked_argv: &[String],
+    ) -> Result<SecretBundle, IpcError> {
+        take_from_vault_ipc_with_requirements(ref_id, invoked_argv, &[]).await
     }
 }
 
@@ -1101,6 +1265,7 @@ where
         Ok(VaultIpcRequest::Take {
             ref_id,
             invoked_argv,
+            required_fields,
         }) => {
             if !is_valid_ref_id(&ref_id) {
                 VaultIpcResponse::Err {
@@ -1108,7 +1273,7 @@ where
                     message: "invalid ref_id".into(),
                 }
             } else {
-                match vault.take(&ref_id, &invoked_argv) {
+                match vault.take_with_requirements(&ref_id, &invoked_argv, &required_fields) {
                     Ok(mut bundle) => {
                         let resp = VaultIpcResponse::from_bundle(&bundle);
                         bundle.clear();
@@ -1141,6 +1306,7 @@ async fn send_vault_take_request<S>(
     stream: &mut S,
     ref_id: &str,
     invoked_argv: &[String],
+    required_fields: &[FieldRequirement],
 ) -> Result<SecretBundle, IpcError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1148,18 +1314,29 @@ where
     let req = VaultIpcRequest::Take {
         ref_id: ref_id.to_owned(),
         invoked_argv: invoked_argv.to_vec(),
+        required_fields: required_fields.to_vec(),
     };
     let req_bytes = serde_json::to_vec(&req).map_err(ProtocolError::from)?;
-    write_framed_message(stream, &req_bytes).await?;
-    shutdown_ignoring_disconnect(stream).await?;
-
-    let mut raw_resp = read_bounded_zeroizing(stream, MAX_IPC_MESSAGE_BYTES).await?;
+    let mut raw_resp = tokio::time::timeout(Duration::from_secs(10), async {
+        write_framed_message(stream, &req_bytes).await?;
+        shutdown_ignoring_disconnect(stream).await?;
+        read_bounded_zeroizing(stream, MAX_IPC_MESSAGE_BYTES).await
+    })
+    .await
+    .map_err(|_| IpcError::Timeout)??;
     let parsed = serde_json::from_slice::<VaultIpcResponse>(&raw_resp).map_err(ProtocolError::from);
     raw_resp.zeroize();
     drop(raw_resp);
 
     match parsed? {
-        ok @ VaultIpcResponse::Ok { .. } => ok.into_bundle().map_err(IpcError::Protocol),
+        ok @ VaultIpcResponse::Ok { .. } => {
+            let mut bundle = ok.into_bundle().map_err(IpcError::Protocol)?;
+            if bundle.total_secret_bytes() > MAX_RAW_SECRET_BUNDLE_BYTES {
+                bundle.clear();
+                return Err(IpcError::PayloadTooLarge);
+            }
+            Ok(bundle)
+        }
         VaultIpcResponse::Err { code, message } => Err(IpcError::VaultRejected { code, message }),
     }
 }
@@ -1167,6 +1344,7 @@ where
 pub use platform::{
     RequestListener, VaultIpcServer, send_delivery, take_from_vault_ipc,
     take_from_vault_ipc_in_candidates, take_from_vault_ipc_in_dir,
+    take_from_vault_ipc_with_requirements,
 };
 
 #[cfg(unix)]
@@ -1223,6 +1401,7 @@ mod tests {
             agent: None,
             cwd: None,
             ttl_secs: 60,
+            timeout_secs: None,
             expires_at_ms: 1_700_000_000_000,
         };
 
@@ -1512,6 +1691,7 @@ mod tests {
             agent: None,
             cwd: None,
             ttl_secs: 60,
+            timeout_secs: None,
             expires_at_ms: 1_700_000_000_000,
         };
         write_metadata(&home_fallback.path, &meta).unwrap();

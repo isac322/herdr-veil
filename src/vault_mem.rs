@@ -12,10 +12,11 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::protocol::{
-    ProtocolError, SecretBundle, VaultErrorCode, generate_ref_id, generate_scoped_ref_id,
-    is_valid_instance_id,
+    FieldRequirement, MAX_RAW_SECRET_BUNDLE_BYTES, ProtocolError, SecretBundle, VaultErrorCode,
+    generate_ref_id, generate_scoped_ref_id, is_valid_instance_id,
 };
 
 /// Minimum allowed TTL in seconds for an unused in-memory `ref_id`.
@@ -45,6 +46,10 @@ pub enum VaultError {
     InvalidTtl,
     #[error("command binding argv must be non-empty with a non-empty program")]
     InvalidCommandBinding,
+    #[error("secret payload exceeds maximum {MAX_RAW_SECRET_BUNDLE_BYTES} byte bundle limit")]
+    PayloadTooLarge,
+    #[error("{0}")]
+    MissingRequiredField(String),
     #[error("failed to generate ref_id: {0}")]
     IdGenerationFailed(#[from] ProtocolError),
 }
@@ -56,9 +61,11 @@ impl VaultError {
             Self::MissingOrConsumed => VaultErrorCode::MissingOrConsumed,
             Self::Expired => VaultErrorCode::Expired,
             Self::CommandBindingMismatch { .. } => VaultErrorCode::CommandBindingMismatch,
-            Self::EmptyFields | Self::InvalidTtl | Self::InvalidCommandBinding => {
-                VaultErrorCode::InvalidRequest
-            }
+            Self::EmptyFields
+            | Self::InvalidTtl
+            | Self::InvalidCommandBinding
+            | Self::PayloadTooLarge
+            | Self::MissingRequiredField(_) => VaultErrorCode::InvalidRequest,
             Self::IdGenerationFailed(_) => VaultErrorCode::Internal,
         }
     }
@@ -99,6 +106,13 @@ pub struct EphemeralEntry {
     pub fields: SecretBundle,
     pub bind_command: Option<CommandBinding>,
     pub expires_at: Instant,
+    pub expires_at_boot_ms: u64,
+}
+
+impl EphemeralEntry {
+    fn is_expired(&self, now: Instant, boot_now_ms: u64) -> bool {
+        now >= self.expires_at || boot_now_ms >= self.expires_at_boot_ms
+    }
 }
 
 impl fmt::Debug for EphemeralEntry {
@@ -177,6 +191,19 @@ impl MemoryVault {
         if fields.is_empty() {
             return Err(VaultError::EmptyFields);
         }
+        let raw_bytes = fields.total_secret_bytes();
+        if raw_bytes > MAX_RAW_SECRET_BUNDLE_BYTES {
+            return Err(VaultError::PayloadTooLarge);
+        }
+        let ipc_resp = crate::protocol::VaultIpcResponse::from_bundle(&fields);
+        let mut serialized =
+            Zeroizing::new(serde_json::to_vec(&ipc_resp).map_err(|_| VaultError::PayloadTooLarge)?);
+        let serialized_len = serialized.len();
+        serialized.zeroize();
+        drop(ipc_resp);
+        if serialized_len > crate::ipc::MAX_IPC_MESSAGE_BYTES {
+            return Err(VaultError::PayloadTooLarge);
+        }
         if ttl.is_zero() {
             return Err(VaultError::InvalidTtl);
         }
@@ -184,12 +211,15 @@ impl MemoryVault {
         let expires_at = now
             .checked_add(capped_ttl)
             .unwrap_or_else(|| now + Duration::from_secs(MAX_TTL_SECS));
+        let ttl_ms = u64::try_from(capped_ttl.as_millis()).unwrap_or(MAX_TTL_SECS * 1000);
+        let expires_at_boot_ms = crate::os_priv::monotonic_boot_ms().saturating_add(ttl_ms);
         self.entries.insert(
             ref_id,
             EphemeralEntry {
                 fields,
                 bind_command,
                 expires_at,
+                expires_at_boot_ms,
             },
         );
         Ok(capped_ttl)
@@ -231,7 +261,18 @@ impl MemoryVault {
         ref_id: &str,
         invoked_argv: &[String],
     ) -> Result<SecretBundle, VaultError> {
-        self.take_at(ref_id, invoked_argv, Instant::now())
+        self.take_with_requirements_at(ref_id, invoked_argv, &[], Instant::now())
+    }
+
+    /// Atomically validates `required_fields` and takes `ref_id` at `Instant::now()`,
+    /// preserving the entry if only `required_fields` validation fails after binding succeeds.
+    pub fn take_with_requirements(
+        &mut self,
+        ref_id: &str,
+        invoked_argv: &[String],
+        required_fields: &[FieldRequirement],
+    ) -> Result<SecretBundle, VaultError> {
+        self.take_with_requirements_at(ref_id, invoked_argv, required_fields, Instant::now())
     }
 
     /// Atomically removes `ref_id` at `now`, enforcing expiration and optional command binding.
@@ -241,10 +282,21 @@ impl MemoryVault {
         invoked_argv: &[String],
         now: Instant,
     ) -> Result<SecretBundle, VaultError> {
+        self.take_with_requirements_at(ref_id, invoked_argv, &[], now)
+    }
+
+    fn take_with_requirements_at(
+        &mut self,
+        ref_id: &str,
+        invoked_argv: &[String],
+        required_fields: &[FieldRequirement],
+        now: Instant,
+    ) -> Result<SecretBundle, VaultError> {
         let Some(mut entry) = self.entries.remove(ref_id) else {
             return Err(VaultError::MissingOrConsumed);
         };
-        if now >= entry.expires_at {
+        let boot_now_ms = crate::os_priv::monotonic_boot_ms();
+        if entry.is_expired(now, boot_now_ms) {
             entry.fields.clear();
             return Err(VaultError::Expired);
         }
@@ -258,6 +310,10 @@ impl MemoryVault {
                 actual: invoked_argv.to_vec(),
             });
         }
+        if let Err(err_msg) = entry.fields.validate_requirements(required_fields) {
+            self.entries.insert(ref_id.to_owned(), entry);
+            return Err(VaultError::MissingRequiredField(err_msg));
+        }
         Ok(entry.fields)
     }
 
@@ -268,10 +324,11 @@ impl MemoryVault {
 
     /// Removes and zeroizes any entries expired at or before `now`, returning the count removed.
     pub fn sweep_expired_at(&mut self, now: Instant) -> usize {
+        let boot_now_ms = crate::os_priv::monotonic_boot_ms();
         let expired_keys: Vec<String> = self
             .entries
             .iter()
-            .filter(|&(_k, entry)| now >= entry.expires_at)
+            .filter(|&(_k, entry)| entry.is_expired(now, boot_now_ms))
             .map(|(k, _entry)| k.clone())
             .collect();
         let count = expired_keys.len();
@@ -350,6 +407,17 @@ impl SharedMemoryVault {
     /// Atomically removes and returns the secret bundle for `ref_id`, enforcing TTL and binding.
     pub fn take(&self, ref_id: &str, invoked_argv: &[String]) -> Result<SecretBundle, VaultError> {
         self.lock().take(ref_id, invoked_argv)
+    }
+
+    /// Validates `required_fields` and takes `ref_id`, leaving unused entries intact if field validation fails.
+    pub fn take_with_requirements(
+        &self,
+        ref_id: &str,
+        invoked_argv: &[String],
+        required_fields: &[FieldRequirement],
+    ) -> Result<SecretBundle, VaultError> {
+        self.lock()
+            .take_with_requirements(ref_id, invoked_argv, required_fields)
     }
 
     /// Revokes and zeroizes `ref_id` if present.
@@ -433,7 +501,7 @@ pub async fn run_ask(
         DialogRequestOutcome, RequestContext, current_display_cwd, detect_agent_from_env,
         request_dialog_delivery_with_context, wait_for_termination_signal,
     };
-    use crate::exec_wrap::execute_with_secrets;
+    use crate::exec_wrap::{execute_with_secrets_os, preflight_command_exists};
     use crate::ipc;
     use crate::protocol::DeliverMessage;
     use crate::remote::HcClient;
@@ -441,6 +509,10 @@ pub async fn run_ask(
     if let Err(err) = spec.validate() {
         eprintln!("herdr-veil ask: {err}");
         return ExitCode::from(2);
+    }
+    if let Err(err) = preflight_command_exists(&spec.command[0]) {
+        eprintln!("herdr-veil ask: {err}");
+        return ExitCode::from(1);
     }
 
     let purpose_trimmed = purpose.trim().to_owned();
@@ -532,8 +604,12 @@ pub async fn run_ask(
     };
 
     let bundle = SecretBundle::from_utf8_map(fields_map);
-    match execute_with_secrets(&spec, bundle, tokio::io::stdout(), tokio::io::stderr()).await {
+    match execute_with_secrets_os(&spec, bundle) {
         Ok(outcome) => {
+            #[cfg(unix)]
+            if let Some(sig) = outcome.terminating_signal {
+                crate::os_priv::reraise_signal(sig);
+            }
             if outcome.exit_code == 0 {
                 ExitCode::SUCCESS
             } else {
@@ -775,5 +851,54 @@ mod tests {
         tokio::time::advance(Duration::from_secs(3)).await;
         tokio::task::yield_now().await;
         handle.await.unwrap();
+    }
+
+    #[test]
+    fn take_with_requirements_preserves_ref_on_field_typo_and_enforces_bundle_cap() {
+        let mut vault = MemoryVault::new();
+        let mut bundle = SecretBundle::new();
+        bundle.insert("api_key", b"k12345".to_vec());
+        let (ref_id, _) = vault.insert_generated(bundle, None, Some(60)).unwrap();
+
+        let err = vault
+            .take_with_requirements(
+                &ref_id,
+                &[],
+                &[FieldRequirement::Exact("wrong_field".into())],
+            )
+            .unwrap_err();
+        assert!(matches!(err, VaultError::MissingRequiredField(_)));
+        assert_eq!(vault.len(), 1);
+
+        let ok = vault
+            .take_with_requirements(&ref_id, &[], &[FieldRequirement::Exact("api_key".into())])
+            .unwrap();
+        assert_eq!(ok.get("api_key"), Some(b"k12345".as_slice()));
+
+        // Oversized > 512 KiB raw bundle rejected at insertion before Base64 IPC expansion.
+        let mut too_big = SecretBundle::new();
+        too_big.insert("huge", vec![b'X'; MAX_RAW_SECRET_BUNDLE_BYTES + 1]);
+        assert!(matches!(
+            vault.insert_generated(too_big, None, Some(30)),
+            Err(VaultError::PayloadTooLarge)
+        ));
+
+        // Boot-clock expiration check independent of tokio Instant.
+        let mut vault_boot = MemoryVault::new();
+        vault_boot
+            .insert(
+                "ref_boot_exp".into(),
+                sample_bundle(b"boot-secret"),
+                None,
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        if let Some(entry) = vault_boot.entries.get_mut("ref_boot_exp") {
+            entry.expires_at_boot_ms = crate::os_priv::monotonic_boot_ms();
+        }
+        assert!(matches!(
+            vault_boot.take("ref_boot_exp", &[]),
+            Err(VaultError::Expired)
+        ));
     }
 }

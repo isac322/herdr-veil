@@ -47,6 +47,29 @@ cmd="${{1:-}}"
 shift || true
 case "$cmd" in
   label)
+    term="${{1:?}}"
+    kv="${{2:?}}"
+    key="${{kv%%=*}}"
+    val="${{kv#*=}}"
+    if [ -n "$val" ]; then
+      printf '%s\n' "$key=$val" > "${{LOG_FILE}}.lbl"
+    else
+      rm -f "${{LOG_FILE}}.lbl"
+    fi
+    exit 0
+    ;;
+  get)
+    lbl="$(cat "${{LOG_FILE}}.lbl" 2>/dev/null || true)"
+    case "$lbl" in
+      *=*)
+        k="${{lbl%%=*}}"
+        v="${{lbl#*=}}"
+        printf '{{"labels":{{"%s":"%s"}}}}\n' "$k" "$v"
+        ;;
+      *)
+        printf '{{"labels":{{}}}}\n'
+        ;;
+    esac
     exit 0
     ;;
   exec)

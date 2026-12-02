@@ -5,16 +5,18 @@
 //! (`mcp-<instance_id>.sock` on Unix, `\\.\pipe\herdr-veil-mcp-<instance_id>` on Windows)
 //! so `herdr-veil exec --ref <ref_id>` auto-discovers the vault without env propagation.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
+use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
 
 use crate::askpass::{
     DialogRequestOutcome, RequestContext, current_display_cwd, detect_agent_from_env,
@@ -275,13 +277,26 @@ fn format_tool_result(result: &RequestSecretResult, is_error: bool) -> Value {
     })
 }
 
-async fn handle_request_secret<F>(
+struct CancelSignal<'a> {
+    flag: &'a std::sync::atomic::AtomicBool,
+    rx: &'a tokio::sync::watch::Receiver<bool>,
+}
+
+impl CancelSignal<'_> {
+    fn is_cancelled(&self) -> bool {
+        self.flag.load(std::sync::atomic::Ordering::SeqCst) || *self.rx.borrow()
+    }
+}
+
+async fn handle_request_secret_for_terminal<F>(
     raw_args: Value,
     runtime_dir: &Path,
     hc: &HcClient,
+    terminal: &str,
     vault: &SharedMemoryVault,
+    cancel: CancelSignal<'_>,
     shutdown: F,
-) -> Result<Value, (i64, String)>
+) -> Result<(Value, Option<String>), (i64, String)>
 where
     F: Future<Output = ()>,
 {
@@ -293,13 +308,6 @@ where
         timeout,
     } = parse_request_secret_args(raw_args).map_err(|msg| (-32602, msg))?;
 
-    let Some(terminal) = hc.resolve_terminal_id().await else {
-        let err_res = RequestSecretResult::Error {
-            message: "unable to determine terminal id (HC_TERMINAL_ID unset and ancestor PID lookup found no hc terminal)".into(),
-        };
-        return Ok(format_tool_result(&err_res, true));
-    };
-
     let bind_argv = binding.as_ref().map(|b| b.argv.clone());
     let req_ctx = RequestContext {
         trigger_kind: Some("mcp".to_owned()),
@@ -310,7 +318,7 @@ where
     let outcome = request_dialog_delivery_with_context(
         runtime_dir,
         hc,
-        &terminal,
+        terminal,
         purpose,
         fields,
         bind_argv.clone(),
@@ -323,23 +331,38 @@ where
 
     match outcome {
         Ok(DialogRequestOutcome::Message(DeliverMessage::Submit { fields, .. })) => {
-            let bundle = SecretBundle::from_utf8_map(fields);
+            let mut bundle = SecretBundle::from_utf8_map(fields);
+            if cancel.is_cancelled() {
+                bundle.clear();
+                let res = RequestSecretResult::Cancelled {
+                    message: format_cancel_message("cancelled"),
+                };
+                return Ok((format_tool_result(&res, true), None));
+            }
             let field_names = bundle.field_names();
             match vault.insert_generated(bundle, binding, Some(ttl.as_secs())) {
                 Ok((ref_id, applied_ttl)) => {
+                    if cancel.is_cancelled() {
+                        let _ = vault.revoke(&ref_id);
+                        let res = RequestSecretResult::Cancelled {
+                            message: format_cancel_message("cancelled"),
+                        };
+                        return Ok((format_tool_result(&res, true), None));
+                    }
+                    let created_ref = ref_id.clone();
                     let ok_res = RequestSecretResult::Ok {
                         ref_id,
                         expires_in_secs: applied_ttl.as_secs(),
                         fields: field_names,
                         bound_command: bind_argv,
                     };
-                    Ok(format_tool_result(&ok_res, false))
+                    Ok((format_tool_result(&ok_res, false), Some(created_ref)))
                 }
                 Err(err) => {
                     let err_res = RequestSecretResult::Error {
                         message: err.to_string(),
                     };
-                    Ok(format_tool_result(&err_res, true))
+                    Ok((format_tool_result(&err_res, true), None))
                 }
             }
         }
@@ -347,35 +370,160 @@ where
             let res = RequestSecretResult::Cancelled {
                 message: format_cancel_message(&reason),
             };
-            Ok(format_tool_result(&res, true))
+            Ok((format_tool_result(&res, true), None))
         }
         Ok(DialogRequestOutcome::Message(DeliverMessage::Timeout { .. }))
         | Ok(DialogRequestOutcome::TimedOut) => {
             let res = RequestSecretResult::Timeout {
                 message: "secret request timed out".into(),
             };
-            Ok(format_tool_result(&res, true))
+            Ok((format_tool_result(&res, true), None))
         }
         Ok(DialogRequestOutcome::Interrupted) => {
             let res = RequestSecretResult::Cancelled {
                 message: "mcp server shutting down".into(),
             };
-            Ok(format_tool_result(&res, true))
+            Ok((format_tool_result(&res, true), None))
         }
         Err(err) => {
             let res = RequestSecretResult::Error {
                 message: err.to_string(),
             };
-            Ok(format_tool_result(&res, true))
+            Ok((format_tool_result(&res, true), None))
         }
     }
 }
 
 struct ActiveMcpVault {
+    terminal_id: String,
     vault: SharedMemoryVault,
+    dialog_lock: Arc<tokio::sync::Mutex<()>>,
     sweeper: tokio::task::JoinHandle<()>,
     srv_stop_tx: tokio::sync::watch::Sender<bool>,
     srv_handle: tokio::task::JoinHandle<Result<(), std::io::Error>>,
+}
+
+struct LazyMcpVault {
+    state: Arc<tokio::sync::Mutex<Option<Arc<ActiveMcpVault>>>>,
+    runtime_dir: PathBuf,
+    hc: HcClient,
+}
+
+impl LazyMcpVault {
+    fn new(runtime_dir: PathBuf, hc: HcClient) -> Self {
+        Self {
+            state: Arc::new(tokio::sync::Mutex::new(None)),
+            runtime_dir,
+            hc,
+        }
+    }
+
+    async fn get_or_init(&self) -> Result<Option<Arc<ActiveMcpVault>>, McpError> {
+        let mut guard = self.state.lock().await;
+        if let Some(ref existing) = *guard {
+            return Ok(Some(existing.clone()));
+        }
+
+        // Only cache positive terminal discovery; transient failures remain retryable.
+        let maybe_terminal =
+            tokio::time::timeout(Duration::from_secs(5), self.hc.resolve_terminal_id())
+                .await
+                .ok()
+                .flatten();
+        let Some(terminal_id) = maybe_terminal else {
+            return Ok(None);
+        };
+        let instance_id = generate_instance_id()?;
+        let vault = SharedMemoryVault::with_instance_id(&instance_id)?;
+        let server = VaultIpcServer::bind(&self.runtime_dir, &instance_id)?;
+        let sweeper = vault.spawn_sweeper(Duration::from_secs(5));
+        let (srv_stop_tx, mut srv_stop_rx) = tokio::sync::watch::channel(false);
+        let vault_for_srv = vault.clone();
+        let srv_handle = tokio::spawn(async move {
+            server
+                .serve(vault_for_srv, async move {
+                    let _ = srv_stop_rx.wait_for(|v| *v).await;
+                })
+                .await
+        });
+
+        let active = Arc::new(ActiveMcpVault {
+            terminal_id,
+            vault,
+            dialog_lock: Arc::new(tokio::sync::Mutex::new(())),
+            sweeper,
+            srv_stop_tx,
+            srv_handle,
+        });
+        *guard = Some(active.clone());
+        Ok(Some(active))
+    }
+
+    async fn take_active(&self) -> Option<Arc<ActiveMcpVault>> {
+        self.state.lock().await.take()
+    }
+}
+
+async fn read_bounded_line_cancel_safe<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<Option<String>> {
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            let out = std::mem::take(buf);
+            let s = String::from_utf8(out)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 line"))?;
+            return Ok(Some(s));
+        }
+        if let Some(nl) = available.iter().position(|&b| b == b'\n') {
+            let take = nl + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                buf.clear();
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "IPC line exceeds maximum size",
+                ));
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            let out = std::mem::take(buf);
+            let s = String::from_utf8(out)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 line"))?;
+            return Ok(Some(s));
+        }
+        let len = available.len();
+        if buf.len().saturating_add(len) > max_bytes {
+            buf.clear();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "IPC line exceeds maximum size",
+            ));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(len);
+    }
+}
+
+async fn write_json_response<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    resp: &JsonRpcResponse,
+) -> io::Result<()> {
+    let serialized = serde_json::to_string(resp).unwrap_or_else(|_| {
+        r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"serialization error"}}"#
+            .to_owned()
+    });
+    writer.write_all(serialized.as_bytes()).await?;
+    writer.write_all(b"\n").await?;
+    writer.flush().await
+}
+
+fn canonical_json_id(id: &Value) -> String {
+    serde_json::to_string(id).unwrap_or_default()
 }
 
 /// Runs the MCP stdio server over `reader`/`writer` alongside a session-scoped [`VaultIpcServer`]
@@ -396,43 +544,45 @@ where
     W: AsyncWrite + Unpin,
     F: Future<Output = ()>,
 {
-    let active = if hc.resolve_terminal_id().await.is_some() {
-        let instance_id = generate_instance_id()?;
-        let vault = SharedMemoryVault::with_instance_id(&instance_id)?;
-        let sweeper = vault.spawn_sweeper(Duration::from_secs(5));
-
-        let server = VaultIpcServer::bind(&runtime_dir, &instance_id)?;
-        let (srv_stop_tx, mut srv_stop_rx) = tokio::sync::watch::channel(false);
-        let vault_for_srv = vault.clone();
-        let srv_handle = tokio::spawn(async move {
-            server
-                .serve(vault_for_srv, async move {
-                    let _ = srv_stop_rx.wait_for(|v| *v).await;
-                })
-                .await
-        });
-
-        Some(ActiveMcpVault {
-            vault,
-            sweeper,
-            srv_stop_tx,
-            srv_handle,
-        })
-    } else {
-        None
-    };
+    let lazy_vault = Arc::new(LazyMcpVault::new(runtime_dir.clone(), hc.clone()));
 
     const MAX_MCP_LINE_BYTES: usize = 1024 * 1024;
     let mut lines = BufReader::new(reader);
+    let mut line_buf: Vec<u8> = Vec::new();
     tokio::pin!(shutdown);
 
-    loop {
-        let line_opt = tokio::select! {
-            _ = &mut shutdown => None,
-            res = ipc::read_bounded_line(&mut lines, MAX_MCP_LINE_BYTES) => res?,
+    let (resp_tx, mut resp_rx) =
+        tokio::sync::mpsc::unbounded_channel::<(String, Option<JsonRpcResponse>)>();
+    let mut in_flight: HashMap<
+        String,
+        (
+            tokio::sync::watch::Sender<bool>,
+            tokio::task::JoinHandle<()>,
+        ),
+    > = HashMap::new();
+
+    let loop_res: Result<(), McpError> = loop {
+        let next_event = tokio::select! {
+            biased;
+            _ = &mut shutdown => Ok(None),
+            Some((id_key, maybe_resp)) = resp_rx.recv() => {
+                in_flight.remove(&id_key);
+                if let Some(resp) = maybe_resp
+                    && let Err(err) = write_json_response(&mut writer, &resp).await
+                {
+                    break Err(err.into());
+                }
+                continue;
+            }
+            res = read_bounded_line_cancel_safe(&mut lines, &mut line_buf, MAX_MCP_LINE_BYTES) => res.map_err(McpError::Io),
+        };
+
+        let line_opt = match next_event {
+            Ok(opt) => opt,
+            Err(err) => break Err(err),
         };
         let Some(line) = line_opt else {
-            break;
+            break Ok(());
         };
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -443,102 +593,221 @@ where
             Ok(req) => req,
             Err(err) => {
                 let resp = JsonRpcResponse::err(Value::Null, -32700, format!("parse error: {err}"));
-                let out = serde_json::to_string(&resp).unwrap_or_default();
-                writer.write_all(out.as_bytes()).await?;
-                writer.write_all(b"\n").await?;
-                writer.flush().await?;
+                if let Err(w_err) = write_json_response(&mut writer, &resp).await {
+                    break Err(w_err.into());
+                }
                 continue;
             }
         };
 
         let Some(id) = req.id else {
-            // JSON-RPC 2.0 notifications (e.g. `notifications/initialized`) never receive a response.
+            if req.method == "notifications/cancelled"
+                && let Some(req_id_val) = req.params.get("requestId")
+            {
+                let key = canonical_json_id(req_id_val);
+                if let Some((cancel_tx, _handle)) = in_flight.get(&key) {
+                    let _ = cancel_tx.send(true);
+                }
+            }
             continue;
         };
 
-        let response = match req.method.as_str() {
-            "initialize" => JsonRpcResponse::ok(
-                id,
-                json!({
-                    "protocolVersion": MCP_PROTOCOL_VERSION,
-                    "capabilities": {
-                        "tools": { "listChanged": false }
-                    },
-                    "serverInfo": {
-                        "name": "herdr-veil",
-                        "version": env!("CARGO_PKG_VERSION")
-                    }
-                }),
-            ),
-            "ping" => JsonRpcResponse::ok(id, json!({})),
+        match req.method.as_str() {
+            "initialize" => {
+                let resp = JsonRpcResponse::ok(
+                    id,
+                    json!({
+                        "protocolVersion": MCP_PROTOCOL_VERSION,
+                        "capabilities": {
+                            "tools": { "listChanged": false }
+                        },
+                        "serverInfo": {
+                            "name": "herdr-veil",
+                            "version": env!("CARGO_PKG_VERSION")
+                        }
+                    }),
+                );
+                if let Err(err) = write_json_response(&mut writer, &resp).await {
+                    break Err(err.into());
+                }
+            }
+            "ping" => {
+                let resp = JsonRpcResponse::ok(id, json!({}));
+                if let Err(err) = write_json_response(&mut writer, &resp).await {
+                    break Err(err.into());
+                }
+            }
             "tools/list" => {
+                let active = match lazy_vault.get_or_init().await {
+                    Ok(a) => a,
+                    Err(err) => break Err(err),
+                };
                 let tools = if active.is_some() {
                     vec![tool_definition()]
                 } else {
                     Vec::new()
                 };
-                JsonRpcResponse::ok(id, json!({ "tools": tools }))
+                let resp = JsonRpcResponse::ok(id, json!({ "tools": tools }));
+                if let Err(err) = write_json_response(&mut writer, &resp).await {
+                    break Err(err.into());
+                }
             }
             "tools/call" => match serde_json::from_value::<ToolCallParams>(req.params) {
-                Ok(call) if call.name == REQUEST_SECRET_TOOL => match active.as_ref() {
-                    Some(active_vault) => {
-                        let mut tool_stop = active_vault.srv_stop_tx.subscribe();
-                        let call_fut = handle_request_secret(
-                            call.arguments,
-                            &runtime_dir,
-                            &hc,
-                            &active_vault.vault,
-                            async move {
-                                let _ = tool_stop.wait_for(|v| *v).await;
-                            },
-                        );
-                        tokio::pin!(call_fut);
-                        let call_res = tokio::select! {
-                            res = &mut call_fut => res,
-                            _ = &mut shutdown => {
-                                let _ = active_vault.srv_stop_tx.send(true);
-                                let _ = tokio::time::timeout(Duration::from_secs(2), &mut call_fut).await;
-                                break;
+                Ok(call) if call.name == REQUEST_SECRET_TOOL => {
+                    let id_key = canonical_json_id(&id);
+                    if in_flight.contains_key(&id_key) {
+                        let resp =
+                            JsonRpcResponse::err(id, -32600, "duplicate in-flight request id");
+                        if let Err(err) = write_json_response(&mut writer, &resp).await {
+                            break Err(err.into());
+                        }
+                        continue;
+                    }
+
+                    let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+                    let lazy_c = lazy_vault.clone();
+                    let runtime_c = runtime_dir.clone();
+                    let hc_c = hc.clone();
+                    let tx_c = resp_tx.clone();
+                    let id_key_c = id_key.clone();
+
+                    let handle = tokio::spawn(async move {
+                        let active_res = tokio::select! {
+                            _ = cancel_rx.wait_for(|v| *v) => {
+                                let _ = tx_c.send((id_key_c, None));
+                                return;
+                            }
+                            res = lazy_c.get_or_init() => res,
+                        };
+                        let active_vault = match active_res {
+                            Ok(Some(v)) => v,
+                            Ok(None) => {
+                                let err_res = RequestSecretResult::Error {
+                                    message: "unable to determine terminal id (HC_TERMINAL_ID unset and ancestor PID lookup found no hc terminal)".into(),
+                                };
+                                let resp =
+                                    JsonRpcResponse::ok(id, format_tool_result(&err_res, true));
+                                let _ = tx_c.send((id_key_c, Some(resp)));
+                                return;
+                            }
+                            Err(err) => {
+                                let resp = JsonRpcResponse::err(
+                                    id,
+                                    -32603,
+                                    format!("vault initialization failed: {err}"),
+                                );
+                                let _ = tx_c.send((id_key_c, Some(resp)));
+                                return;
                             }
                         };
-                        match call_res {
-                            Ok(result) => JsonRpcResponse::ok(id, result),
-                            Err((code, msg)) => JsonRpcResponse::err(id, code, msg),
-                        }
-                    }
-                    None => {
-                        let err_res = RequestSecretResult::Error {
-                            message: "unable to determine terminal id (HC_TERMINAL_ID unset and ancestor PID lookup found no hc terminal)".into(),
+
+                        // Serialize dialog requests on the same terminal so concurrent MCP calls
+                        // cannot overwrite or clear one another's `veil.req` label.
+                        let _dialog_guard = tokio::select! {
+                            _ = cancel_rx.wait_for(|v| *v) => {
+                                let _ = tx_c.send((id_key_c, None));
+                                return;
+                            }
+                            g = active_vault.dialog_lock.lock() => g,
                         };
-                        JsonRpcResponse::ok(id, format_tool_result(&err_res, true))
-                    }
-                },
+
+                        let client_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        let cancelled_flag = client_cancelled.clone();
+                        let cancel_check = cancel_rx.clone();
+                        let mut srv_stop_rx = active_vault.srv_stop_tx.subscribe();
+                        let call_res = handle_request_secret_for_terminal(
+                            call.arguments,
+                            &runtime_c,
+                            &hc_c,
+                            &active_vault.terminal_id,
+                            &active_vault.vault,
+                            CancelSignal {
+                                flag: &client_cancelled,
+                                rx: &cancel_check,
+                            },
+                            async move {
+                                tokio::select! {
+                                    _ = cancel_rx.wait_for(|v| *v) => {
+                                        cancelled_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    }
+                                    _ = srv_stop_rx.wait_for(|v| *v) => {}
+                                }
+                            },
+                        )
+                        .await;
+
+                        if client_cancelled.load(std::sync::atomic::Ordering::SeqCst)
+                            || *cancel_check.borrow()
+                        {
+                            if let Ok((_, Some(ref_id))) = call_res {
+                                let _ = active_vault.vault.revoke(&ref_id);
+                            }
+                            let _ = tx_c.send((id_key_c, None));
+                            return;
+                        }
+                        let resp = match call_res {
+                            Ok((result, _)) => JsonRpcResponse::ok(id, result),
+                            Err((code, msg)) => JsonRpcResponse::err(id, code, msg),
+                        };
+                        let _ = tx_c.send((id_key_c, Some(resp)));
+                    });
+
+                    in_flight.insert(id_key, (cancel_tx, handle));
+                }
                 Ok(call) => {
-                    JsonRpcResponse::err(id, -32602, format!("unknown tool '{}'", call.name))
+                    let resp =
+                        JsonRpcResponse::err(id, -32602, format!("unknown tool '{}'", call.name));
+                    if let Err(err) = write_json_response(&mut writer, &resp).await {
+                        break Err(err.into());
+                    }
                 }
                 Err(err) => {
-                    JsonRpcResponse::err(id, -32602, format!("invalid tools/call params: {err}"))
+                    let resp = JsonRpcResponse::err(
+                        id,
+                        -32602,
+                        format!("invalid tools/call params: {err}"),
+                    );
+                    if let Err(err) = write_json_response(&mut writer, &resp).await {
+                        break Err(err.into());
+                    }
                 }
             },
-            other => JsonRpcResponse::err(id, -32601, format!("method not found: {other}")),
-        };
+            other => {
+                let resp = JsonRpcResponse::err(id, -32601, format!("method not found: {other}"));
+                if let Err(err) = write_json_response(&mut writer, &resp).await {
+                    break Err(err.into());
+                }
+            }
+        }
+    };
 
-        let serialized = serde_json::to_string(&response).unwrap_or_else(|_| {
-            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"serialization error"}}"#
-                .to_owned()
-        });
-        writer.write_all(serialized.as_bytes()).await?;
-        writer.write_all(b"\n").await?;
-        writer.flush().await?;
+    for (cancel_tx, _handle) in in_flight.values() {
+        let _ = cancel_tx.send(true);
+    }
+    let active_opt = lazy_vault.take_active().await;
+    if let Some(ref active_arc) = active_opt {
+        let _ = active_arc.srv_stop_tx.send(true);
+    }
+    for (_id_key, (_cancel_tx, mut handle)) in in_flight {
+        if tokio::time::timeout(Duration::from_secs(2), &mut handle)
+            .await
+            .is_err()
+        {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+    let final_active = active_opt.or(lazy_vault.take_active().await);
+    if let Some(active_arc) = final_active {
+        let _ = active_arc.srv_stop_tx.send(true);
+        active_arc.sweeper.abort();
+        active_arc.vault.clear();
+        if let Ok(active_vault) = Arc::try_unwrap(active_arc) {
+            let _ = active_vault.srv_handle.await;
+        }
     }
 
-    if let Some(active_vault) = active {
-        let _ = active_vault.srv_stop_tx.send(true);
-        let _ = active_vault.srv_handle.await;
-        active_vault.sweeper.abort();
-        active_vault.vault.clear();
-    }
-    Ok(())
+    loop_res
 }
 
 /// CLI entrypoint for `herdr-veil mcp`.
@@ -684,15 +953,30 @@ mod tests {
         let log_path = dir.0.join("hc.log");
         let hc_path = dir.0.join("hc");
         let ppid = crate::os_priv::parent_pid();
+        let label_file = dir.0.join("label.txt");
         let script = format!(
             "#!/bin/sh\n\
              echo \"$*\" >> '{}'\n\
              case \"$1\" in\n\
                ls) printf '[{{\"address\":\"t1\",\"state\":\"live\",\"pid\":{ppid}}}]\\n' ;;\n\
-               get) printf '{{\"address\":\"t1\",\"state\":\"live\",\"pid\":{ppid},\"labels\":{{}}}}\\n' ;;\n\
+               get)\n\
+                 cur=\"$(cat '{}' 2>/dev/null || true)\"\n\
+                 if [ -n \"$cur\" ]; then\n\
+                   printf '{{\"address\":\"t1\",\"state\":\"live\",\"pid\":{ppid},\"labels\":{{\"veil.req\":\"%s\"}}}}\\n' \"$cur\"\n\
+                 else\n\
+                   printf '{{\"address\":\"t1\",\"state\":\"live\",\"pid\":{ppid},\"labels\":{{}}}}\\n'\n\
+                 fi\n\
+                 ;;\n\
+               label)\n\
+                 kv=\"$3\"; val=\"${{kv#*=}}\"\n\
+                 if [ -n \"$val\" ]; then printf '%s' \"$val\" > '{}'; else rm -f '{}'; fi\n\
+                 exit 0 ;;\n\
                *) exit 0 ;;\n\
              esac\n",
-            log_path.display()
+            log_path.display(),
+            label_file.display(),
+            label_file.display(),
+            label_file.display(),
         );
         std::fs::write(&hc_path, script).unwrap();
         std::fs::set_permissions(&hc_path, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -750,5 +1034,281 @@ mod tests {
             log.lines().any(|line| line.ends_with("veil.req=")),
             "expected empty veil.req= cleanup in hc log, got:\n{log}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_responds_to_ping_and_initialize_while_request_secret_is_pending_and_handles_cancel()
+     {
+        use std::os::unix::fs::PermissionsExt as _;
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+        let dir = TestDir::new("concurrent");
+        let runtime_dir = dir.0.join("rt");
+        let log_path = dir.0.join("hc.log");
+        let hc_path = dir.0.join("hc");
+        let ppid = crate::os_priv::parent_pid();
+        let label_file = dir.0.join("label.txt");
+        let script = format!(
+            "#!/bin/sh\n\
+             echo \"$*\" >> '{}'\n\
+             case \"$1\" in\n\
+               ls) sleep 0.2; printf '[{{\"address\":\"t1\",\"state\":\"live\",\"pid\":{ppid}}}]\\n' ;;\n\
+               get)\n\
+                 cur=\"$(cat '{}' 2>/dev/null || true)\"\n\
+                 if [ -n \"$cur\" ]; then\n\
+                   printf '{{\"address\":\"t1\",\"state\":\"live\",\"pid\":{ppid},\"labels\":{{\"veil.req\":\"%s\"}}}}\\n' \"$cur\"\n\
+                 else\n\
+                   printf '{{\"address\":\"t1\",\"state\":\"live\",\"pid\":{ppid},\"labels\":{{}}}}\\n'\n\
+                 fi\n\
+                 ;;\n\
+               label)\n\
+                 kv=\"$3\"; val=\"${{kv#*=}}\"\n\
+                 if [ -n \"$val\" ]; then printf '%s' \"$val\" > '{}'; else rm -f '{}'; fi\n\
+                 exit 0 ;;\n\
+               *) exit 0 ;;\n\
+             esac\n",
+            log_path.display(),
+            label_file.display(),
+            label_file.display(),
+            label_file.display(),
+        );
+        std::fs::write(&hc_path, script).unwrap();
+        std::fs::set_permissions(&hc_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let (mut stdin_tx, stdin_rx) = tokio::io::duplex(8192);
+        let (stdout_tx, stdout_rx) = tokio::io::duplex(8192);
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let notify_wait = notify.clone();
+
+        let srv_task = tokio::spawn(async move {
+            run_mcp_io(
+                stdin_rx,
+                stdout_tx,
+                runtime_dir,
+                HcClient::new(hc_path),
+                async move { notify_wait.notified().await },
+            )
+            .await
+        });
+        let mut out_lines = tokio::io::BufReader::new(stdout_rx).lines();
+
+        // `initialize` must respond immediately without waiting 200ms on `hc ls`.
+        let t_init = std::time::Instant::now();
+        stdin_tx
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"initialize\",\"params\":{}}\n")
+            .await
+            .unwrap();
+        stdin_tx.flush().await.unwrap();
+        let init_line = tokio::time::timeout(Duration::from_millis(150), out_lines.next_line())
+            .await
+            .expect("initialize should not block on resolve_terminal_id")
+            .unwrap()
+            .unwrap();
+        assert!(init_line.contains("\"id\":10"));
+        assert!(t_init.elapsed() < Duration::from_millis(150));
+
+        // Start pending `tools/call` id=1, wait until `veil.req=` label is set.
+        let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"request_secret","arguments":{"purpose":"Concurrent test","timeout_secs":120}}}"#;
+        stdin_tx.write_all(call.as_bytes()).await.unwrap();
+        stdin_tx.write_all(b"\n").await.unwrap();
+        stdin_tx.flush().await.unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+            if log.contains("label ") && log.contains("veil.req=") {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Send `ping` id=2 while request_secret is blocked; must answer promptly.
+        stdin_tx
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n")
+            .await
+            .unwrap();
+        stdin_tx.flush().await.unwrap();
+        let ping_line = tokio::time::timeout(Duration::from_millis(300), out_lines.next_line())
+            .await
+            .expect("ping must respond while request_secret is pending")
+            .unwrap()
+            .unwrap();
+        assert!(ping_line.contains("\"id\":2"));
+
+        // Send `notifications/cancelled` for requestId=1; label must be cleaned up.
+        stdin_tx
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}\n")
+            .await
+            .unwrap();
+        stdin_tx.flush().await.unwrap();
+
+        let clean_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+            if log.lines().any(|line| line.ends_with("veil.req=")) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < clean_deadline,
+                "notifications/cancelled must clear label; log:\n{log}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        drop(stdin_tx);
+        notify.notify_one();
+        srv_task.await.unwrap().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn concurrent_same_terminal_requests_serialize_and_compare_and_clear() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+        let dir = TestDir::new("serialize_same_term");
+        let runtime_dir = dir.0.join("rt");
+        let log_path = dir.0.join("hc.log");
+        let state_file = dir.0.join("veil_req_label.txt");
+        let hc_path = dir.0.join("hc");
+        let ppid = crate::os_priv::parent_pid();
+        let script = format!(
+            "#!/bin/sh\n\
+             echo \"$*\" >> '{}'\n\
+             case \"$1\" in\n\
+               ls) printf '[{{\"address\":\"t1\",\"state\":\"live\",\"pid\":{ppid}}}]\\n' ;;\n\
+               get)\n\
+                 cur=\"$(cat '{}' 2>/dev/null || true)\"\n\
+                 if [ -n \"$cur\" ]; then\n\
+                   printf '{{\"address\":\"t1\",\"state\":\"live\",\"pid\":{ppid},\"labels\":{{\"veil.req\":\"%s\"}}}}\\n' \"$cur\"\n\
+                 else\n\
+                   printf '{{\"address\":\"t1\",\"state\":\"live\",\"pid\":{ppid},\"labels\":{{}}}}\\n'\n\
+                 fi\n\
+                 ;;\n\
+               label)\n\
+                 kv=\"$3\"\n\
+                 val=\"${{kv#*=}}\"\n\
+                 if [ -n \"$val\" ]; then\n\
+                   printf '%s' \"$val\" > '{}'\n\
+                 else\n\
+                   rm -f '{}'\n\
+                 fi\n\
+                 exit 0\n\
+                 ;;\n\
+               *) exit 0 ;;\n\
+             esac\n",
+            log_path.display(),
+            state_file.display(),
+            state_file.display(),
+            state_file.display(),
+        );
+        std::fs::write(&hc_path, script).unwrap();
+        std::fs::set_permissions(&hc_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let (mut stdin_tx, stdin_rx) = tokio::io::duplex(8192);
+        let (stdout_tx, stdout_rx) = tokio::io::duplex(8192);
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let notify_wait = notify.clone();
+
+        let rt_c = runtime_dir.clone();
+        let srv_task = tokio::spawn(async move {
+            run_mcp_io(
+                stdin_rx,
+                stdout_tx,
+                rt_c,
+                HcClient::new(hc_path),
+                async move { notify_wait.notified().await },
+            )
+            .await
+        });
+        let mut out_lines = tokio::io::BufReader::new(stdout_rx).lines();
+
+        // Send two `tools/call request_secret` requests back-to-back on the same terminal.
+        let call1 = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"request_secret","arguments":{"purpose":"First","timeout_secs":30}}}"#;
+        let call2 = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"request_secret","arguments":{"purpose":"Second","timeout_secs":30}}}"#;
+        stdin_tx
+            .write_all(format!("{call1}\n{call2}\n").as_bytes())
+            .await
+            .unwrap();
+        stdin_tx.flush().await.unwrap();
+
+        // Wait until first `req_id` appears in `state_file`.
+        let d1 = tokio::time::Instant::now() + Duration::from_secs(3);
+        let req1 = loop {
+            if let Ok(s) = std::fs::read_to_string(&state_file)
+                && !s.trim().is_empty()
+            {
+                break s.trim().to_owned();
+            }
+            assert!(tokio::time::Instant::now() < d1);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        // Give second worker time to queue; `state_file` MUST still hold `req1` without overwrite.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(std::fs::read_to_string(&state_file).unwrap().trim(), req1);
+
+        // Deliver secret for `req1`.
+        ipc::send_delivery(
+            &runtime_dir,
+            &req1,
+            &DeliverMessage::Submit {
+                req_id: req1.clone(),
+                fields: std::collections::BTreeMap::from([(
+                    "tok".into(),
+                    zeroize::Zeroizing::new("secret-one".into()),
+                )]),
+            },
+        )
+        .await
+        .unwrap();
+
+        let resp1 = tokio::time::timeout(Duration::from_secs(3), out_lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(resp1.contains("\"id\":1") && resp1.contains("ref_"));
+
+        // Second request must now publish its own `req2 != req1`.
+        let d2 = tokio::time::Instant::now() + Duration::from_secs(3);
+        let req2 = loop {
+            if let Ok(s) = std::fs::read_to_string(&state_file) {
+                let t = s.trim();
+                if !t.is_empty() && t != req1 {
+                    break t.to_owned();
+                }
+            }
+            assert!(tokio::time::Instant::now() < d2);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_ne!(req1, req2);
+
+        ipc::send_delivery(
+            &runtime_dir,
+            &req2,
+            &DeliverMessage::Submit {
+                req_id: req2.clone(),
+                fields: std::collections::BTreeMap::from([(
+                    "tok".into(),
+                    zeroize::Zeroizing::new("secret-two".into()),
+                )]),
+            },
+        )
+        .await
+        .unwrap();
+
+        let resp2 = tokio::time::timeout(Duration::from_secs(3), out_lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(resp2.contains("\"id\":2") && resp2.contains("ref_"));
+
+        drop(stdin_tx);
+        notify.notify_one();
+        srv_task.await.unwrap().unwrap();
     }
 }

@@ -428,4 +428,257 @@ describe("herdr-veil dialog mod", () => {
     expect(env.stats.inputCreated).toBe(env.stats.inputReleased);
     expect(env.stats.focusCreated).toBe(env.stats.focusReleased);
   });
+
+  test("prevents double-advance on multi-field Enter, guards submitting state, focuses empty state, and awaits cancel beacon", async () => {
+    const fetchCalls: { url: string; body?: string; settled: boolean }[] = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const rec = {
+        url: String(url),
+        body: typeof init?.body === "string" ? init.body : undefined,
+        settled: false,
+      };
+      fetchCalls.push(rec);
+      await new Promise((r) => setTimeout(r, 25));
+      rec.settled = true;
+      return new Response(JSON.stringify({ status: "ok" }), { status: 200 });
+    }) as typeof fetch;
+
+    try {
+      env.checkingMode = false;
+      env.handoffRaw = JSON.stringify({
+        req_id: "req_aaaa1111bbbb2222cccc3333dddd4444",
+        terminal: "t2",
+        trigger_kind: "ask",
+        purpose: "Two field keyboard test",
+        bind_command: ["cmd"],
+        fields: [
+          { name: "user", label: "User", masked: false },
+          { name: "pass", label: "Password", masked: true },
+        ],
+        bridge_url: "http://127.0.0.1:48888",
+        token: "tok-two-field",
+        deadline_ms: Date.now() + 60_000,
+      });
+
+      const dlg = new HerdrVeilDialog();
+      dlg.init(undefined, makeCx());
+      await new Promise((r) => setTimeout(r, 20));
+      expect(dlg.focusedIdx).toBe(0);
+
+      // 1. Triggering both InputState.submit and handleKeyDown(Enter) must advance ONLY 1 step to index 1.
+      const i0 = dlg.inputs[0] as unknown as MockInputState;
+      i0.handlers.submit?.({}, makeCx());
+      dlg.handleKeyDown(makeKeyEvent("Enter"), makeCx());
+      expect(dlg.focusedIdx).toBe(1);
+      expect(dlg.state).toBe("form");
+      expect(fetchCalls).toHaveLength(0);
+
+      // 2. While state === "submitting", Tab and InputState.submit must be ignored.
+      i0.set_value("alice");
+      const i1 = dlg.inputs[1] as unknown as MockInputState;
+      i1.set_value("s3cr3t");
+      dlg.submit(makeCx());
+      expect(dlg.state).toBe("submitting");
+      dlg.handleKeyDown(makeKeyEvent("Tab"), makeCx());
+      i1.handlers.submit?.({}, makeCx());
+      expect(dlg.focusedIdx).toBe(1);
+      await new Promise((r) => setTimeout(r, 40));
+      expect(fetchCalls).toHaveLength(1);
+      dlg.close(makeCx());
+
+      // 3. `cancel()` must wait for beacon before closing overlay.
+      const closesBefore = env.overlayCloses;
+      env.handoffRaw = JSON.stringify({
+        req_id: "req_bbbb1111cccc2222dddd3333eeee4444",
+        terminal: "t3",
+        purpose: "Cancel await test",
+        fields: [{ name: "pass", label: "Password", masked: true }],
+        bridge_url: "http://127.0.0.1:48889",
+        token: "tok-cancel-wait",
+        deadline_ms: Date.now() + 60_000,
+      });
+      const dlgC = new HerdrVeilDialog();
+      dlgC.init(undefined, makeCx());
+      await new Promise((r) => setTimeout(r, 20));
+      dlgC.cancel("cancelled", makeCx());
+      expect(env.overlayCloses).toBe(closesBefore);
+      await new Promise((r) => setTimeout(r, 40));
+      expect(fetchCalls[1]?.settled).toBe(true);
+      expect(env.overlayCloses).toBe(closesBefore + 1);
+      dlgC.close(makeCx());
+
+      // 4. `empty` state closes cleanly on Enter.
+      env.handoffRaw = null;
+      const dlgEmpty = new HerdrVeilDialog();
+      dlgEmpty.init(undefined, makeCx());
+      await new Promise((r) => setTimeout(r, 20));
+      expect(dlgEmpty.state).toBe("empty");
+      const closesBeforeEmpty = env.overlayCloses;
+      dlgEmpty.handleKeyDown(makeKeyEvent("Enter"), makeCx());
+      expect(env.overlayCloses).toBe(closesBeforeEmpty + 1);
+      dlgEmpty.close(makeCx());
+
+      // 5. Delayed cancel beacon resolving AFTER view `close()` must not close a newer overlay.
+      env.handoffRaw = JSON.stringify({
+        req_id: "req_cccc1111dddd2222eeee3333ffff4444",
+        terminal: "t4",
+        purpose: "Stale beacon test",
+        fields: [{ name: "pass", label: "Password", masked: true }],
+        bridge_url: "http://127.0.0.1:48890",
+        token: "tok-stale-beacon",
+        deadline_ms: Date.now() + 60_000,
+      });
+      const dlgStale = new HerdrVeilDialog();
+      dlgStale.init(undefined, makeCx());
+      await new Promise((r) => setTimeout(r, 20));
+      const closesBeforeStale = env.overlayCloses;
+      dlgStale.cancel("cancelled"); // no cx -> relies solely on beacon .finally()
+      dlgStale.close(makeCx()); // closes view before the 25ms fetch resolves
+      await new Promise((r) => setTimeout(r, 45));
+      expect(env.overlayCloses).toBe(closesBeforeStale);
+
+      // 6. Delayed submit resolving AFTER view close() must not close a newer overlay.
+      env.handoffRaw = JSON.stringify({
+        req_id: "req_dddd1111eeee2222ffff333300004444",
+        terminal: "t5",
+        purpose: "Stale submit test",
+        fields: [{ name: "pass", label: "Password", masked: true }],
+        bridge_url: "http://127.0.0.1:48891",
+        token: "tok-stale-submit",
+        deadline_ms: Date.now() + 60_000,
+      });
+      const dlgSub = new HerdrVeilDialog();
+      dlgSub.init(undefined, makeCx());
+      await new Promise((r) => setTimeout(r, 20));
+      const iSub = dlgSub.inputs[0] as unknown as MockInputState;
+      iSub.set_value("delayed-secret");
+      const closesBeforeSub = env.overlayCloses;
+      dlgSub.submit(makeCx());
+      dlgSub.close(makeCx()); // closes view while 25ms submit fetch is still in flight
+      await new Promise((r) => setTimeout(r, 45));
+      expect(env.overlayCloses).toBe(closesBeforeSub);
+
+      // 7. "__proto__" field name must serialize into submit JSON payload via null-prototype map.
+      env.handoffRaw = JSON.stringify({
+        req_id: "req_eeee1111ffff22220000111122223333",
+        terminal: "t6",
+        purpose: "Proto field test",
+        fields: [{ name: "__proto__", label: "Proto Secret", masked: true }],
+        bridge_url: "http://127.0.0.1:48892",
+        token: "tok-proto-submit",
+        deadline_ms: Date.now() + 60_000,
+      });
+      const dlgProto = new HerdrVeilDialog();
+      dlgProto.init(undefined, makeCx());
+      await new Promise((r) => setTimeout(r, 20));
+      const iProto = dlgProto.inputs[0] as unknown as MockInputState;
+      iProto.set_value("proto-secret-val");
+      dlgProto.submit(makeCx());
+      await new Promise((r) => setTimeout(r, 45));
+      const protoFetch = fetchCalls.find((c) => c.url.startsWith("http://127.0.0.1:48892/submit"));
+      expect(protoFetch?.body).toContain('"__proto__":"proto-secret-val"');
+      dlgProto.close(makeCx());
+
+      // 8. HTTP 502 from deferred bridge must clear inputs, notify error, and close overlay cleanly.
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify({ error: "remote delivery failed" }), {
+          status: 502,
+        })) as unknown as typeof fetch;
+      env.notices.length = 0;
+      env.handoffRaw = JSON.stringify({
+        req_id: "req_ffff1111000022223333444455556666",
+        terminal: "t7",
+        purpose: "Deferred 502 test",
+        fields: [{ name: "api_key", label: "API Key", masked: true }],
+        bridge_url: "http://127.0.0.1:48893",
+        token: "tok-502-submit",
+        deadline_ms: Date.now() + 60_000,
+      });
+      const dlg502 = new HerdrVeilDialog();
+      dlg502.init(undefined, makeCx());
+      await new Promise((r) => setTimeout(r, 20));
+      const i502 = dlg502.inputs[0] as unknown as MockInputState;
+      i502.set_value("sensitive-502-secret");
+      const closesBefore502 = env.overlayCloses;
+      dlg502.submit(makeCx());
+      expect(i502.value()).toBe("");
+      await new Promise((r) => setTimeout(r, 25));
+      expect(dlg502.finished).toBe(true);
+      expect(
+        env.notices.some((n) => n.level === "error" && n.title === "Secret delivery failed"),
+      ).toBe(true);
+      expect(env.overlayCloses).toBe(closesBefore502 + 1);
+      dlg502.close(makeCx());
+
+      // 9. While state === "submitting", Escape, header #veil-close, customSkins actions.close, and countdown must not close before deferred ACK.
+      const prevLayout = env.layoutTree;
+      env.layoutTree = { toast: "keep-toast" };
+      let capturedSkinClose: VeilSkinContext["actions"]["close"] | undefined;
+      customSkins.keep = (ctx: VeilSkinContext) => {
+        capturedSkinClose = ctx.actions.close;
+        return null;
+      };
+      let releaseSlowFetch!: () => void;
+      const slowGate = new Promise<void>((r) => {
+        releaseSlowFetch = r;
+      });
+      globalThis.fetch = (async () => {
+        await slowGate;
+        return new Response(JSON.stringify({ status: "ok" }), { status: 200 });
+      }) as unknown as typeof fetch;
+      env.notices.length = 0;
+      env.pendingTimers.length = 0;
+      env.handoffRaw = JSON.stringify({
+        req_id: "req_11112222333344445555666677778888",
+        terminal: "t8",
+        purpose: "Submitting Escape/timer guard test",
+        fields: [{ name: "tok", label: "Token", masked: true }],
+        bridge_url: "http://127.0.0.1:48894",
+        token: "tok-slow-submit",
+        deadline_ms: Date.now() + 300,
+      });
+      const dlgWait = new HerdrVeilDialog();
+      dlgWait.init(undefined, makeCx());
+      await new Promise((r) => setTimeout(r, 20));
+      const iWait = dlgWait.inputs[0] as unknown as MockInputState;
+      iWait.set_value("slow-ack-secret");
+      const closesBeforeWait = env.overlayCloses;
+      dlgWait.submit(makeCx());
+      dlgWait.handleKeyDown(makeKeyEvent("escape"), makeCx());
+      dlgWait.cancel("user_cancelled", makeCx());
+      // Render while Keep layout is active: exercises both customSkins actions.close and #veil-close click.
+      const waitTree = dlgWait.render(makeCx());
+      const veilCloseBtn = findById(waitTree, "veil-close");
+      expect(veilCloseBtn).not.toBeNull();
+      if (veilCloseBtn) {
+        const onClick = getOp(veilCloseBtn, "on_click")?.[0] as
+          | ((ev: unknown, cx: unknown) => void)
+          | undefined;
+        onClick?.({}, makeCx());
+      }
+      expect(capturedSkinClose).toBeDefined();
+      capturedSkinClose?.();
+      // Fire queued 1000ms countdown tick after deadline expires while still submitting.
+      if (dlgWait.req) dlgWait.req.deadline_ms = Date.now() - 10;
+      for (const t of env.pendingTimers.splice(0)) {
+        t.cb(makeCx());
+      }
+      await new Promise((r) => setTimeout(r, 50));
+      expect(dlgWait.finished).toBe(false);
+      expect(env.overlayCloses).toBe(closesBeforeWait);
+      releaseSlowFetch();
+      await new Promise((r) => setTimeout(r, 25));
+      expect(dlgWait.finished).toBe(true);
+      expect(
+        env.notices.some((n) => n.level === "success" && n.title === "Secret handed off"),
+      ).toBe(true);
+      expect(env.overlayCloses).toBe(closesBeforeWait + 1);
+      dlgWait.close(makeCx());
+      delete customSkins.keep;
+      env.layoutTree = prevLayout;
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });
