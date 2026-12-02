@@ -313,7 +313,7 @@ async fn marks_working_agent_blocked_then_restores_its_exact_record() {
     assert_eq!(
         String::from_utf8(term.drain()).unwrap(),
         format!(
-            "\x18\x1b]7501;app=claude-code:msg={}:state=working\x07",
+            "\x1b]7501;app=claude-code:msg={}:state=working\x07",
             STANDARD.encode("1 shell still running")
         )
     );
@@ -449,7 +449,7 @@ async fn a_superseding_request_adopts_the_takeover_and_restores_last() {
     b.restore(&hc.client).await;
     assert_eq!(
         String::from_utf8(term.drain()).unwrap(),
-        "\x18\x1b]7501;app=codex:state=working\x07"
+        "\x1b]7501;app=codex:state=working\x07"
     );
     assert_eq!(hc.label(&status_label(REQ_A)), None, "B retires it");
 }
@@ -546,7 +546,7 @@ async fn an_interrupted_request_heals_a_takeover_left_for_it() {
     heal(&hc, REQ_B).await;
     assert_eq!(
         String::from_utf8(term.drain()).unwrap(),
-        "\x18\x1b]7501;app=codex:state=working\x07"
+        "\x1b]7501;app=codex:state=working\x07"
     );
     assert_eq!(hc.label(&status_label(REQ_A)), None);
 
@@ -713,5 +713,49 @@ async fn a_settled_takeover_also_retires_stale_backups() {
     hc.set_owned(term.pid(), &blocked_status("codex"), None);
     a.restore(&hc.client).await;
     assert_eq!(hc.label(&status_label(REQ_A)), None);
+    assert_eq!(hc.label(&status_label(REQ_B)), None);
+}
+
+#[tokio::test]
+async fn an_older_takeover_defers_to_a_newer_one() {
+    let mut term = Terminal::spawn();
+    let hc = MockHc::new();
+    let w1 = r#"{"app":"codex","msg":"one","state":"working"}"#;
+    let w2 = r#"{"app":"codex","msg":"two","state":"working"}"#;
+    hc.set_owned(term.pid(), w1, Some(REQ_A));
+    let a = StatusTakeover::begin(&hc.client, "t7", REQ_A)
+        .await
+        .expect("takeover A");
+    term.drain();
+
+    // The agent reported again (W2) and B took over W2.
+    hc.set_owned(term.pid(), w2, Some(REQ_B));
+    let b = StatusTakeover::begin(&hc.client, "t7", REQ_B)
+        .await
+        .expect("takeover B");
+    term.drain();
+
+    // B's label is gone before A settles; the root shows B's (identical) blocked marker.
+    hc.set_owned(term.pid(), &blocked_status("codex"), None);
+    a.restore(&hc.client).await;
+    assert!(term.drain().is_empty(), "A must not restore its stale W1");
+    assert_eq!(
+        hc.label(&status_label(REQ_A)),
+        None,
+        "A retires its own backup"
+    );
+    assert!(
+        hc.label(&status_label(REQ_B)).is_some(),
+        "B's backup is kept"
+    );
+
+    b.restore(&hc.client).await;
+    assert_eq!(
+        String::from_utf8(term.drain()).unwrap(),
+        format!(
+            "\x1b]7501;app=codex:msg={}:state=working\x07",
+            STANDARD.encode("two")
+        )
+    );
     assert_eq!(hc.label(&status_label(REQ_B)), None);
 }

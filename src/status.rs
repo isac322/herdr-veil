@@ -47,15 +47,10 @@ pub fn status_label(req_id: &str) -> String {
 const OSC_PREFIX: &str = "\x1b]7501;";
 /// BEL: a one-byte OSC terminator, so a short write can never split it.
 const OSC_TERMINATOR: &str = "\x07";
-/// CAN, sent before a restore: it discards a takeover report that may still be unterminated,
-/// so the terminal never applies an obsolete `blocked` (and `herdr-core` emits no turn for it).
-/// Outside a control string it is ignored.
+/// CAN, sent before a restore only while a takeover report may still be unterminated (the root
+/// does not show it yet): it discards that report, so the terminal never applies an obsolete
+/// `blocked` and `herdr-core` emits no turn for it. Outside a control string it is ignored.
 const OSC_CANCEL: &str = "\x18";
-
-/// A restore report, preceded by [`OSC_CANCEL`].
-fn restore_frame(status: &ProgramStatus) -> Option<String> {
-    Some(format!("{OSC_CANCEL}{}", encode_report(status)?))
-}
 const MAX_APP_LEN: usize = 32;
 const MAX_KIND_LEN: usize = 16;
 const MAX_MSG_LEN: usize = 2048;
@@ -272,7 +267,7 @@ pub fn plan_takeover(snapshot: &TerminalStatusSnapshot) -> Option<TakeoverPlan> 
             _ => fallback,
         };
         return Some(TakeoverPlan {
-            restore_report: restore_frame(&previous)?,
+            restore_report: encode_report(&previous)?,
             blocked: current.clone(),
             previous,
             blocked_report: None,
@@ -284,7 +279,7 @@ pub fn plan_takeover(snapshot: &TerminalStatusSnapshot) -> Option<TakeoverPlan> 
     let blocked = blocked_record(current);
     Some(TakeoverPlan {
         blocked_report: Some(encode_report(&blocked)?),
-        restore_report: restore_frame(current)?,
+        restore_report: encode_report(current)?,
         blocked,
         previous: current.clone(),
     })
@@ -452,16 +447,20 @@ impl StatusTakeover {
             retire.clear(hc).await;
             return None;
         }
-        Some(Self::from_plan(terminal, req_id, pty, plan, retire))
+        // Backups already on the terminal predate this takeover; it settles them with its own.
+        let mut settles = retire_all(terminal, &first);
+        settles.keys.extend(retire.keys);
+        Some(Self::from_plan(terminal, req_id, pty, plan, settles))
     }
 
     /// Settles the takeover from `observed` (the output of [`Self::observe`]). When no other
     /// request owns the terminal: writes the previous record back if, at this check, the root
     /// shows the record written by [`Self::begin`] or the previous record itself (`herdr-core`
-    /// may not have parsed the takeover yet; rewriting an identical record changes nothing),
-    /// and retires the saved record unless that restore is uncertain. When another request owns
-    /// the terminal, it has adopted the takeover and its saved record, so nothing changes.
-    /// Returns the saved record to retire.
+    /// may not have parsed the takeover yet, so CAN first discards it; rewriting an identical
+    /// record changes nothing), and retires this takeover's backups unless that restore is
+    /// uncertain. A backup that appeared after [`Self::begin`] means a newer takeover owns the
+    /// root, so only this takeover's backups are retired. When another request owns the
+    /// terminal, it has adopted the takeover and its backups, so nothing changes.
     ///
     /// This step never awaits, so an owner can keep the takeover until the observation finished
     /// and a cancelled cleanup still has it.
@@ -470,23 +469,30 @@ impl StatusTakeover {
         if !owner_free(&current, &self.req_id) {
             return None;
         }
-        let ours = current.live
-            && current
-                .status
-                .as_ref()
-                .is_some_and(|st| *st == self.blocked || *st == self.previous);
-        if ours && write_report(&mut self.pty, &self.restore_report) != Written::Complete {
-            // The restore may still be pending or failed: keep the saved record for a healer.
-            return None;
+        // A backup that appeared after this takeover began belongs to a newer takeover of the
+        // same terminal: that one owns the root now, so only this takeover's backups settle.
+        let superseded = current
+            .saved
+            .iter()
+            .any(|(key, _)| !self.saved.keys.contains(key));
+        if superseded {
+            return Some(self.saved);
         }
-        // No other request owns the terminal, so every backup on it is settled now.
-        let mut retire = self.saved;
-        for key in retire_all(&retire.terminal, &current).keys {
-            if !retire.keys.contains(&key) {
-                retire.keys.push(key);
+        let applied = current.status.as_ref() == Some(&self.blocked);
+        let pending = current.status.as_ref() == Some(&self.previous);
+        if current.live && (applied || pending) {
+            // While the takeover may still be unterminated, discard it before restoring.
+            let frame = if applied {
+                self.restore_report.clone()
+            } else {
+                format!("{OSC_CANCEL}{}", self.restore_report)
+            };
+            if write_report(&mut self.pty, &frame) != Written::Complete {
+                // The restore may still be pending or failed: keep the backups for a healer.
+                return None;
             }
         }
-        Some(retire)
+        Some(self.saved)
     }
 
     /// Reads the terminal's current status for [`Self::finish`] (bounded `hc get`).
@@ -551,7 +557,7 @@ impl StatusTakeover {
             && saved_records(&snapshot, current.app.as_ref()).any(|saved| saved == current)
         {
             // Possibly a takeover still pending in the relay: settle it on the saved record.
-            restore_frame(&current).map(|restore_report| TakeoverPlan {
+            encode_report(&current).map(|restore_report| TakeoverPlan {
                 blocked: blocked_record(&current),
                 previous: current.clone(),
                 blocked_report: None,
@@ -816,10 +822,7 @@ mod tests {
         let plan = plan_takeover(&live(Some(theirs.clone()))).unwrap();
         assert_eq!(plan.blocked_report, None);
         assert_eq!(plan.blocked, theirs);
-        assert_eq!(
-            plan.restore_report,
-            "\x18\x1b]7501;app=omp:state=working\x07"
-        );
+        assert_eq!(plan.restore_report, "\x1b]7501;app=omp:state=working\x07");
 
         let agent_own_auth = ProgramStatus {
             msg: Some("Sign in to continue".into()),
@@ -844,7 +847,7 @@ mod tests {
         };
         let plan = plan_takeover(&snapshot).unwrap();
         assert_eq!(plan.previous, original);
-        assert_eq!(plan.restore_report, restore_frame(&original).unwrap());
+        assert_eq!(plan.restore_report, encode_report(&original).unwrap());
 
         let other_agent = TerminalStatusSnapshot {
             saved: vec![(
@@ -898,7 +901,7 @@ mod tests {
         assert_eq!(
             plan.restore_report,
             format!(
-                "\x18\x1b]7501;progress=7:app=claude-code:msg={}:title={}:state=working\x07",
+                "\x1b]7501;progress=7:app=claude-code:msg={}:title={}:state=working\x07",
                 STANDARD.encode("1 shell still running"),
                 STANDARD.encode("Fix: auth")
             )
