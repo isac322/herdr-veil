@@ -394,6 +394,14 @@ fn write_report(pty: &mut File, report: &str) -> bool {
 fn terminate_osc(pty: &mut File) -> bool {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
     while std::time::Instant::now() < deadline {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsFd as _;
+
+            if crate::os_priv::tty_write_may_stop(pty.as_fd()) {
+                return false;
+            }
+        }
         match pty.write(OSC_TERMINATOR.as_bytes()) {
             Ok(n) if n > 0 => return true,
             Ok(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
