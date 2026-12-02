@@ -16,8 +16,7 @@ use herdr_veil::askpass::RequestCleanupGuard;
 use herdr_veil::os_priv::{open_pty_pair, set_nonblocking};
 use herdr_veil::remote::HcClient;
 use herdr_veil::status::{
-    BLOCKED_MSG, ProgramStatus, STATUS_LABEL, SavedRecord, StatusTakeover, encode_saved,
-    open_terminal_pty,
+    BLOCKED_MSG, ProgramStatus, StatusTakeover, encode_saved, open_terminal_pty, status_label,
 };
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -216,6 +215,12 @@ impl MockHc {
         fs::write(&self.state, state.to_string()).unwrap();
     }
 
+    fn put_label(&self, key: &str, value: &str) {
+        let mut state = self.read_state();
+        state["labels"][key] = value.into();
+        fs::write(&self.state, state.to_string()).unwrap();
+    }
+
     fn label(&self, key: &str) -> Option<String> {
         self.read_state()["labels"][key].as_str().map(str::to_owned)
     }
@@ -240,6 +245,13 @@ impl MockHc {
 impl Drop for MockHc {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Runs [`StatusTakeover::heal`] and retires what it returns, like request cleanup does.
+async fn heal(hc: &MockHc, req_id: &str) {
+    for label in StatusTakeover::heal(&hc.client, "t7", req_id).await {
+        label.clear(&hc.client).await;
     }
 }
 
@@ -429,7 +441,7 @@ async fn a_superseding_request_adopts_the_takeover_and_restores_last() {
     assert!(term.drain().is_empty());
 
     assert!(
-        hc.label(STATUS_LABEL).is_some(),
+        hc.label(&status_label(REQ_A)).is_some(),
         "A leaves the saved record to B"
     );
 
@@ -439,7 +451,7 @@ async fn a_superseding_request_adopts_the_takeover_and_restores_last() {
         String::from_utf8(term.drain()).unwrap(),
         "\x1b]7501;app=codex:state=working\x07"
     );
-    assert_eq!(hc.label(STATUS_LABEL), None, "B retires it");
+    assert_eq!(hc.label(&status_label(REQ_A)), None, "B retires it");
 }
 
 #[tokio::test]
@@ -531,16 +543,16 @@ async fn an_interrupted_request_heals_a_takeover_left_for_it() {
 
     // B's cleanup cleared its label and heals the takeover nobody owns anymore.
     hc.set_owned(term.pid(), &blocked_status("codex"), None);
-    StatusTakeover::heal(&hc.client, "t7", REQ_B).await;
+    heal(&hc, REQ_B).await;
     assert_eq!(
         String::from_utf8(term.drain()).unwrap(),
         "\x1b]7501;app=codex:state=working\x07"
     );
-    assert_eq!(hc.label(STATUS_LABEL), None);
+    assert_eq!(hc.label(&status_label(REQ_A)), None);
 
     // Healing never touches a root that shows anything else.
     hc.set_owned(term.pid(), r#"{"app":"codex","state":"idle"}"#, None);
-    StatusTakeover::heal(&hc.client, "t7", REQ_B).await;
+    heal(&hc, REQ_B).await;
     assert!(term.drain().is_empty());
 }
 
@@ -554,21 +566,22 @@ async fn a_takeover_saves_the_replaced_record_and_retires_it_after_restoring() {
         .await
         .expect("takeover");
     term.drain();
-    let saved = encode_saved(&SavedRecord {
-        req: REQ_A.into(),
-        status: ProgramStatus {
-            state: "working".into(),
-            app: Some("claude-code".into()),
-            msg: Some("1 shell still running".into()),
-            ..ProgramStatus::default()
-        },
+    let saved = encode_saved(&ProgramStatus {
+        state: "working".into(),
+        app: Some("claude-code".into()),
+        msg: Some("1 shell still running".into()),
+        ..ProgramStatus::default()
     });
-    assert_eq!(hc.label(STATUS_LABEL), saved);
+    assert_eq!(hc.label(&status_label(REQ_A)), saved);
 
     hc.set_owned(term.pid(), &blocked_status("claude-code"), None);
     a.restore(&hc.client).await;
     assert!(!term.drain().is_empty(), "restored");
-    assert_eq!(hc.label(STATUS_LABEL), None, "retired after the restore");
+    assert_eq!(
+        hc.label(&status_label(REQ_A)),
+        None,
+        "retired after the restore"
+    );
 }
 
 #[tokio::test]
@@ -584,13 +597,13 @@ async fn a_skipped_restore_still_retires_the_saved_record() {
         .await
         .expect("takeover");
     term.drain();
-    assert!(hc.label(STATUS_LABEL).is_some());
+    assert!(hc.label(&status_label(REQ_A)).is_some());
 
     // The user interrupted the agent: it reported idle, which wins.
     hc.set_owned(term.pid(), r#"{"app":"omp","state":"idle"}"#, None);
     a.restore(&hc.client).await;
     assert!(term.drain().is_empty());
-    assert_eq!(hc.label(STATUS_LABEL), None);
+    assert_eq!(hc.label(&status_label(REQ_A)), None);
 }
 
 #[tokio::test]
@@ -630,7 +643,57 @@ async fn healing_retires_a_saved_record_whose_takeover_is_gone() {
 
     // The agent reported again and the owner went away without retiring its backup.
     hc.set_owned(term.pid(), r#"{"app":"codex","state":"done"}"#, None);
-    StatusTakeover::heal(&hc.client, "t7", REQ_B).await;
+    heal(&hc, REQ_B).await;
     assert!(term.drain().is_empty());
-    assert_eq!(hc.label(STATUS_LABEL), None);
+    assert_eq!(hc.label(&status_label(REQ_A)), None);
+}
+
+#[tokio::test]
+async fn a_stale_request_never_erases_another_requests_backup() {
+    let mut term = Terminal::spawn();
+    let hc = MockHc::new();
+    let working = r#"{"app":"codex","state":"working"}"#;
+    // B owns the terminal and its backup; A's lookup only now catches up.
+    hc.set_owned(term.pid(), working, Some(REQ_B));
+    let backup_b = encode_saved(&serde_json::from_str::<ProgramStatus>(working).unwrap()).unwrap();
+    hc.put_label(&status_label(REQ_B), &backup_b);
+
+    assert!(
+        StatusTakeover::begin(&hc.client, "t7", REQ_A)
+            .await
+            .is_none()
+    );
+    assert!(term.drain().is_empty());
+    assert_eq!(
+        hc.label(&status_label(REQ_A)),
+        None,
+        "A retired its own backup"
+    );
+    assert_eq!(
+        hc.label(&status_label(REQ_B)),
+        Some(backup_b),
+        "B's is untouched"
+    );
+}
+
+#[tokio::test]
+async fn healing_settles_a_takeover_that_may_still_be_pending() {
+    let mut term = Terminal::spawn();
+    let hc = MockHc::new();
+    // The root still shows the saved record: a takeover may sit unterminated in the relay.
+    let working = r#"{"app":"codex","msg":"1 shell still running","state":"working"}"#;
+    hc.set_owned(term.pid(), working, None);
+    let saved = encode_saved(&serde_json::from_str::<ProgramStatus>(working).unwrap()).unwrap();
+    hc.put_label(&status_label(REQ_A), &saved);
+
+    heal(&hc, REQ_B).await;
+    assert_eq!(
+        String::from_utf8(term.drain()).unwrap(),
+        format!(
+            "\x1b]7501;app=codex:msg={}:state=working\x07",
+            STANDARD.encode("1 shell still running")
+        ),
+        "the saved record is asserted again, ending any pending report"
+    );
+    assert_eq!(hc.label(&status_label(REQ_A)), None);
 }

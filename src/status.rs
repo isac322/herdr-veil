@@ -5,18 +5,18 @@
 //! open, the agent is blocked on a tool call but still reports `working`. This module briefly
 //! takes over the root record of the requesting terminal:
 //!
-//! 1. Only when the root currently reports `working`, save that record (tagged with the request
-//!    that saved it) in the terminal's `veil.status` label, confirm the root is unchanged, and
-//!    write `blocked` (`kind=auth`, the agent's own `app`, a fixed non-secret message) to the
+//! 1. Only when the root currently reports `working`, save that record in the terminal's
+//!    request-specific `veil.status.<req_id>` label, confirm the root is unchanged, and write
+//!    `blocked` (`kind=auth`, the agent's own `app`, a fixed non-secret message) to the
 //!    terminal's PTY.
 //! 2. When the request ends and no other `herdr-veil` request owns the terminal (`veil.req`),
 //!    write the saved record back if, at that check, the root still shows the takeover, then
 //!    retire the saved record. `herdr-core` offers no compare-and-set, so a report the agent makes
 //!    between that check and the write is overwritten (see `docs/ARCHITECTURE.md`).
 //!
-//! A request that finds another request's takeover adopts it (and its saved record), and a
-//! request that ends without owning a takeover settles one nobody owns anymore, so "Needs you"
-//! ends with the last request.
+//! A request that finds another request's takeover adopts it (and its backups), and a request
+//! that ends without owning a takeover settles one nobody owns anymore, so "Needs you" ends with
+//! the last request.
 //!
 //! The PTY is located through the terminal's root process (`hc get <terminal>` → `pid` → its
 //! controlling terminal), because `mcp`, `ask`, and `askpass` often run without a controlling
@@ -35,8 +35,14 @@ use crate::remote::{HcClient, parse_terminal_address};
 /// Fixed, non-secret message carried by the `blocked` record.
 pub const BLOCKED_MSG: &str = "Waiting for secret input in Herdr (herdr-veil)";
 
-/// Terminal label holding the record a takeover replaced (base64 JSON; agent status words only).
-pub const STATUS_LABEL: &str = "veil.status";
+/// Prefix of the terminal labels holding the record a takeover replaced, one per request
+/// (`veil.status.<req_id>`; base64 JSON of the agent's own status words).
+pub const STATUS_LABEL_PREFIX: &str = "veil.status.";
+
+/// The backup label key owned by request `req_id`.
+pub fn status_label(req_id: &str) -> String {
+    format!("{STATUS_LABEL_PREFIX}{req_id}")
+}
 
 const OSC_PREFIX: &str = "\x1b]7501;";
 /// BEL: a one-byte OSC terminator, so a short write can never split it.
@@ -69,8 +75,8 @@ pub struct TerminalStatusSnapshot {
     pub status: Option<ProgramStatus>,
     /// The terminal's `veil.req` label (the request currently owning the dialog).
     pub veil_req: Option<String>,
-    /// The raw `veil.status` label (the record an earlier takeover replaced).
-    pub saved: Option<String>,
+    /// The `veil.status.<req_id>` labels (records earlier takeovers replaced), key and value.
+    pub saved: Vec<(String, String)>,
 }
 
 fn opt_str(obj: &serde_json::Map<String, Value>, key: &str) -> Option<String> {
@@ -108,26 +114,39 @@ pub fn parse_terminal_status(bytes: &[u8]) -> Option<TerminalStatusSnapshot> {
             .and_then(|p| u32::try_from(p).ok()),
         status,
         veil_req: label(VEIL_REQUEST_LABEL),
-        saved: label(STATUS_LABEL),
+        saved: labels
+            .into_iter()
+            .flatten()
+            .filter(|(key, _)| key.starts_with(STATUS_LABEL_PREFIX))
+            .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_owned())))
+            .filter(|(_, value)| !value.is_empty())
+            .collect(),
     })
 }
 
-/// The `veil.status` label: the record a takeover replaced, tagged with the request that saved
-/// it so each takeover's backup is distinct and only its owner retires it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SavedRecord {
-    pub req: String,
-    pub status: ProgramStatus,
+/// Encodes a record for a `veil.status.<req_id>` label (URL-safe base64 of JSON, no padding).
+pub fn encode_saved(status: &ProgramStatus) -> Option<String> {
+    Some(URL_SAFE_NO_PAD.encode(serde_json::to_vec(status).ok()?))
 }
 
-/// Encodes a record for the `veil.status` label (URL-safe base64 of JSON, no padding).
-pub fn encode_saved(saved: &SavedRecord) -> Option<String> {
-    Some(URL_SAFE_NO_PAD.encode(serde_json::to_vec(saved).ok()?))
-}
-
-/// Decodes a `veil.status` label written by [`encode_saved`].
-pub fn decode_saved(value: &str) -> Option<SavedRecord> {
+/// Decodes a `veil.status.<req_id>` label written by [`encode_saved`].
+pub fn decode_saved(value: &str) -> Option<ProgramStatus> {
     serde_json::from_slice(&URL_SAFE_NO_PAD.decode(value).ok()?).ok()
+}
+
+/// The saved records on `snapshot` that a takeover by its agent can have replaced: `working`,
+/// the same `app`, and representable as a report.
+fn saved_records<'a>(
+    snapshot: &'a TerminalStatusSnapshot,
+    app: Option<&'a String>,
+) -> impl Iterator<Item = ProgramStatus> + 'a {
+    snapshot
+        .saved
+        .iter()
+        .filter_map(|(_, value)| decode_saved(value))
+        .filter(move |saved| {
+            saved.state == "working" && saved.app.as_ref() == app && encode_report(saved).is_some()
+        })
 }
 
 fn is_word(value: &str, max: usize) -> bool {
@@ -236,13 +255,8 @@ pub fn plan_takeover(snapshot: &TerminalStatusSnapshot) -> Option<TakeoverPlan> 
             app: current.app.clone(),
             ..ProgramStatus::default()
         };
-        let previous = snapshot
-            .saved
-            .as_deref()
-            .and_then(decode_saved)
-            .map(|saved| saved.status)
-            .filter(|saved| saved.state == "working" && saved.app == current.app)
-            .filter(|saved| encode_report(saved).is_some())
+        let previous = saved_records(snapshot, current.app.as_ref())
+            .next()
             .unwrap_or(fallback);
         return Some(TakeoverPlan {
             restore_report: encode_report(&previous)?,
@@ -287,25 +301,37 @@ enum Written {
     Failed,
 }
 
-/// A `veil.status` label value to retire (compare-and-clear).
-#[derive(Debug)]
+/// A `veil.status.<req_id>` backup label to retire.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedLabel {
     terminal: String,
-    value: String,
+    key: String,
 }
 
 impl SavedLabel {
-    /// Clears the label if it still holds this value.
-    pub async fn clear(self, hc: &HcClient) {
-        let _ = hc
-            .clear_label_if_matching(&self.terminal, STATUS_LABEL, &self.value)
-            .await;
+    /// Removes the label (bounded).
+    pub async fn clear(&self, hc: &HcClient) {
+        let _ =
+            tokio::time::timeout(HC_GET_TIMEOUT, hc.clear_label(&self.terminal, &self.key)).await;
     }
 
-    /// Non-blocking [`Self::clear`] for `Drop` cleanup paths.
-    pub fn clear_nonblocking(self, hc: &HcClient) {
-        let _ = hc.clear_label_nonblocking(&self.terminal, STATUS_LABEL, &self.value);
+    /// Synchronous [`Self::clear`] for `Drop` cleanup paths: waits for `hc` up to the same
+    /// bound, so process exit can't overtake it.
+    pub fn clear_blocking(&self, hc: &HcClient) {
+        let arg = format!("{}=", self.key);
+        let _ = run_hc_blocking(hc, &["label", &self.terminal, &arg]);
     }
+}
+
+fn retire_all(terminal: &str, snapshot: &TerminalStatusSnapshot) -> Vec<SavedLabel> {
+    snapshot
+        .saved
+        .iter()
+        .map(|(key, _)| SavedLabel {
+            terminal: terminal.to_owned(),
+            key: key.clone(),
+        })
+        .collect()
 }
 
 /// An active takeover of a terminal's OSC 7501 root record.
@@ -319,8 +345,8 @@ pub struct StatusTakeover {
     previous: ProgramStatus,
     blocked: ProgramStatus,
     restore_report: String,
-    /// The `veil.status` value this takeover is responsible for retiring.
-    saved: Option<String>,
+    /// The backup labels this takeover is responsible for retiring.
+    saved: Vec<SavedLabel>,
 }
 
 async fn hc_get(hc: &HcClient, terminal: &str) -> Option<Vec<u8>> {
@@ -345,7 +371,7 @@ impl StatusTakeover {
         req_id: &str,
         pty: File,
         plan: TakeoverPlan,
-        saved: Option<String>,
+        saved: Vec<SavedLabel>,
     ) -> Self {
         Self {
             terminal: terminal.to_owned(),
@@ -369,29 +395,23 @@ impl StatusTakeover {
         let plan = plan_takeover(&first)?;
         let mut pty = open_terminal_pty(first.pid?)?;
         let Some(report) = plan.blocked_report.clone() else {
-            // Adopting: take over responsibility for the earlier request's saved record.
-            return Some(Self::from_plan(
-                terminal,
-                req_id,
-                pty,
-                plan,
-                first.saved.clone(),
-            ));
+            // Adopting: take over responsibility for the earlier requests' saved records.
+            let saved = retire_all(terminal, &first);
+            return Some(Self::from_plan(terminal, req_id, pty, plan, saved));
         };
-        // Save the replaced record first and require it, so an adopter or healer can always
-        // restore it exactly.
-        let saved = encode_saved(&SavedRecord {
-            req: req_id.to_owned(),
-            status: plan.previous.clone(),
-        })?;
-        tokio::time::timeout(HC_GET_TIMEOUT, hc.set_label(terminal, STATUS_LABEL, &saved))
-            .await
-            .ok()?
-            .ok()?;
+        // Save the replaced record under this request's own key first and require it, so an
+        // adopter or healer can always restore it exactly and no other request can erase it.
+        let value = encode_saved(&plan.previous)?;
         let retire = SavedLabel {
             terminal: terminal.to_owned(),
-            value: saved.clone(),
+            key: status_label(req_id),
         };
+        let saved =
+            tokio::time::timeout(HC_GET_TIMEOUT, hc.set_label(terminal, &retire.key, &value)).await;
+        if !matches!(saved, Ok(Ok(()))) {
+            retire.clear(hc).await;
+            return None;
+        }
         // Saving took a round trip: write only if the root and the owner are still as planned.
         let second = hc_get(hc, terminal)
             .await
@@ -403,7 +423,7 @@ impl StatusTakeover {
             retire.clear(hc).await;
             return None;
         }
-        Some(Self::from_plan(terminal, req_id, pty, plan, Some(saved)))
+        Some(Self::from_plan(terminal, req_id, pty, plan, vec![retire]))
     }
 
     /// Settles the takeover from `observed` (the output of [`Self::observe`]). When no other
@@ -416,10 +436,12 @@ impl StatusTakeover {
     ///
     /// This step never awaits, so an owner can keep the takeover until the observation finished
     /// and a cancelled cleanup still has it.
-    pub fn finish(mut self, observed: Option<Vec<u8>>) -> Option<SavedLabel> {
-        let current = observed.as_deref().and_then(parse_terminal_status)?;
+    pub fn finish(mut self, observed: Option<Vec<u8>>) -> Vec<SavedLabel> {
+        let Some(current) = observed.as_deref().and_then(parse_terminal_status) else {
+            return Vec::new();
+        };
         if !owner_free(&current, &self.req_id) {
-            return None;
+            return Vec::new();
         }
         let ours = current.live
             && current
@@ -428,12 +450,9 @@ impl StatusTakeover {
                 .is_some_and(|st| *st == self.blocked || *st == self.previous);
         if ours && write_report(&mut self.pty, &self.restore_report) != Written::Complete {
             // The restore may still be pending or failed: keep the saved record for a healer.
-            return None;
+            return Vec::new();
         }
-        self.saved.map(|value| SavedLabel {
-            terminal: self.terminal,
-            value,
-        })
+        self.saved
     }
 
     /// Reads the terminal's current status for [`Self::finish`] (bounded `hc get`).
@@ -444,63 +463,80 @@ impl StatusTakeover {
     /// Restores and retires the takeover (see [`Self::finish`]).
     pub async fn restore(self, hc: &HcClient) {
         let observed = self.observe(hc).await;
-        if let Some(label) = self.finish(observed) {
+        for label in self.finish(observed) {
             label.clear(hc).await;
         }
     }
 
     /// Synchronous [`Self::restore`] for `Drop` cleanup paths, bounded like the async one.
     pub fn restore_blocking(self, hc: &HcClient) {
-        let observed = hc_get_blocking(hc, &self.terminal);
-        if let Some(label) = self.finish(observed) {
-            label.clear_nonblocking(hc);
+        let observed = run_hc_blocking(hc, &["get", &self.terminal, "--json"]);
+        for label in self.finish(observed) {
+            label.clear_blocking(hc);
         }
     }
 
     /// For a request that ended without owning a takeover, when no other request owns the
-    /// terminal: restores a `herdr-veil` takeover nobody owns anymore from its saved record,
-    /// and retires a saved record whose takeover is gone. This closes the handoffs where an
-    /// earlier request skipped its restore because this request's label was set at the time, or
-    /// a request stopped between saving its record and writing `blocked`.
-    pub async fn heal(hc: &HcClient, terminal: &str, req_id: &str) {
+    /// terminal: restores a `herdr-veil` takeover nobody owns anymore from its saved record, and
+    /// returns the backups to retire. A root that equals a saved record may hide a takeover the
+    /// relay still buffers, so it is restored the same way (rewriting an identical record changes
+    /// nothing and ends any pending report) before its backup is retired. This closes the
+    /// handoffs where an earlier request skipped its restore because this request's label was
+    /// set at the time, or a request stopped between saving its record and writing `blocked`.
+    pub async fn heal(hc: &HcClient, terminal: &str, req_id: &str) -> Vec<SavedLabel> {
         if !eligible(terminal) {
-            return;
+            return Vec::new();
         }
-        if let Some(observed) = hc_get(hc, terminal).await
-            && let Some(label) = Self::heal_from(terminal, req_id, observed)
-        {
-            label.clear(hc).await;
+        match hc_get(hc, terminal).await {
+            Some(observed) => Self::heal_from(terminal, req_id, observed),
+            None => Vec::new(),
         }
     }
 
     /// Synchronous [`Self::heal`] for `Drop` cleanup paths.
-    pub fn heal_blocking(hc: &HcClient, terminal: &str, req_id: &str) {
+    pub fn heal_blocking(hc: &HcClient, terminal: &str, req_id: &str) -> Vec<SavedLabel> {
         if !eligible(terminal) {
-            return;
+            return Vec::new();
         }
-        if let Some(observed) = hc_get_blocking(hc, terminal)
-            && let Some(label) = Self::heal_from(terminal, req_id, observed)
-        {
-            label.clear_nonblocking(hc);
+        match run_hc_blocking(hc, &["get", terminal, "--json"]) {
+            Some(observed) => Self::heal_from(terminal, req_id, observed),
+            None => Vec::new(),
         }
     }
 
-    fn heal_from(terminal: &str, req_id: &str, observed: Vec<u8>) -> Option<SavedLabel> {
-        let snapshot = parse_terminal_status(&observed)?;
+    fn heal_from(terminal: &str, req_id: &str, observed: Vec<u8>) -> Vec<SavedLabel> {
+        let Some(snapshot) = parse_terminal_status(&observed) else {
+            return Vec::new();
+        };
         if !owner_free(&snapshot, req_id) {
-            return None;
+            return Vec::new();
         }
-        if snapshot.status.as_ref().is_some_and(is_takeover_record) {
-            let plan = plan_takeover(&snapshot)?;
-            let pty = open_terminal_pty(snapshot.pid?)?;
-            return Self::from_plan(terminal, req_id, pty, plan, snapshot.saved.clone())
-                .finish(Some(observed));
-        }
-        // No takeover on the root: a saved record left behind is stale.
-        snapshot.saved.map(|value| SavedLabel {
-            terminal: terminal.to_owned(),
-            value,
-        })
+        let retire = retire_all(terminal, &snapshot);
+        let Some(current) = snapshot.status.clone() else {
+            return retire;
+        };
+        let restore = if is_takeover_record(&current) {
+            plan_takeover(&snapshot)
+        } else if current.state == "working"
+            && saved_records(&snapshot, current.app.as_ref()).any(|saved| saved == current)
+        {
+            // Possibly a takeover still pending in the relay: settle it on the saved record.
+            encode_report(&current).map(|restore_report| TakeoverPlan {
+                blocked: blocked_record(&current),
+                previous: current.clone(),
+                blocked_report: None,
+                restore_report,
+            })
+        } else {
+            None
+        };
+        let Some(plan) = restore else {
+            return retire;
+        };
+        let Some(pty) = snapshot.pid.and_then(open_terminal_pty) else {
+            return Vec::new();
+        };
+        Self::from_plan(terminal, req_id, pty, plan, retire).finish(Some(observed))
     }
 }
 
@@ -556,17 +592,18 @@ fn write_tty(mut pty: &File, bytes: &[u8]) -> std::io::Result<usize> {
     pty.write(bytes)
 }
 
-/// `hc get <terminal> --json` from synchronous code. One deadline covers reading the output
-/// (non-blocking, no helper thread) and the process exit; on expiry the child is killed and
-/// reaped, and the read end is closed even if a descendant still holds the pipe.
+/// Runs `hc <args>` from synchronous code and returns its stdout on success. One deadline
+/// covers reading the output (non-blocking, no helper thread) and the process exit; on expiry
+/// the child is killed and reaped, and the read end is closed even if a descendant still holds
+/// the pipe.
 #[cfg(unix)]
-fn hc_get_blocking(hc: &HcClient, terminal: &str) -> Option<Vec<u8>> {
+fn run_hc_blocking(hc: &HcClient, args: &[&str]) -> Option<Vec<u8>> {
     use std::io::Read as _;
     use std::os::fd::AsFd as _;
 
     let deadline = std::time::Instant::now() + HC_GET_TIMEOUT;
     let mut child = std::process::Command::new(hc.bin())
-        .args(["get", terminal, "--json"])
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -605,9 +642,9 @@ fn hc_get_blocking(hc: &HcClient, terminal: &str) -> Option<Vec<u8>> {
     status?.success().then_some(read?)
 }
 
-/// Synchronous `hc get` is only used for the Linux/macOS PTY takeover.
+/// Synchronous `hc` calls are only used for the Linux/macOS PTY takeover.
 #[cfg(not(unix))]
-fn hc_get_blocking(_hc: &HcClient, _terminal: &str) -> Option<Vec<u8>> {
+fn run_hc_blocking(_hc: &HcClient, _args: &[&str]) -> Option<Vec<u8>> {
     None
 }
 
@@ -676,7 +713,7 @@ mod tests {
             pid: Some(1),
             status,
             veil_req: None,
-            saved: None,
+            saved: Vec::new(),
         }
     }
 
@@ -760,10 +797,7 @@ mod tests {
             ..working("claude-code")
         };
         let snapshot = TerminalStatusSnapshot {
-            saved: encode_saved(&SavedRecord {
-                req: "req_a".into(),
-                status: original.clone(),
-            }),
+            saved: vec![(status_label("req_a"), encode_saved(&original).unwrap())],
             ..live(Some(blocked_record(&original)))
         };
         let plan = plan_takeover(&snapshot).unwrap();
@@ -771,10 +805,10 @@ mod tests {
         assert_eq!(plan.restore_report, encode_report(&original).unwrap());
 
         let other_agent = TerminalStatusSnapshot {
-            saved: encode_saved(&SavedRecord {
-                req: "req_a".into(),
-                status: working("codex"),
-            }),
+            saved: vec![(
+                status_label("req_a"),
+                encode_saved(&working("codex")).unwrap(),
+            )],
             ..live(Some(blocked_record(&original)))
         };
         assert_eq!(

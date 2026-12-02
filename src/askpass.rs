@@ -12,7 +12,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::ipc::{self, IpcError, RequestListener};
 use crate::protocol::{DeliverMessage, FieldSpec, ProtocolError, RequestMetadata, generate_req_id};
 use crate::remote::{HcClient, RemoteError, VEIL_REQUEST_LABEL};
-use crate::status::StatusTakeover;
+use crate::status::{SavedLabel, StatusTakeover};
 
 /// Default timeout in seconds for an `askpass` prompt.
 pub const DEFAULT_ASKPASS_TIMEOUT_SECS: u64 = 300;
@@ -139,6 +139,10 @@ pub struct RequestCleanupGuard {
     hc: HcClient,
     label_set: bool,
     status: Option<StatusTakeover>,
+    /// Whether the takeover (or, without one, healing) has been settled.
+    status_settled: bool,
+    /// Backup labels still to retire; kept until each clear completes.
+    retire: Vec<SavedLabel>,
     cleaned: bool,
 }
 
@@ -152,6 +156,8 @@ impl RequestCleanupGuard {
             hc,
             label_set: false,
             status: None,
+            status_settled: false,
+            retire: Vec::new(),
             cleaned: false,
         }
     }
@@ -167,8 +173,8 @@ impl RequestCleanupGuard {
     }
 
     /// Performs async compare-and-clear cleanup of metadata and `veil.req=` label (idempotent).
-    /// Marks `cleaned = true` only after `clear_label_if_matching` finishes so async
-    /// cancellation mid-RPC still falls back to `Drop` nonblocking cleanup.
+    /// Marks `cleaned = true` only after every step finishes so async cancellation mid-RPC still
+    /// falls back to `Drop` cleanup of what remains.
     pub async fn cleanup(&mut self) {
         if self.cleaned {
             return;
@@ -180,20 +186,23 @@ impl RequestCleanupGuard {
                 .clear_label_if_matching(&self.terminal, VEIL_REQUEST_LABEL, &self.req_id)
                 .await;
         }
-        // Keep the takeover in the guard while awaiting, so an aborted cleanup still leaves it
-        // to `Drop`; only the final, synchronous write moves it out.
-        if let Some(takeover) = &self.status {
-            let observed = takeover.observe(&self.hc).await;
-            let saved = self.status.take().and_then(|t| t.finish(observed));
-            self.cleaned = true;
-            if let Some(saved) = saved {
-                saved.clear(&self.hc).await;
+        if !self.status_settled {
+            // Keep the takeover in the guard while awaiting, so an aborted cleanup still leaves
+            // it to `Drop`; only the final, synchronous write moves it out.
+            if let Some(takeover) = &self.status {
+                let observed = takeover.observe(&self.hc).await;
+                if let Some(takeover) = self.status.take() {
+                    self.retire = takeover.finish(observed);
+                }
+            } else if self.label_set {
+                // Without a takeover of its own, settle one an earlier request left behind.
+                self.retire = StatusTakeover::heal(&self.hc, &self.terminal, &self.req_id).await;
             }
-            return;
+            self.status_settled = true;
         }
-        if self.label_set {
-            // Without a takeover of its own, heal one an earlier request left for this one.
-            StatusTakeover::heal(&self.hc, &self.terminal, &self.req_id).await;
+        while let Some(label) = self.retire.last() {
+            label.clear(&self.hc).await;
+            self.retire.pop();
         }
         self.cleaned = true;
     }
@@ -211,12 +220,17 @@ impl Drop for RequestCleanupGuard {
                 self.hc
                     .clear_label_nonblocking(&self.terminal, VEIL_REQUEST_LABEL, &self.req_id);
         }
-        // Synchronous and bounded (one `hc get`), so the restore lands before the process
-        // exits even when the MCP supervisor aborts the request.
-        if let Some(takeover) = self.status.take() {
-            takeover.restore_blocking(&self.hc);
-        } else if self.label_set {
-            StatusTakeover::heal_blocking(&self.hc, &self.terminal, &self.req_id);
+        // Synchronous and bounded (one `hc` call each), so the restore and the retirement land
+        // before the process exits even when the MCP supervisor aborts the request.
+        if !self.status_settled {
+            if let Some(takeover) = self.status.take() {
+                takeover.restore_blocking(&self.hc);
+            } else if self.label_set {
+                self.retire = StatusTakeover::heal_blocking(&self.hc, &self.terminal, &self.req_id);
+            }
+        }
+        for label in self.retire.drain(..) {
+            label.clear_blocking(&self.hc);
         }
     }
 }
