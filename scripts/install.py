@@ -181,11 +181,9 @@ def main(argv: list[str] | None = None) -> int:
     mod_files_installed: list[str] = []
     if install_ui:
         mod_src = root / "mods" / "herdr-veil"
-        for fname in ("main.js", "mod.json", "custom_skins.d.ts"):
+        for fname in ("main.js", "mod.json"):
             src_file = mod_src / fname
             if not src_file.is_file():
-                if fname == "custom_skins.d.ts":
-                    continue
                 raise SystemExit(f"Missing mod file: {src_file}")
             dst_file = mod_dest / fname
             if args.dry_run:

@@ -3,6 +3,9 @@
 // Export functions under `customSkins` keyed by layout name (e.g. "zen", "keep") or "*"
 // as a fallback override. Built-in defaults handle Herdr and `herdr-keep` automatically.
 //
+// Renderer signature:
+//   ({ c, sz, layoutKey, vm, slots, actions }) => GPUI element
+//
 // Safety contract:
 // - Never receives bridge Bearer tokens, loopback URLs, InputState instances, or secret values.
 // - Render masked inputs with `slots.input(idx)` and wire `actions.submit`, `actions.cancel`,
@@ -12,5 +15,4 @@
 // - Throwing or returning null falls back safely to the built-in renderer.
 // - After editing, validate with: `herdr-app check ~/.config/herdr-app/mods/herdr-veil`.
 
-/** @type {import("./custom_skins.d.ts").VeilSkinRegistry} */
 export const customSkins = {};

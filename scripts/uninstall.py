@@ -71,7 +71,7 @@ def main(argv: list[str] | None = None) -> int:
     mod_files = (
         [Path(p) for p in manifest.get("mod_files", [])]
         if manifest
-        else ([mod_dir / "main.js", mod_dir / "mod.json", mod_dir / "custom_skins.js", mod_dir / "custom_skins.d.ts"] if mod_dir else [])
+        else ([mod_dir / "main.js", mod_dir / "mod.json", mod_dir / "custom_skins.js"] if mod_dir else [])
     )
     service_installed = bool(manifest.get("service_installed")) if manifest else False
 

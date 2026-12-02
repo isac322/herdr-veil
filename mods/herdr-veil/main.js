@@ -1,6 +1,9 @@
 // ui/main.ts
 import { h_flex, Input, InputState, v_flex } from "gpui-base";
-import { div, View } from "gpui-kit";
+import {
+  div,
+  View
+} from "gpui-kit";
 import {
   checking,
   closeOverlay,
@@ -33,6 +36,12 @@ var SAMPLE = {
   token: "",
   deadline_ms: 0
 };
+function closeCurrentOverlay() {
+  const ov = props()?.overlay;
+  if (typeof ov === "string" && ov) {
+    closeOverlay(ov);
+  }
+}
 function isHexDark(hex) {
   const clean = String(hex || "").replace(/^#/, "");
   if (clean.length < 6)
@@ -54,24 +63,22 @@ function uiSizes() {
     control: Math.round((body - 0.5) * 10) / 10,
     sub: Math.max(10, Math.round((body - 1) * 10) / 10),
     meta: Math.max(9.5, Math.round((body - 2) * 10) / 10),
-    codeFamily: hs?.font_family || null
+    codeFamily: typeof hs?.font_family === "string" && hs.font_family ? hs.font_family : null
   };
 }
 function normalizeKey(ev) {
-  const ks = ev?.keystroke ?? ev ?? {};
-  const mods = ks.modifiers ?? ev?.modifiers ?? {};
-  const key = String(ks.key ?? ev?.key ?? "").toLowerCase();
-  const control = Boolean(mods.control || mods.ctrl);
-  const alt = Boolean(mods.alt || mods.option);
-  const platform = Boolean(mods.platform || mods.cmd || mods.command || mods.meta || mods.super);
-  const shift = Boolean(mods.shift);
-  const fn = Boolean(mods.function);
+  const mods = ev.modifiers;
+  const key = String(ev.key || "").toLowerCase();
+  const unmodified = !mods.control && !mods.alt && !mods.platform && !mods.function;
   return {
     key,
-    shift,
-    unmodified: !control && !alt && !platform && !fn,
-    noPrimaryMods: !control && !alt && !platform && !fn
+    shift: Boolean(mods.shift),
+    unmodified,
+    noPrimaryMods: unmodified
   };
+}
+function asLayoutNode(val) {
+  return val && typeof val === "object" ? val : null;
 }
 function hasKeepLayoutNode(node) {
   if (!node || typeof node !== "object")
@@ -94,7 +101,7 @@ function hasKeepLayoutNode(node) {
 function isKeepLayoutActive() {
   try {
     if (typeof layout === "function") {
-      const tree = layout();
+      const tree = asLayoutNode(layout());
       if (hasKeepLayoutNode(tree?.root ?? tree))
         return true;
     }
@@ -135,7 +142,7 @@ function detectActiveLayoutKeys(isKeep) {
   let tree = null;
   try {
     if (typeof layout === "function") {
-      tree = layout();
+      tree = asLayoutNode(layout());
       const root = tree?.root ?? tree;
       pushKey(tree?.name);
       if (root?.id && root.id !== "root")
@@ -164,25 +171,28 @@ function resolveCustomSkin(keys) {
   }
   return null;
 }
+function asHexColor(raw, fallback) {
+  return typeof raw === "string" && raw.startsWith("#") ? raw : fallback;
+}
 function palette() {
   const tTok = (typeof theme === "function" ? theme() : null) ?? {};
   const hs = typeof hostSettings === "function" ? hostSettings() : null;
   const isDark = typeof hs?.dark === "boolean" ? hs.dark : isHexDark(tTok.background || tTok.popover || "#09090b");
-  const canvas = tTok.canvas || tTok.background || (isDark ? "#08090b" : "#ffffff");
-  const chrome = tTok.chrome || (isDark ? "#0e1016" : "#f2f4f8");
-  const popover = tTok.popover || (isDark ? "#141821" : "#ffffff");
-  const raised = tTok.raised || (isDark ? "#1a202d" : "#e6eaf1");
-  const hover = tTok.hover || (isDark ? "#212838" : "#dde3ed");
-  const border = tTok.border || (isDark ? "#1c212c" : "#dde2ec");
-  const fg = tTok.foreground || (isDark ? "#f3f4f6" : "#111827");
-  const muted = tTok.muted || (isDark ? "#9ca3af" : "#4b5563");
-  const dim = tTok.dim || (isDark ? "#8b95a7" : "#525965");
-  const accent = tTok.accent || (isDark ? "#2563eb" : "#1d4ed8");
-  const accentText = tTok.accent_text || (isDark ? "#60a5fa" : "#1d4ed8");
-  const solid = tTok.solid || fg;
-  const solidFg = tTok.solid_foreground || (isDark ? "#08090b" : "#ffffff");
-  const blocked = tTok.blocked || (isDark ? "#f59e0b" : "#b45309");
-  const danger = tTok.ansi1 || (isDark ? "#f87171" : "#b91c1c");
+  const canvas = asHexColor(tTok.canvas ?? tTok.background, isDark ? "#08090b" : "#ffffff");
+  const chrome = asHexColor(tTok.chrome, isDark ? "#0e1016" : "#f2f4f8");
+  const popover = asHexColor(tTok.popover, isDark ? "#141821" : "#ffffff");
+  const raised = asHexColor(tTok.raised, isDark ? "#1a202d" : "#e6eaf1");
+  const hover = asHexColor(tTok.hover, isDark ? "#212838" : "#dde3ed");
+  const border = asHexColor(tTok.border, isDark ? "#1c212c" : "#dde2ec");
+  const fg = asHexColor(tTok.foreground, isDark ? "#f3f4f6" : "#111827");
+  const muted = asHexColor(tTok.muted, isDark ? "#9ca3af" : "#4b5563");
+  const dim = asHexColor(tTok.dim, isDark ? "#8b95a7" : "#525965");
+  const accent = asHexColor(tTok.accent, isDark ? "#2563eb" : "#1d4ed8");
+  const accentText = asHexColor(tTok.accent_text, isDark ? "#60a5fa" : "#1d4ed8");
+  const solid = asHexColor(tTok.solid, fg);
+  const solidFg = asHexColor(tTok.solid_foreground, isDark ? "#08090b" : "#ffffff");
+  const blocked = asHexColor(tTok.blocked, isDark ? "#f59e0b" : "#b45309");
+  const danger = asHexColor(tTok.ansi1, isDark ? "#f87171" : "#b91c1c");
   return {
     isDark,
     canvas,
@@ -190,8 +200,8 @@ function palette() {
     popover,
     raised,
     hover,
-    input: tTok.input || raised,
-    codeBg: tTok.canvas || tTok.background || (isDark ? "#08090b" : "#f6f8fb"),
+    input: asHexColor(tTok.input, raised),
+    codeBg: asHexColor(tTok.canvas ?? tTok.background, isDark ? "#08090b" : "#f6f8fb"),
     border,
     borderStrong: isDark ? "#2d3548" : "#c5cddc",
     floatEdge: isDark ? "#ffffff18" : "#0f172a1c",
@@ -266,8 +276,8 @@ function buildActionButton(c, sz, {
     el = el.border_1().border_color(c.borderStrong);
   }
   if (!disabled) {
-    el = el.cursor_pointer().hover((sh) => variant === "secondary" ? sh.bg(hovBg) : sh.opacity(0.9)).on_mouse_down("left", (_ev, cx) => cx?.stop_propagation?.()).on_click((ev, cx) => {
-      cx?.stop_propagation?.();
+    el = el.cursor_pointer().hover((sh) => variant === "secondary" ? sh.bg(hovBg) : sh.opacity(0.9)).on_mouse_down("left", (_ev, cx) => cx.stop_propagation()).on_click((ev, cx) => {
+      cx.stop_propagation();
       onClick(ev, cx);
     });
   } else {
@@ -277,7 +287,12 @@ function buildActionButton(c, sz, {
   txt = variant === "secondary" ? txt.font_medium() : txt.font_semibold();
   return el.child(txt);
 }
-function buildFloatingCard(c, { id, width, isKeep, child }) {
+function buildFloatingCard(c, {
+  id,
+  width,
+  isKeep,
+  child
+}) {
   let inner = v_flex().relative().w_full().bg(c.popover).rounded(8).overflow_hidden().child(child);
   if (isKeep) {
     inner = inner.child(div().absolute().top(0).left(0).right(0).h(1).bg(c.rimTop));
@@ -285,7 +300,7 @@ function buildFloatingCard(c, { id, width, isKeep, child }) {
   const edgeCol = isKeep ? c.floatEdge : c.border;
   const layer3 = div().w_full().rounded(8).shadow_lg().border_1().border_color(edgeCol).child(inner);
   const layer2 = div().w_full().rounded(8).shadow_xl().child(layer3);
-  return div().id(id).relative().w(width).max_w("94%").rounded(8).shadow_2xl().on_mouse_down("left", (_e, cx) => cx?.stop_propagation?.()).child(layer2);
+  return div().id(id).relative().w(width).max_w("94%").rounded(8).shadow_2xl().on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(layer2);
 }
 
 class HerdrVeilDialog extends View {
@@ -335,13 +350,13 @@ class HerdrVeilDialog extends View {
       if (!req || !Array.isArray(req.fields) || req.fields.length === 0 || req.deadline_ms && req.deadline_ms <= Date.now()) {
         this.state = "empty";
         this.finished = true;
-        c.notify?.();
-        this.scheduleAfter(c, 2500, () => closeOverlay(props()?.overlay));
+        c.notify();
+        this.scheduleAfter(c, 2500, () => closeCurrentOverlay());
         return;
       }
       this.loadRequest(req);
       this.updateRemainingSecs();
-      c.notify?.();
+      c.notify();
       setBadge("1");
       this.scheduleAfter(c, 80, () => {
         if (!this._closed)
@@ -378,7 +393,7 @@ class HerdrVeilDialog extends View {
         this.cancel("timeout", c2);
         return;
       }
-      c2.notify?.();
+      c2.notify();
       this.scheduleCountdownTick(c2);
     });
   }
@@ -401,7 +416,7 @@ class HerdrVeilDialog extends View {
       state.on("focus", (_ev, c) => {
         if (this.focusedIdx !== idx) {
           this.focusedIdx = idx;
-          c?.notify?.();
+          c.notify();
         }
       });
       state.on("submit", (_ev, c) => {
@@ -414,7 +429,7 @@ class HerdrVeilDialog extends View {
       state.on("change", (_ev, c) => {
         if (this.error) {
           this.error = "";
-          c.notify?.();
+          c.notify();
         }
       });
       return state;
@@ -428,7 +443,7 @@ class HerdrVeilDialog extends View {
     const bounded = (idx % this.inputs.length + this.inputs.length) % this.inputs.length;
     this.focusedIdx = bounded;
     this.inputs[bounded]?.focus();
-    cx?.notify?.();
+    cx?.notify();
   }
   toggleMask(idx, cx) {
     const input = this.inputs[idx];
@@ -436,7 +451,7 @@ class HerdrVeilDialog extends View {
       return;
     this.revealed[idx] = !this.revealed[idx];
     input.set_masked(!this.revealed[idx]);
-    cx?.notify?.();
+    cx?.notify();
   }
   clearInputs() {
     for (const s of this.inputs) {
@@ -475,9 +490,9 @@ class HerdrVeilDialog extends View {
       payload[field.name] = val;
     }
     this.state = "submitting";
-    cx?.notify?.();
+    cx?.notify();
     const targetReq = this.req;
-    cx?.spawn?.(async (c) => {
+    cx?.spawn(async (c) => {
       try {
         const res = await fetch(`${targetReq.bridge_url}/submit`, {
           method: "POST",
@@ -497,26 +512,26 @@ class HerdrVeilDialog extends View {
           body: "Delivered in memory only; never saved or shown to the model.",
           level: "success"
         });
-        closeOverlay(props()?.overlay);
+        closeCurrentOverlay();
       } catch (err) {
         if (this._closed)
           return;
         this.state = "form";
         this.error = `Delivery failed: ${String(err)}`;
-        c.notify?.();
+        c.notify();
       }
     });
   }
   cancel(reason = CANCEL_REASON, _cx) {
     if (this.finished || !this.req) {
-      closeOverlay(props()?.overlay);
+      closeCurrentOverlay();
       return;
     }
     this.finished = true;
     this.clearInputs();
     setBadge(null);
     this.postCancelBeacon(reason);
-    closeOverlay(props()?.overlay);
+    closeCurrentOverlay();
   }
   close(_cx) {
     this._closed = true;
@@ -545,14 +560,14 @@ class HerdrVeilDialog extends View {
   handleKeyDown(ev, cx) {
     const nk = normalizeKey(ev);
     if (nk.key === "escape" && nk.unmodified) {
-      cx?.stop_propagation?.();
+      cx?.stop_propagation();
       this.cancel(CANCEL_REASON, cx);
     } else if (nk.key === "tab" && nk.noPrimaryMods && this.inputs.length > 0) {
-      cx?.stop_propagation?.();
+      cx?.stop_propagation();
       const delta = nk.shift ? -1 : 1;
       this.focusField(this.focusedIdx + delta, cx);
     } else if (nk.key === "enter" && nk.unmodified && this.state === "form") {
-      cx?.stop_propagation?.();
+      cx?.stop_propagation();
       if (this.focusedIdx + 1 < this.inputs.length) {
         this.focusField(this.focusedIdx + 1, cx);
       } else {
@@ -574,8 +589,8 @@ class HerdrVeilDialog extends View {
       right = right.child(isKeep ? h_flex().h_full().items_center().pr(8).child(pill) : pill);
     }
     if (isKeep) {
-      right = right.child(div().id("veil-close").flex_none().w(36).h_full().bg(c.raised).flex().items_center().justify_center().cursor_pointer().hover((sh) => sh.bg(c.hover)).on_mouse_down("left", (_e, cx) => cx?.stop_propagation?.()).on_click((_e, cx) => {
-        cx?.stop_propagation?.();
+      right = right.child(div().id("veil-close").flex_none().w(36).h_full().bg(c.raised).flex().items_center().justify_center().cursor_pointer().hover((sh) => sh.bg(c.hover)).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_e, cx) => {
+        cx.stop_propagation();
         this.cancel(CANCEL_REASON, cx);
       }).child(div().text_size(sz.title).font_medium().text_color(c.muted).child("×")));
     }
@@ -605,13 +620,13 @@ class HerdrVeilDialog extends View {
         const focused = this.focusedIdx === idx;
         let rowWrap = h_flex().w_full().bg(c.input).rounded(isKeep ? 0 : 6).overflow_hidden().border_1().border_color(focused ? c.accent : isKeep ? "#00000000" : c.borderStrong);
         if (isKeep) {
-          rowWrap = rowWrap.h(34).pl(10).pr(0).gap(0).items_stretch().child(h_flex().flex_1().min_w(0).items_center().child(Input.new(inputState).flex_1().min_w(0))).child(div().id(`veil-toggle-${idx}`).flex_none().h_full().px(10).bg(c.raised).flex().items_center().justify_center().cursor_pointer().hover((sh) => sh.bg(c.hover)).on_mouse_down("left", (_e, cx) => cx?.stop_propagation?.()).on_click((_ev, c2) => {
-            c2?.stop_propagation?.();
+          rowWrap = rowWrap.h(34).pl(10).pr(0).gap(0).items_stretch().child(h_flex().flex_1().min_w(0).items_center().child(Input.new(inputState).flex_1().min_w(0))).child(div().id(`veil-toggle-${idx}`).flex_none().h_full().px(10).bg(c.raised).flex().items_center().justify_center().cursor_pointer().hover((sh) => sh.bg(c.hover)).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_ev, c2) => {
+            c2.stop_propagation();
             this.toggleMask(idx, c2);
           }).child(div().text_size(sz.meta).font_medium().text_color(c.muted).child(this.revealed[idx] ? "Hide" : "Show")));
         } else {
-          rowWrap = rowWrap.pl(10).pr(6).py(4).gap(6).items_center().child(Input.new(inputState).flex_1().min_w(0)).child(div().id(`veil-toggle-${idx}`).flex_none().px(8).py(3).rounded(4).bg(c.raised).border_1().border_color(c.borderStrong).cursor_pointer().hover((sh) => sh.bg(c.hover)).on_mouse_down("left", (_e, cx) => cx?.stop_propagation?.()).on_click((_ev, c2) => {
-            c2?.stop_propagation?.();
+          rowWrap = rowWrap.pl(10).pr(6).py(4).gap(6).items_center().child(Input.new(inputState).flex_1().min_w(0)).child(div().id(`veil-toggle-${idx}`).flex_none().px(8).py(3).rounded(4).bg(c.raised).border_1().border_color(c.borderStrong).cursor_pointer().hover((sh) => sh.bg(c.hover)).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_ev, c2) => {
+            c2.stop_propagation();
             this.toggleMask(idx, c2);
           }).child(div().text_size(sz.meta).font_medium().text_color(c.fg).child(this.revealed[idx] ? "Hide" : "Show")));
         }
@@ -637,7 +652,7 @@ class HerdrVeilDialog extends View {
         variant: "secondary",
         flush: isKeep,
         minW: isKeep ? 78 : null,
-        onClick: () => closeOverlay(props()?.overlay)
+        onClick: () => closeCurrentOverlay()
       }));
       return foot.child(leftNote).child(rightActions);
     }
@@ -664,11 +679,14 @@ class HerdrVeilDialog extends View {
     return foot.child(leftNote).child(rightActions);
   }
   wrapFrame(c, content, customBackdrop = false) {
-    const frame = div().id("herdr-veil-frame").relative().size_full().flex().items_center().justify_center().track_focus(this.handle).on_key_down((ev, c2) => this.handleKeyDown(ev, c2));
+    let frame = div().id("herdr-veil-frame").relative().size_full().flex().items_center().justify_center().on_key_down((ev, c2) => this.handleKeyDown(ev, c2));
+    if (this.handle) {
+      frame = frame.track_focus(this.handle);
+    }
     if (customBackdrop) {
       return frame.child(content);
     }
-    return frame.p(24).child(div().id("herdr-veil-scrim").absolute().inset_0().bg(c.scrim).on_mouse_down("left", (_e, cx) => cx?.stop_propagation?.())).child(content);
+    return frame.p(24).child(div().id("herdr-veil-scrim").absolute().inset_0().bg(c.scrim).on_mouse_down("left", (_e, cx) => cx.stop_propagation())).child(content);
   }
   buildSafeViewModel(req, origin, opts) {
     return {
@@ -721,13 +739,13 @@ class HerdrVeilDialog extends View {
         },
         backdrop: (child, opts = {}) => {
           usedCustomBackdrop = true;
-          return div().id("herdr-veil-custom-backdrop").relative().size_full().bg(opts.bg ?? c.scrim).on_mouse_down("left", (_e, cx) => cx?.stop_propagation?.()).child(child);
+          return div().id("herdr-veil-custom-backdrop").relative().size_full().bg(opts.bg ?? c.scrim).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(child);
         }
       },
       actions: {
         submit: (_ev, cx) => this.submit(cx),
         cancel: (_ev, cx) => this.cancel(CANCEL_REASON, cx),
-        close: (_ev, cx) => closeOverlay(props()?.overlay, cx),
+        close: () => closeCurrentOverlay(),
         toggleMask: (idx, cx) => this.toggleMask(idx, cx)
       }
     };

@@ -9,13 +9,14 @@
     "skipLibCheck": true,
     "allowImportingTsExtensions": true,
     "isolatedModules": true,
-    "noUncheckedIndexedAccess": true
+    "noUncheckedIndexedAccess": true,
+    "paths": {
+      "herdr": ["./node_modules/herdr-app-scripts/api/released/herdr.d.ts"]
+    }
   },
   "include": [
     "ui/**/*.ts",
-    "ui/**/*.d.ts",
     "tests/**/*.ts",
-    "mods/herdr-veil/custom_skins.d.ts",
-    "mods/herdr-veil/main.d.ts"
+    "node_modules/herdr-app-scripts/api/released/gpui-kit.d.ts"
   ]
 }

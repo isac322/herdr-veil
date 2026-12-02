@@ -1,6 +1,6 @@
 import { describe, expect, mock, test } from "bun:test";
-import type { VeilSkinContext } from "../mods/herdr-veil/custom_skins.d.ts";
-import type { GpuiElement, HerdrCx, HerdrLayoutNode } from "../ui/types.ts";
+import type { AsyncContext, KeyEvent, NativeElement } from "gpui-kit";
+import type { HerdrLayoutNode, VeilSkinContext } from "../ui/types.ts";
 
 interface RecordedNode extends Record<string, unknown> {
   __kind: string;
@@ -34,7 +34,7 @@ const env = {
   settingsObj: { dark: true, ui_font_size: 13, font_family: "JetBrains Mono" },
   overlayCloses: 0,
   badges: [] as (string | null)[],
-  notices: [] as { title: string; body: string; level?: string }[],
+  notices: [] as { title: string; body?: string; level?: string }[],
   handoffRaw: null as string | null,
   stats: {
     inputCreated: 0,
@@ -43,10 +43,10 @@ const env = {
     focusReleased: 0,
     timersScheduled: 0,
   },
-  pendingTimers: [] as { ms: number; cb: (cx?: HerdrCx) => void }[],
+  pendingTimers: [] as { ms: number; cb: (cx: AsyncContext) => void }[],
 };
 
-function makeRecorder(kind: string, extra: Record<string, unknown> = {}): GpuiElement {
+function makeRecorder(kind: string, extra: Record<string, unknown> = {}): NativeElement {
   const ops: [string, unknown[]][] = [];
   const children: unknown[] = [];
   const base: RecordedNode = { __kind: kind, __ops: ops, __children: children, ...extra };
@@ -59,7 +59,9 @@ function makeRecorder(kind: string, extra: Record<string, unknown> = {}): GpuiEl
         if (prop === "child" && args[0] != null) children.push(args[0]);
         if (prop === "children" && Array.isArray(args[0])) children.push(...args[0]);
         if (prop === "when" && args[0] && typeof args[1] === "function") {
-          const res = (args[1] as (el: GpuiElement) => GpuiElement)(node as unknown as GpuiElement);
+          const res = (args[1] as (el: NativeElement) => NativeElement)(
+            node as unknown as NativeElement,
+          );
           if (!res) throw new Error("when(...) must return the element");
           return res;
         }
@@ -67,7 +69,7 @@ function makeRecorder(kind: string, extra: Record<string, unknown> = {}): GpuiEl
       };
     },
   });
-  return node as unknown as GpuiElement;
+  return node as unknown as NativeElement;
 }
 
 class MockView {}
@@ -78,7 +80,7 @@ class MockInputState {
   masked = false;
   focused = false;
   released = false;
-  handlers: Record<string, (ev: unknown, cx: HerdrCx) => void> = {};
+  handlers: Record<string, (ev: unknown, cx: AsyncContext) => void> = {};
 
   static new(opts: { placeholder?: string }) {
     env.stats.inputCreated += 1;
@@ -100,7 +102,7 @@ class MockInputState {
     this.focused = true;
     this.handlers.focus?.({}, makeCx());
   }
-  on(evt: string, fn: (ev: unknown, cx: HerdrCx) => void) {
+  on(evt: string, fn: (ev: unknown, cx: AsyncContext) => void) {
     this.handlers[evt] = fn;
   }
   release() {
@@ -111,7 +113,7 @@ class MockInputState {
   }
 }
 
-function makeCx(): HerdrCx {
+function makeCx(): AsyncContext {
   return {
     notify() {},
     stop_propagation() {},
@@ -128,15 +130,23 @@ function makeCx(): HerdrCx {
         },
       };
     },
-    spawn(fn) {
+    spawn(fn: (cx: AsyncContext) => unknown) {
       void Promise.resolve().then(() => fn(makeCx()));
     },
     timer: {
-      after(ms, cb) {
+      after(ms: number, cb: (cx: AsyncContext) => void) {
         env.stats.timersScheduled += 1;
         env.pendingTimers.push({ ms, cb });
       },
     },
+  } as unknown as AsyncContext;
+}
+
+function makeKeyEvent(key: string): KeyEvent {
+  return {
+    key,
+    keystroke: key.toLowerCase(),
+    modifiers: { shift: false, control: false, alt: false, platform: false, function: false },
   };
 }
 
@@ -165,15 +175,15 @@ mock.module("herdr", () => ({
   setBadge: (v: string | null) => {
     env.badges.push(v);
   },
-  notify: (n: { title: string; body: string; level?: string }) => {
+  notify: (n: { title: string; body?: string; level?: string }) => {
     env.notices.push(n);
   },
   readTextFile: async () => env.handoffRaw,
   home: () => "/tmp/mock-home",
 }));
 
-const { default: HerdrVeilDialog } = await import("../mods/herdr-veil/main.js");
-const { customSkins } = await import("../mods/herdr-veil/custom_skins.js");
+const { default: HerdrVeilDialog } = await import("../ui/main.ts");
+const { customSkins } = await import("../ui/custom_skins.ts");
 
 function findNodes(
   root: unknown,
@@ -219,7 +229,7 @@ function findById(root: unknown, id: string): RecordedNode | null {
 }
 
 describe("herdr-veil dialog mod", () => {
-  test("manifest uses frameless modal 1x1 overlay", async () => {
+  test("manifest and compiled QuickJS bundle preserve expected contracts", async () => {
     const modManifest = await Bun.file(
       new URL("../mods/herdr-veil/mod.json", import.meta.url),
     ).json();
@@ -234,13 +244,19 @@ describe("herdr-veil dialog mod", () => {
         height: 1,
       },
     });
+
+    const compiled = await Bun.file(new URL("../mods/herdr-veil/main.js", import.meta.url)).text();
+    expect(compiled).toContain('from "gpui-kit"');
+    expect(compiled).toContain('from "gpui-base"');
+    expect(compiled).toContain('from "herdr"');
+    expect(compiled).toContain('from "./custom_skins.js"');
   });
 
   test("switches cleanly between keep full-bleed preset and default rounded layout", () => {
     env.checkingMode = true;
     env.layoutTree = { toast: "keep-toast" };
     const dlgKeep = new HerdrVeilDialog();
-    dlgKeep.init({}, makeCx());
+    dlgKeep.init(undefined, makeCx());
     const keepTree = dlgKeep.render(makeCx());
     const keepClose = findById(keepTree, "veil-close");
     const keepCancel = findById(keepTree, "veil-cancel");
@@ -258,7 +274,7 @@ describe("herdr-veil dialog mod", () => {
 
     env.layoutTree = { children: [{ id: "main", content: { tab: "active" } }] };
     const dlgDefault = new HerdrVeilDialog();
-    dlgDefault.init({}, makeCx());
+    dlgDefault.init(undefined, makeCx());
     const defTree = dlgDefault.render(makeCx());
     expect(findById(defTree, "veil-close")).toBeNull();
     const defCancel = findById(defTree, "veil-cancel");
@@ -300,7 +316,7 @@ describe("herdr-veil dialog mod", () => {
       });
 
       const dlg = new HerdrVeilDialog();
-      dlg.init({}, makeCx());
+      dlg.init(undefined, makeCx());
       await new Promise((r) => setTimeout(r, 20));
 
       const text30 = collectText(dlg.render(makeCx())).join(" | ");
@@ -338,9 +354,9 @@ describe("herdr-veil dialog mod", () => {
       });
 
       const dlgCancel = new HerdrVeilDialog();
-      dlgCancel.init({}, makeCx());
+      dlgCancel.init(undefined, makeCx());
       await new Promise((r) => setTimeout(r, 20));
-      dlgCancel.handleKeyDown({ key: "Escape", modifiers: {} }, makeCx());
+      dlgCancel.handleKeyDown(makeKeyEvent("Escape"), makeCx());
       await new Promise((r) => setTimeout(r, 10));
       const cancelPost = fetchCalls.find((c) => c.url.endsWith("/cancel"));
       expect(cancelPost).toBeDefined();
@@ -385,7 +401,7 @@ describe("herdr-veil dialog mod", () => {
       });
 
       const dlg = new HerdrVeilDialog();
-      dlg.init({}, makeCx());
+      dlg.init(undefined, makeCx());
       await new Promise((r) => setTimeout(r, 20));
       const customTree = dlg.render(makeCx());
       expect(findById(customTree, "zen-custom-card")).not.toBeNull();

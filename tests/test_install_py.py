@@ -84,7 +84,6 @@ class InstallerTests(unittest.TestCase):
         self.assertTrue((mod_dir / "main.js").is_file())
         self.assertTrue((mod_dir / "mod.json").is_file())
         self.assertTrue((mod_dir / "custom_skins.js").is_file())
-        self.assertTrue((mod_dir / "custom_skins.d.ts").is_file())
         self.assertTrue(manifest_path.is_file())
 
         # Re-installing must preserve user-customized custom_skins.js while updating main.js.

@@ -2,7 +2,15 @@
 // Submits masked inputs strictly over local loopback HTTP to herdr-veil watch.
 
 import { h_flex, Input, InputState, v_flex } from "gpui-base";
-import { div, View } from "gpui-kit";
+import {
+  type AsyncContext,
+  type Context,
+  div,
+  type FocusHandle,
+  type KeyEvent,
+  type NativeElement,
+  View,
+} from "gpui-kit";
 import {
   checking,
   closeOverlay,
@@ -16,20 +24,15 @@ import {
   shared,
   theme,
 } from "herdr";
+import { customSkins } from "./custom_skins.js";
 import type {
+  HerdrLayoutNode,
+  VeilColor,
   VeilPalette,
   VeilSkinContext,
   VeilSkinRenderer,
   VeilUiSizes,
   VeilViewModel,
-} from "../mods/herdr-veil/custom_skins.d.ts";
-import { customSkins } from "./custom_skins.js";
-import type {
-  GpuiElement,
-  HerdrCx,
-  HerdrFocusHandle,
-  HerdrKeyEvent,
-  HerdrLayoutNode,
 } from "./types.ts";
 
 const HANDOFF_REL = "/.local/state/herdr-veil/ui-request.json";
@@ -84,6 +87,13 @@ const SAMPLE: UiHandoffDescriptor = {
   deadline_ms: 0,
 };
 
+function closeCurrentOverlay(): void {
+  const ov = (props() as { overlay?: unknown } | null)?.overlay;
+  if (typeof ov === "string" && ov) {
+    closeOverlay(ov);
+  }
+}
+
 function isHexDark(hex: string): boolean {
   const clean = String(hex || "").replace(/^#/, "");
   if (clean.length < 6) return true;
@@ -104,25 +114,24 @@ function uiSizes(): VeilUiSizes {
     control: Math.round((body - 0.5) * 10) / 10,
     sub: Math.max(10, Math.round((body - 1) * 10) / 10),
     meta: Math.max(9.5, Math.round((body - 2) * 10) / 10),
-    codeFamily: hs?.font_family || null,
+    codeFamily: typeof hs?.font_family === "string" && hs.font_family ? hs.font_family : null,
   };
 }
 
-function normalizeKey(ev: HerdrKeyEvent | null | undefined) {
-  const ks = ev?.keystroke ?? ev ?? {};
-  const mods = ks.modifiers ?? ev?.modifiers ?? {};
-  const key = String(ks.key ?? ev?.key ?? "").toLowerCase();
-  const control = Boolean(mods.control || mods.ctrl);
-  const alt = Boolean(mods.alt || mods.option);
-  const platform = Boolean(mods.platform || mods.cmd || mods.command || mods.meta || mods.super);
-  const shift = Boolean(mods.shift);
-  const fn = Boolean(mods.function);
+function normalizeKey(ev: KeyEvent) {
+  const mods = ev.modifiers;
+  const key = String(ev.key || "").toLowerCase();
+  const unmodified = !mods.control && !mods.alt && !mods.platform && !mods.function;
   return {
     key,
-    shift,
-    unmodified: !control && !alt && !platform && !fn,
-    noPrimaryMods: !control && !alt && !platform && !fn,
+    shift: Boolean(mods.shift),
+    unmodified,
+    noPrimaryMods: unmodified,
   };
+}
+
+function asLayoutNode(val: unknown): HerdrLayoutNode | null {
+  return val && typeof val === "object" ? (val as HerdrLayoutNode) : null;
 }
 
 function hasKeepLayoutNode(node: HerdrLayoutNode | null | undefined): boolean {
@@ -142,7 +151,7 @@ function hasKeepLayoutNode(node: HerdrLayoutNode | null | undefined): boolean {
 function isKeepLayoutActive(): boolean {
   try {
     if (typeof layout === "function") {
-      const tree = layout();
+      const tree = asLayoutNode(layout());
       if (hasKeepLayoutNode(tree?.root ?? tree)) return true;
     }
   } catch {}
@@ -181,7 +190,7 @@ function detectActiveLayoutKeys(isKeep: boolean): string[] {
   let tree: HerdrLayoutNode | null = null;
   try {
     if (typeof layout === "function") {
-      tree = layout();
+      tree = asLayoutNode(layout());
       const root = tree?.root ?? tree;
       pushKey(tree?.name);
       if (root?.id && root.id !== "root") pushKey(root.id);
@@ -211,6 +220,10 @@ function resolveCustomSkin(keys: string[]): { key: string; render: VeilSkinRende
   return null;
 }
 
+function asHexColor(raw: unknown, fallback: VeilColor): VeilColor {
+  return typeof raw === "string" && raw.startsWith("#") ? (raw as VeilColor) : fallback;
+}
+
 function palette(): VeilPalette {
   const tTok = (typeof theme === "function" ? theme() : null) ?? {};
   const hs = typeof hostSettings === "function" ? hostSettings() : null;
@@ -219,21 +232,21 @@ function palette(): VeilPalette {
       ? hs.dark
       : isHexDark(tTok.background || tTok.popover || "#09090b");
 
-  const canvas = tTok.canvas || tTok.background || (isDark ? "#08090b" : "#ffffff");
-  const chrome = tTok.chrome || (isDark ? "#0e1016" : "#f2f4f8");
-  const popover = tTok.popover || (isDark ? "#141821" : "#ffffff");
-  const raised = tTok.raised || (isDark ? "#1a202d" : "#e6eaf1");
-  const hover = tTok.hover || (isDark ? "#212838" : "#dde3ed");
-  const border = tTok.border || (isDark ? "#1c212c" : "#dde2ec");
-  const fg = tTok.foreground || (isDark ? "#f3f4f6" : "#111827");
-  const muted = tTok.muted || (isDark ? "#9ca3af" : "#4b5563");
-  const dim = tTok.dim || (isDark ? "#8b95a7" : "#525965");
-  const accent = tTok.accent || (isDark ? "#2563eb" : "#1d4ed8");
-  const accentText = tTok.accent_text || (isDark ? "#60a5fa" : "#1d4ed8");
-  const solid = tTok.solid || fg;
-  const solidFg = tTok.solid_foreground || (isDark ? "#08090b" : "#ffffff");
-  const blocked = tTok.blocked || (isDark ? "#f59e0b" : "#b45309");
-  const danger = tTok.ansi1 || (isDark ? "#f87171" : "#b91c1c");
+  const canvas = asHexColor(tTok.canvas ?? tTok.background, isDark ? "#08090b" : "#ffffff");
+  const chrome = asHexColor(tTok.chrome, isDark ? "#0e1016" : "#f2f4f8");
+  const popover = asHexColor(tTok.popover, isDark ? "#141821" : "#ffffff");
+  const raised = asHexColor(tTok.raised, isDark ? "#1a202d" : "#e6eaf1");
+  const hover = asHexColor(tTok.hover, isDark ? "#212838" : "#dde3ed");
+  const border = asHexColor(tTok.border, isDark ? "#1c212c" : "#dde2ec");
+  const fg = asHexColor(tTok.foreground, isDark ? "#f3f4f6" : "#111827");
+  const muted = asHexColor(tTok.muted, isDark ? "#9ca3af" : "#4b5563");
+  const dim = asHexColor(tTok.dim, isDark ? "#8b95a7" : "#525965");
+  const accent = asHexColor(tTok.accent, isDark ? "#2563eb" : "#1d4ed8");
+  const accentText = asHexColor(tTok.accent_text, isDark ? "#60a5fa" : "#1d4ed8");
+  const solid = asHexColor(tTok.solid, fg);
+  const solidFg = asHexColor(tTok.solid_foreground, isDark ? "#08090b" : "#ffffff");
+  const blocked = asHexColor(tTok.blocked, isDark ? "#f59e0b" : "#b45309");
+  const danger = asHexColor(tTok.ansi1, isDark ? "#f87171" : "#b91c1c");
 
   return {
     isDark,
@@ -242,8 +255,8 @@ function palette(): VeilPalette {
     popover,
     raised,
     hover,
-    input: tTok.input || raised,
-    codeBg: tTok.canvas || tTok.background || (isDark ? "#08090b" : "#f6f8fb"),
+    input: asHexColor(tTok.input, raised),
+    codeBg: asHexColor(tTok.canvas ?? tTok.background, isDark ? "#08090b" : "#f6f8fb"),
     border,
     borderStrong: isDark ? "#2d3548" : "#c5cddc",
     floatEdge: isDark ? "#ffffff18" : "#0f172a1c",
@@ -298,7 +311,7 @@ interface ActionButtonOpts {
   flush?: boolean;
   minW?: number | null;
   disabled?: boolean;
-  onClick: (ev: unknown, cx?: HerdrCx) => void;
+  onClick: (ev: unknown, cx?: Context) => void;
 }
 
 function buildActionButton(
@@ -313,7 +326,7 @@ function buildActionButton(
     disabled = false,
     onClick,
   }: ActionButtonOpts,
-): GpuiElement {
+): NativeElement {
   let bg = c.raised;
   let fg = c.fg;
   const hovBg = c.hover;
@@ -351,9 +364,9 @@ function buildActionButton(
     el = el
       .cursor_pointer()
       .hover((sh) => (variant === "secondary" ? sh.bg(hovBg) : sh.opacity(0.9)))
-      .on_mouse_down("left", (_ev, cx) => cx?.stop_propagation?.())
+      .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
       .on_click((ev, cx) => {
-        cx?.stop_propagation?.();
+        cx.stop_propagation();
         onClick(ev, cx);
       });
   } else {
@@ -367,8 +380,13 @@ function buildActionButton(
 
 function buildFloatingCard(
   c: VeilPalette,
-  { id, width, isKeep, child }: { id: string; width: number; isKeep: boolean; child: GpuiElement },
-): GpuiElement {
+  {
+    id,
+    width,
+    isKeep,
+    child,
+  }: { id: string; width: number; isKeep: boolean; child: NativeElement },
+): NativeElement {
   let inner = v_flex().relative().w_full().bg(c.popover).rounded(8).overflow_hidden().child(child);
 
   if (isKeep) {
@@ -392,7 +410,7 @@ function buildFloatingCard(
     .max_w("94%")
     .rounded(8)
     .shadow_2xl()
-    .on_mouse_down("left", (_e, cx) => cx?.stop_propagation?.())
+    .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
     .child(layer2);
 }
 
@@ -408,9 +426,9 @@ export default class HerdrVeilDialog extends View {
   private _closed = false;
   private _timerGen = 0;
   private _activeTimers: ActiveTimerToken[] = [];
-  handle: HerdrFocusHandle | null = null;
+  handle: FocusHandle | null = null;
 
-  override init(_props: unknown, cx: HerdrCx): void {
+  override init(_props: unknown, cx: AsyncContext): void {
     this.state = "loading";
     this.req = null;
     this.inputs = [];
@@ -450,14 +468,14 @@ export default class HerdrVeilDialog extends View {
       ) {
         this.state = "empty";
         this.finished = true;
-        c.notify?.();
-        this.scheduleAfter(c, 2500, () => closeOverlay(props()?.overlay));
+        c.notify();
+        this.scheduleAfter(c, 2500, () => closeCurrentOverlay());
         return;
       }
 
       this.loadRequest(req);
       this.updateRemainingSecs();
-      c.notify?.();
+      c.notify();
       setBadge("1");
       this.scheduleAfter(c, 80, () => {
         if (!this._closed) this.inputs[0]?.focus();
@@ -468,7 +486,7 @@ export default class HerdrVeilDialog extends View {
     });
   }
 
-  scheduleAfter(cx: HerdrCx | undefined, delayMs: number, fn: (cx: HerdrCx) => void): void {
+  scheduleAfter(cx: Context | undefined, delayMs: number, fn: (cx: Context) => void): void {
     if (this._closed || !cx?.timer?.after) return;
     const gen = this._timerGen;
     const token: ActiveTimerToken = { cancelled: false };
@@ -481,7 +499,7 @@ export default class HerdrVeilDialog extends View {
     });
   }
 
-  scheduleCountdownTick(cx: HerdrCx | undefined): void {
+  scheduleCountdownTick(cx: Context | undefined): void {
     if (this._closed || this.finished || !this.req?.deadline_ms) return;
     this.scheduleAfter(cx, 1000, (c2) => {
       if (this._closed || this.finished) return;
@@ -490,7 +508,7 @@ export default class HerdrVeilDialog extends View {
         this.cancel("timeout", c2);
         return;
       }
-      c2.notify?.();
+      c2.notify();
       this.scheduleCountdownTick(c2);
     });
   }
@@ -515,7 +533,7 @@ export default class HerdrVeilDialog extends View {
       state.on("focus", (_ev, c) => {
         if (this.focusedIdx !== idx) {
           this.focusedIdx = idx;
-          c?.notify?.();
+          c.notify();
         }
       });
       state.on("submit", (_ev, c) => {
@@ -528,7 +546,7 @@ export default class HerdrVeilDialog extends View {
       state.on("change", (_ev, c) => {
         if (this.error) {
           this.error = "";
-          c.notify?.();
+          c.notify();
         }
       });
       return state;
@@ -537,20 +555,20 @@ export default class HerdrVeilDialog extends View {
     this.state = "form";
   }
 
-  focusField(idx: number, cx?: HerdrCx): void {
+  focusField(idx: number, cx?: Context): void {
     if (this.inputs.length === 0) return;
     const bounded = ((idx % this.inputs.length) + this.inputs.length) % this.inputs.length;
     this.focusedIdx = bounded;
     this.inputs[bounded]?.focus();
-    cx?.notify?.();
+    cx?.notify();
   }
 
-  toggleMask(idx: number, cx?: HerdrCx): void {
+  toggleMask(idx: number, cx?: Context): void {
     const input = this.inputs[idx];
     if (!input) return;
     this.revealed[idx] = !this.revealed[idx];
     input.set_masked(!this.revealed[idx]);
-    cx?.notify?.();
+    cx?.notify();
   }
 
   clearInputs(): void {
@@ -573,7 +591,7 @@ export default class HerdrVeilDialog extends View {
     }).catch(() => null);
   }
 
-  submit(cx?: HerdrCx): void {
+  submit(cx?: Context): void {
     if (this._closed || this.finished || this.state !== "form" || !this.req) return;
     const payload: Record<string, string> = {};
     for (let i = 0; i < this.req.fields.length; i++) {
@@ -589,10 +607,10 @@ export default class HerdrVeilDialog extends View {
       payload[field.name] = val;
     }
     this.state = "submitting";
-    cx?.notify?.();
+    cx?.notify();
 
     const targetReq = this.req;
-    cx?.spawn?.(async (c) => {
+    cx?.spawn(async (c) => {
       try {
         const res = await fetch(`${targetReq.bridge_url}/submit`, {
           method: "POST",
@@ -611,29 +629,29 @@ export default class HerdrVeilDialog extends View {
           body: "Delivered in memory only; never saved or shown to the model.",
           level: "success",
         });
-        closeOverlay(props()?.overlay);
+        closeCurrentOverlay();
       } catch (err) {
         if (this._closed) return;
         this.state = "form";
         this.error = `Delivery failed: ${String(err)}`;
-        c.notify?.();
+        c.notify();
       }
     });
   }
 
-  cancel(reason = CANCEL_REASON, _cx?: HerdrCx): void {
+  cancel(reason = CANCEL_REASON, _cx?: Context): void {
     if (this.finished || !this.req) {
-      closeOverlay(props()?.overlay);
+      closeCurrentOverlay();
       return;
     }
     this.finished = true;
     this.clearInputs();
     setBadge(null);
     this.postCancelBeacon(reason);
-    closeOverlay(props()?.overlay);
+    closeCurrentOverlay();
   }
 
-  override close(_cx?: HerdrCx): void {
+  override close(_cx?: AsyncContext): void {
     this._closed = true;
     this._timerGen += 1;
     for (const timer of this._activeTimers) {
@@ -660,17 +678,17 @@ export default class HerdrVeilDialog extends View {
     setBadge(null);
   }
 
-  handleKeyDown(ev: HerdrKeyEvent, cx?: HerdrCx): void {
+  handleKeyDown(ev: KeyEvent, cx?: Context): void {
     const nk = normalizeKey(ev);
     if (nk.key === "escape" && nk.unmodified) {
-      cx?.stop_propagation?.();
+      cx?.stop_propagation();
       this.cancel(CANCEL_REASON, cx);
     } else if (nk.key === "tab" && nk.noPrimaryMods && this.inputs.length > 0) {
-      cx?.stop_propagation?.();
+      cx?.stop_propagation();
       const delta = nk.shift ? -1 : 1;
       this.focusField(this.focusedIdx + delta, cx);
     } else if (nk.key === "enter" && nk.unmodified && this.state === "form") {
-      cx?.stop_propagation?.();
+      cx?.stop_propagation();
       if (this.focusedIdx + 1 < this.inputs.length) {
         this.focusField(this.focusedIdx + 1, cx);
       } else {
@@ -690,7 +708,7 @@ export default class HerdrVeilDialog extends View {
       urgentText: string | null;
       isKeep: boolean;
     },
-  ): GpuiElement {
+  ): NativeElement {
     const { who, where, isRemote, isElevated, urgentText, isKeep } = opts;
     const indicatorColor = isElevated ? c.blocked : c.accentText;
     const badgeLabel = urgentText || (isRemote ? "Remote" : null);
@@ -750,9 +768,9 @@ export default class HerdrVeilDialog extends View {
           .justify_center()
           .cursor_pointer()
           .hover((sh) => sh.bg(c.hover))
-          .on_mouse_down("left", (_e, cx) => cx?.stop_propagation?.())
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .on_click((_e, cx) => {
-            cx?.stop_propagation?.();
+            cx.stop_propagation();
             this.cancel(CANCEL_REASON, cx);
           })
           .child(div().text_size(sz.title).font_medium().text_color(c.muted).child("×")),
@@ -767,7 +785,7 @@ export default class HerdrVeilDialog extends View {
     sz: VeilUiSizes,
     req: UiHandoffDescriptor,
     opts: { cmdText: string; isUnboundMcp: boolean; isKeep: boolean },
-  ): GpuiElement {
+  ): NativeElement {
     const { cmdText, isUnboundMcp, isKeep } = opts;
     const showPurpose = req.trigger_kind !== "askpass" || !cmdText;
 
@@ -868,9 +886,9 @@ export default class HerdrVeilDialog extends View {
                   .justify_center()
                   .cursor_pointer()
                   .hover((sh) => sh.bg(c.hover))
-                  .on_mouse_down("left", (_e, cx) => cx?.stop_propagation?.())
+                  .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
                   .on_click((_ev, c2) => {
-                    c2?.stop_propagation?.();
+                    c2.stop_propagation();
                     this.toggleMask(idx, c2);
                   })
                   .child(
@@ -901,9 +919,9 @@ export default class HerdrVeilDialog extends View {
                   .border_color(c.borderStrong)
                   .cursor_pointer()
                   .hover((sh) => sh.bg(c.hover))
-                  .on_mouse_down("left", (_e, cx) => cx?.stop_propagation?.())
+                  .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
                   .on_click((_ev, c2) => {
-                    c2?.stop_propagation?.();
+                    c2.stop_propagation();
                     this.toggleMask(idx, c2);
                   })
                   .child(
@@ -952,7 +970,7 @@ export default class HerdrVeilDialog extends View {
     c: VeilPalette,
     sz: VeilUiSizes,
     opts: { isKeep: boolean; isElevatedAction: boolean },
-  ): GpuiElement {
+  ): NativeElement {
     const { isKeep, isElevatedAction } = opts;
     let foot = h_flex().flex_none().w_full().min_w(0).bg(c.chrome).justify_between();
     foot = isKeep
@@ -974,7 +992,7 @@ export default class HerdrVeilDialog extends View {
           variant: "secondary",
           flush: isKeep,
           minW: isKeep ? 78 : null,
-          onClick: () => closeOverlay(props()?.overlay),
+          onClick: () => closeCurrentOverlay(),
         }),
       );
       return foot.child(leftNote).child(rightActions);
@@ -1011,16 +1029,19 @@ export default class HerdrVeilDialog extends View {
     return foot.child(leftNote).child(rightActions);
   }
 
-  wrapFrame(c: VeilPalette, content: GpuiElement, customBackdrop = false): GpuiElement {
-    const frame = div()
+  wrapFrame(c: VeilPalette, content: NativeElement, customBackdrop = false): NativeElement {
+    let frame = div()
       .id("herdr-veil-frame")
       .relative()
       .size_full()
       .flex()
       .items_center()
       .justify_center()
-      .track_focus(this.handle)
       .on_key_down((ev, c2) => this.handleKeyDown(ev, c2));
+
+    if (this.handle) {
+      frame = frame.track_focus(this.handle);
+    }
 
     if (customBackdrop) {
       return frame.child(content);
@@ -1034,7 +1055,7 @@ export default class HerdrVeilDialog extends View {
           .absolute()
           .inset_0()
           .bg(c.scrim)
-          .on_mouse_down("left", (_e, cx) => cx?.stop_propagation?.()),
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation()),
       )
       .child(content);
   }
@@ -1089,7 +1110,7 @@ export default class HerdrVeilDialog extends View {
     sz: VeilUiSizes,
     isKeep: boolean,
     vm: VeilViewModel,
-  ): GpuiElement | null {
+  ): NativeElement | null {
     const keys = detectActiveLayoutKeys(isKeep);
     const matched = resolveCustomSkin(keys);
     if (!matched) return null;
@@ -1112,15 +1133,15 @@ export default class HerdrVeilDialog extends View {
             .relative()
             .size_full()
             .bg(opts.bg ?? c.scrim)
-            .on_mouse_down("left", (_e, cx) => cx?.stop_propagation?.())
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
             .child(child);
         },
       },
       actions: {
-        submit: (_ev, cx) => this.submit(cx as HerdrCx | undefined),
-        cancel: (_ev, cx) => this.cancel(CANCEL_REASON, cx as HerdrCx | undefined),
-        close: (_ev, cx) => closeOverlay(props()?.overlay, cx as HerdrCx | undefined),
-        toggleMask: (idx, cx) => this.toggleMask(idx, cx as HerdrCx | undefined),
+        submit: (_ev, cx) => this.submit(cx),
+        cancel: (_ev, cx) => this.cancel(CANCEL_REASON, cx),
+        close: () => closeCurrentOverlay(),
+        toggleMask: (idx, cx) => this.toggleMask(idx, cx),
       },
     };
 
@@ -1133,7 +1154,7 @@ export default class HerdrVeilDialog extends View {
     }
   }
 
-  override render(_cx?: HerdrCx): GpuiElement {
+  override render(_cx: Context): NativeElement {
     const c = palette();
     const sz = uiSizes();
     const isKeep = isKeepLayoutActive();

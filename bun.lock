@@ -7,6 +7,7 @@
       "devDependencies": {
         "@biomejs/biome": "^2.6.9",
         "@types/bun": "^1.4.5",
+        "herdr-app-scripts": "github:herdrdev/herdr-app",
       },
     },
   },
@@ -38,6 +39,8 @@
     "@types/node": ["@types/node@26.6.11", "", { "dependencies": { "undici-types": "~8.9.0" } }, "sha512-uUyQ2XLEz+EXh34lmS3GhKrkqn/8FU7KUiKRpk347At2bmnMVWss45yz8b4FG/tUtmV1tV/+TVkITItPROyeeQ=="],
 
     "bun-types": ["bun-types@1.4.5", "", { "dependencies": { "@types/node": "*", "undici-types": "*" } }, "sha512-ECHn+9dhL3wv0G6u0+7dQvrnaimXiRDxxerYBmhTaLyJEEuvTPWk2Fye3XIf5Y++JIIiHKfQw4Z7V5D8KuiXbg=="],
+
+    "herdr-app-scripts": ["herdr-app-scripts@github:herdrdev/herdr-app#be05601", {}, "herdrdev-herdr-app-be05601", "sha512-fJJJqQ0+OA0bRNTkDzXZGt27xPKveNc8kX3LY5cQNDjmneg5/yNMhumlRtLIwa4r177dUlu0N+ZRnRslo1pvKw=="],
 
     "undici-types": ["undici-types@8.9.0", "", {}, "sha512-KTDyRTYX8sWmKXAikPHHSyc63CRPETMctyjKFupcC6OBLXT3xsN0e9aF7m+mIXutFWpUXuedtowG7iLOzp0kQg=="],
   }
