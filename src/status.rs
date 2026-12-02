@@ -569,15 +569,26 @@ impl StatusTakeover {
 }
 
 /// Writes one report in a single non-blocking `write` (never stopped by `SIGTTOU`), so a
-/// stalled reader never hangs the request. If only part of the report fits, the BEL terminator
-/// is appended so the relay and the terminal end the sequence: a report missing more than its
-/// terminator lacks a valid `state` and is ignored whole.
+/// stalled reader never hangs the request. If only part of the report fits after its OSC began
+/// (`ESC ]`), the BEL terminator is appended so the relay and the terminal end the sequence: a
+/// report missing more than its terminator lacks a valid `state` and is ignored whole. If the OSC
+/// never began, no BEL is written (it would ring): a lone `ESC` is cancelled with CAN, and a
+/// lone leading CAN needs nothing.
 fn write_report(pty: &mut File, report: &str) -> Written {
     let bytes = report.as_bytes();
+    // A restore starts with CAN; the OSC itself starts after it.
+    let osc_start = report.find(OSC_PREFIX).unwrap_or(0);
     match write_tty(pty, bytes) {
         Ok(n) if n == bytes.len() => Written::Complete,
-        Ok(n) if n > 0 => {
-            let terminated = terminate_osc(pty);
+        // Only the leading CAN landed: the parser is in ground state, where BEL would ring.
+        Ok(n) if n <= osc_start => Written::Failed,
+        // Only `ESC` landed: cancel the escape instead of terminating an OSC that never began.
+        Ok(n) if n < osc_start + 2 => {
+            write_control(pty, OSC_CANCEL);
+            Written::Failed
+        }
+        Ok(n) => {
+            let terminated = write_control(pty, OSC_TERMINATOR);
             match (n + OSC_TERMINATOR.len() == bytes.len(), terminated) {
                 (true, true) => Written::Complete,
                 (true, false) => Written::Uncertain,
@@ -588,12 +599,12 @@ fn write_report(pty: &mut File, report: &str) -> Written {
     }
 }
 
-/// Writes BEL after a torn report, retrying while the PTY buffer is full for up to one second.
-/// Returns whether it was written.
-fn terminate_osc(pty: &mut File) -> bool {
+/// Writes one control byte after a torn report, retrying while the PTY buffer is full for up to
+/// one second. Returns whether it was written.
+fn write_control(pty: &mut File, control: &str) -> bool {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
     while std::time::Instant::now() < deadline {
-        match write_tty(pty, OSC_TERMINATOR.as_bytes()) {
+        match write_tty(pty, control.as_bytes()) {
             Ok(n) if n > 0 => return true,
             Ok(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
