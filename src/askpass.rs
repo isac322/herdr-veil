@@ -205,8 +205,9 @@ impl Drop for RequestCleanupGuard {
                     .clear_label_nonblocking(&self.terminal, VEIL_REQUEST_LABEL, &self.req_id);
         }
         if let Some(takeover) = self.status.take() {
-            let hc = self.hc.clone();
-            std::thread::spawn(move || takeover.restore_blocking(&hc));
+            // Synchronous and bounded (one `hc get`), so the restore lands before the process
+            // exits even when the MCP supervisor aborts the request.
+            takeover.restore_blocking(&self.hc);
         }
     }
 }
@@ -372,15 +373,37 @@ where
         hc.clone(),
     );
 
+    // Poll `shutdown` once so signal handlers are armed before the request is announced.
+    tokio::pin!(shutdown);
+    let already_stopped = tokio::select! {
+        biased;
+        _ = &mut shutdown => true,
+        _ = std::future::ready(()) => false,
+    };
+    if already_stopped {
+        return Ok(DialogRequestOutcome::Interrupted);
+    }
+
     ipc::write_metadata(runtime_dir, &meta)?;
     // Arm label cleanup before `set_label` so an early cancellation/drop mid-RPC still clears it.
     guard.mark_label_set();
     hc.set_label(terminal, VEIL_REQUEST_LABEL, &req_id).await?;
-    guard.set_status_takeover(StatusTakeover::begin(hc, terminal).await);
+    let interrupted = tokio::select! {
+        biased;
+        _ = &mut shutdown => true,
+        takeover = StatusTakeover::begin(hc, terminal, &req_id) => {
+            guard.set_status_takeover(takeover);
+            false
+        }
+    };
 
-    let delivery_result = tokio::select! {
-        res = listener.accept_delivery(timeout) => Some(res),
-        _ = shutdown => None,
+    let delivery_result = if interrupted {
+        None
+    } else {
+        tokio::select! {
+            res = listener.accept_delivery(timeout) => Some(res),
+            _ = &mut shutdown => None,
+        }
     };
 
     guard.cleanup().await;

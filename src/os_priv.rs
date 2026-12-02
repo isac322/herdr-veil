@@ -197,6 +197,51 @@ pub fn parent_pid() -> i32 {
     unsafe { libc::getppid() }
 }
 
+/// Returns true when writing to terminal `fd` could stop this process with `SIGTTOU`: the
+/// terminal is this process's controlling terminal, this process group is in the background,
+/// and `TOSTOP` is set. Writes to any other terminal never raise job-control signals.
+#[cfg(unix)]
+pub fn tty_write_may_stop(fd: std::os::fd::BorrowedFd<'_>) -> bool {
+    use std::os::fd::AsRawFd as _;
+
+    let raw = fd.as_raw_fd();
+    // SAFETY: `raw` is a valid open descriptor borrowed for this call; scalar result only.
+    let foreground = unsafe { libc::tcgetpgrp(raw) };
+    if foreground < 0 {
+        // Not our controlling terminal (ENOTTY): no job control applies.
+        return false;
+    }
+    // SAFETY: `getpgrp()` takes no arguments and never fails.
+    if foreground == unsafe { libc::getpgrp() } {
+        return false;
+    }
+    // SAFETY: `termios` is a plain C struct; zeroed is a valid initial value for `tcgetattr`.
+    let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: `raw` is valid and `termios` is a writable `termios` for the call.
+    if unsafe { libc::tcgetattr(raw, &mut termios) } != 0 {
+        return true;
+    }
+    termios.c_lflag & libc::TOSTOP != 0
+}
+
+/// Sets `O_NONBLOCK` on `fd`.
+#[cfg(unix)]
+pub fn set_nonblocking(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+
+    let raw = fd.as_raw_fd();
+    // SAFETY: `raw` is a valid open descriptor borrowed for these scalar `fcntl` calls.
+    let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: As above.
+    if unsafe { libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Returns the filesystem path behind file descriptor `fd` of process `pid`, when the OS
 /// exposes it to the current user (Linux `/proc/<pid>/fd/<fd>`, macOS `proc_pidfdinfo`).
 ///

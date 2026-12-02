@@ -1,49 +1,44 @@
 //! Real-PTY tests for the OSC 7501 "needs you" takeover (`herdr_veil::status`).
 #![cfg(any(target_os = "linux", target_os = "macos"))]
+#![forbid(unsafe_code)]
 
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read as _, Write as _};
-use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+use std::os::fd::AsFd as _;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use herdr_veil::askpass::RequestCleanupGuard;
+use herdr_veil::os_priv::{open_pty_pair, set_nonblocking};
 use herdr_veil::remote::HcClient;
 use herdr_veil::status::{BLOCKED_MSG, StatusTakeover, open_terminal_pty};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
+const REQ_A: &str = "req_0000000000000000000000000000000a";
+const REQ_B: &str = "req_0000000000000000000000000000000b";
+
+/// Serializes these tests: on macOS, pipes get `FD_CLOEXEC` only after creation, so a child
+/// spawned by a parallel test can inherit another test's `hc get` stdout and delay its EOF.
+static SERIAL: Mutex<()> = Mutex::new(());
 
 /// A PTY whose slave is held only by a child process, like a `herdr-core` terminal.
 struct Terminal {
     master: File,
     child: Child,
+    _serial: MutexGuard<'static, ()>,
 }
 
 impl Terminal {
     fn spawn() -> Self {
-        let mut master = -1;
-        let mut slave = -1;
-        // SAFETY: valid out-pointers; null name/termios/winsize are allowed.
-        let rc = unsafe {
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        };
-        assert_eq!(rc, 0, "openpty failed");
-        // SAFETY: `openpty` returned two fresh descriptors owned here.
-        let (master, slave) = unsafe { (File::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
-        // SAFETY: `master` is a valid open descriptor.
-        unsafe {
-            let flags = libc::fcntl(master.as_raw_fd(), libc::F_GETFL);
-            libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
-        }
+        let serial = SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (master, slave) = open_pty_pair().expect("pty pair");
+        set_nonblocking(master.as_fd()).unwrap();
         let child = Command::new("sleep")
             .arg("60")
             .stdin(Stdio::from(slave))
@@ -51,7 +46,11 @@ impl Terminal {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        Self { master, child }
+        Self {
+            master: File::from(master),
+            child,
+            _serial: serial,
+        }
     }
 
     fn pid(&self) -> u32 {
@@ -101,7 +100,7 @@ impl MockHc {
         let state = root.join("state.json");
         let bin = root.join("hc");
         let script = format!(
-            "#!/bin/sh\n[ \"$1\" = get ] && [ \"$3\" = --json ] || exit 2\n[ -e '{root}/stall' ] && exec sleep 60\n[ -e '{root}/slow' ] && sleep 1\ncat '{state}'\n",
+            "#!/bin/sh\necho \"$*\" >> '{root}/calls'\n[ \"$1\" = get ] && [ \"$3\" = --json ] || exit 2\n[ -e '{root}/stall' ] && exec sleep 60\n[ -e '{root}/slow' ] && sleep 0.4\ncat '{state}'\n",
             root = root.display(),
             state = state.display()
         );
@@ -127,11 +126,23 @@ impl MockHc {
     }
 
     fn set(&self, pid: u32, status: &str) {
+        self.set_owned(pid, status, None);
+    }
+
+    /// Like [`Self::set`], with the terminal's `veil.req` label naming the owning request.
+    fn set_owned(&self, pid: u32, status: &str, owner: Option<&str>) {
+        let labels = owner.map_or_else(String::new, |o| {
+            format!(r#","labels":{{"veil.req":"{o}"}}"#)
+        });
         fs::write(
             &self.state,
-            format!(r#"{{"address":"t7","state":"live","pid":{pid},"status":{status}}}"#),
+            format!(r#"{{"address":"t7","state":"live","pid":{pid},"status":{status}{labels}}}"#),
         )
         .unwrap();
+    }
+
+    fn calls(&self) -> String {
+        fs::read_to_string(self.root.join("calls")).unwrap_or_default()
     }
 
     fn stall(&self) {
@@ -170,6 +181,9 @@ fn opens_the_terminal_of_a_process_this_process_does_not_share() {
 
 #[test]
 fn rejects_processes_without_a_terminal() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut child = Command::new("sleep")
         .arg("60")
         .stdin(Stdio::null())
@@ -191,7 +205,7 @@ async fn marks_working_agent_blocked_then_restores_its_exact_record() {
         r#"{"app":"claude-code","msg":"1 shell still running","state":"working"}"#,
     );
 
-    let takeover = StatusTakeover::begin(&hc.client, "t7")
+    let takeover = StatusTakeover::begin(&hc.client, "t7", REQ_A)
         .await
         .expect("takeover");
     assert_eq!(
@@ -215,7 +229,7 @@ async fn never_overwrites_a_report_the_agent_made_meanwhile() {
     let mut term = Terminal::spawn();
     let hc = MockHc::new();
     hc.set(term.pid(), r#"{"app":"omp","state":"working"}"#);
-    let takeover = StatusTakeover::begin(&hc.client, "t7")
+    let takeover = StatusTakeover::begin(&hc.client, "t7", REQ_A)
         .await
         .expect("takeover");
     assert_eq!(
@@ -234,7 +248,7 @@ async fn restores_even_when_the_core_has_not_parsed_the_takeover_yet() {
     let hc = MockHc::new();
     let working = r#"{"app":"codex","state":"working"}"#;
     hc.set(term.pid(), working);
-    let takeover = StatusTakeover::begin(&hc.client, "t7")
+    let takeover = StatusTakeover::begin(&hc.client, "t7", REQ_A)
         .await
         .expect("takeover");
     assert_eq!(
@@ -263,15 +277,80 @@ async fn leaves_shells_and_non_working_agents_alone() {
     ] {
         hc.set(term.pid(), status);
         assert!(
-            StatusTakeover::begin(&hc.client, "t7").await.is_none(),
+            StatusTakeover::begin(&hc.client, "t7", REQ_A)
+                .await
+                .is_none(),
             "{status}"
         );
     }
+    hc.set(term.pid(), r#"{"app":"codex","state":"working"}"#);
+    let calls_before = hc.calls().lines().count();
     assert!(
-        StatusTakeover::begin(&hc.client, "peer/t7").await.is_none(),
+        StatusTakeover::begin(&hc.client, "peer/t7", REQ_A)
+            .await
+            .is_none(),
         "remote addresses are never local PTYs"
     );
+    assert_eq!(
+        hc.calls().lines().count(),
+        calls_before,
+        "no hc get for remote terminals"
+    );
     assert!(term.drain().is_empty());
+}
+
+#[tokio::test]
+async fn restore_is_skipped_while_another_request_owns_the_terminal() {
+    let mut term = Terminal::spawn();
+    let hc = MockHc::new();
+    hc.set_owned(
+        term.pid(),
+        r#"{"app":"codex","state":"working"}"#,
+        Some(REQ_A),
+    );
+    let a = StatusTakeover::begin(&hc.client, "t7", REQ_A)
+        .await
+        .expect("takeover");
+    term.drain();
+
+    // Request B replaced A's label while A's dialog was cancelled.
+    hc.set_owned(term.pid(), &blocked_status("codex"), Some(REQ_B));
+    a.restore(&hc.client).await;
+    assert!(term.drain().is_empty(), "B still needs the user");
+}
+
+#[tokio::test]
+async fn a_superseding_request_adopts_the_takeover_and_restores_last() {
+    let mut term = Terminal::spawn();
+    let hc = MockHc::new();
+    hc.set_owned(
+        term.pid(),
+        r#"{"app":"codex","state":"working"}"#,
+        Some(REQ_A),
+    );
+    let a = StatusTakeover::begin(&hc.client, "t7", REQ_A)
+        .await
+        .expect("takeover A");
+    assert_eq!(
+        String::from_utf8(term.drain()).unwrap(),
+        blocked_report("codex")
+    );
+
+    hc.set_owned(term.pid(), &blocked_status("codex"), Some(REQ_B));
+    let b = StatusTakeover::begin(&hc.client, "t7", REQ_B)
+        .await
+        .expect("B adopts A's takeover");
+    assert!(term.drain().is_empty(), "adopting writes nothing");
+
+    a.restore(&hc.client).await;
+    assert!(term.drain().is_empty());
+
+    hc.set_owned(term.pid(), &blocked_status("codex"), None);
+    b.restore(&hc.client).await;
+    assert_eq!(
+        String::from_utf8(term.drain()).unwrap(),
+        "\x1b]7501;state=working:app=codex\x1b\\"
+    );
 }
 
 #[tokio::test]
@@ -279,7 +358,7 @@ async fn drop_path_restore_gives_up_on_a_stuck_core() {
     let mut term = Terminal::spawn();
     let hc = MockHc::new();
     hc.set(term.pid(), r#"{"app":"codex","state":"working"}"#);
-    let takeover = StatusTakeover::begin(&hc.client, "t7")
+    let takeover = StatusTakeover::begin(&hc.client, "t7", REQ_A)
         .await
         .expect("takeover");
     term.drain();
@@ -304,11 +383,11 @@ async fn aborted_cleanup_still_restores_from_drop() {
     hc.set(term.pid(), r#"{"app":"codex","state":"working"}"#);
     let mut guard = RequestCleanupGuard::new(
         hc.root.join("run"),
-        "req_00000000000000000000000000000000".to_owned(),
+        REQ_A.to_owned(),
         "t7".to_owned(),
         hc.client.clone(),
     );
-    guard.set_status_takeover(StatusTakeover::begin(&hc.client, "t7").await);
+    guard.set_status_takeover(StatusTakeover::begin(&hc.client, "t7", REQ_A).await);
     assert_eq!(
         String::from_utf8(term.drain()).unwrap(),
         blocked_report("codex")
@@ -317,7 +396,7 @@ async fn aborted_cleanup_still_restores_from_drop() {
     // The MCP shutdown path aborts a cleanup that is still waiting on `hc get`.
     hc.slow();
     let aborted =
-        tokio::time::timeout(std::time::Duration::from_millis(200), guard.cleanup()).await;
+        tokio::time::timeout(std::time::Duration::from_millis(100), guard.cleanup()).await;
     assert!(aborted.is_err(), "cleanup was still awaiting hc get");
     drop(guard);
 
