@@ -739,11 +739,6 @@ async fn an_older_takeover_defers_to_a_newer_one() {
     hc.set_owned(term.pid(), &blocked_status("codex"), None);
     a.restore(&hc.client).await;
     assert!(term.drain().is_empty(), "A must not restore its stale W1");
-    assert_eq!(
-        hc.label(&status_label(REQ_A)),
-        None,
-        "A retires its own backup"
-    );
     assert!(
         hc.label(&status_label(REQ_B)).is_some(),
         "B's backup is kept"
@@ -756,6 +751,49 @@ async fn an_older_takeover_defers_to_a_newer_one() {
             "\x1b]7501;app=codex:msg={}:state=working\x07",
             STANDARD.encode("two")
         )
+    );
+    assert_eq!(hc.label(&status_label(REQ_B)), None);
+    assert_eq!(
+        hc.label(&status_label(REQ_A)),
+        None,
+        "B settles A's earlier backup too"
+    );
+}
+
+#[tokio::test]
+async fn a_late_unapplied_backup_never_costs_the_active_takeover_its_record() {
+    let mut term = Terminal::spawn();
+    let hc = MockHc::new();
+    let working = r#"{"app":"codex","msg":"exact","state":"working"}"#;
+    hc.set_owned(term.pid(), working, Some(REQ_B));
+    let b = StatusTakeover::begin(&hc.client, "t7", REQ_B)
+        .await
+        .expect("takeover B");
+    term.drain();
+
+    // A read `working` earlier and only now publishes its (never applied) backup.
+    hc.put_label(&status_label(REQ_A), "late");
+    hc.set_owned(term.pid(), &blocked_status("codex"), None);
+    b.restore(&hc.client).await;
+    assert!(
+        term.drain().is_empty(),
+        "B leaves the root to the last settler"
+    );
+    assert!(
+        hc.label(&status_label(REQ_B)).is_some(),
+        "B's exact backup survives"
+    );
+
+    // A's recheck fails, so it removes its own key and heals on cleanup.
+    hc.put_label(&status_label(REQ_A), "");
+    heal(&hc, REQ_A).await;
+    assert_eq!(
+        String::from_utf8(term.drain()).unwrap(),
+        format!(
+            "\x1b]7501;app=codex:msg={}:state=working\x07",
+            STANDARD.encode("exact")
+        ),
+        "the exact record is restored"
     );
     assert_eq!(hc.label(&status_label(REQ_B)), None);
 }

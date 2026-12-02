@@ -458,8 +458,8 @@ impl StatusTakeover {
     /// shows the record written by [`Self::begin`] or the previous record itself (`herdr-core`
     /// may not have parsed the takeover yet, so CAN first discards it; rewriting an identical
     /// record changes nothing), and retires this takeover's backups unless that restore is
-    /// uncertain. A backup that appeared after [`Self::begin`] means a newer takeover owns the
-    /// root, so only this takeover's backups are retired. When another request owns the
+    /// uncertain. A backup that appeared after [`Self::begin`] may mean a newer takeover owns
+    /// the root, so nothing is written or retired. When another request owns the
     /// terminal, it has adopted the takeover and its backups, so nothing changes.
     ///
     /// This step never awaits, so an owner can keep the takeover until the observation finished
@@ -469,14 +469,15 @@ impl StatusTakeover {
         if !owner_free(&current, &self.req_id) {
             return None;
         }
-        // A backup that appeared after this takeover began belongs to a newer takeover of the
-        // same terminal: that one owns the root now, so only this takeover's backups settle.
+        // A backup that appeared after this takeover began may belong to a newer takeover of the
+        // same terminal. Leave the root and every backup to whoever settles last (that takeover,
+        // or a healer), so the exact record that applies is never lost.
         let superseded = current
             .saved
             .iter()
             .any(|(key, _)| !self.saved.keys.contains(key));
         if superseded {
-            return Some(self.saved);
+            return None;
         }
         let applied = current.status.as_ref() == Some(&self.blocked);
         let pending = current.status.as_ref() == Some(&self.previous);
