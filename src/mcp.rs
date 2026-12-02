@@ -371,8 +371,19 @@ where
     }
 }
 
+struct ActiveMcpVault {
+    vault: SharedMemoryVault,
+    sweeper: tokio::task::JoinHandle<()>,
+    srv_stop_tx: tokio::sync::watch::Sender<bool>,
+    srv_handle: tokio::task::JoinHandle<Result<(), std::io::Error>>,
+}
+
 /// Runs the MCP stdio server over `reader`/`writer` alongside a session-scoped [`VaultIpcServer`]
 /// until `reader` reaches EOF or `shutdown` resolves.
+///
+/// Outside a `herdr-core` terminal (`hc.resolve_terminal_id()` returning `None`), runs in a
+/// no-op mode that completes `initialize` and `ping` cleanly while skipping vault/IPC startup and
+/// advertising zero tools so non-Herdr sessions stay silent.
 pub async fn run_mcp_io<R, W, F>(
     reader: R,
     mut writer: W,
@@ -385,20 +396,31 @@ where
     W: AsyncWrite + Unpin,
     F: Future<Output = ()>,
 {
-    let instance_id = generate_instance_id()?;
-    let vault = SharedMemoryVault::with_instance_id(&instance_id)?;
-    let sweeper = vault.spawn_sweeper(Duration::from_secs(5));
+    let active = if hc.resolve_terminal_id().await.is_some() {
+        let instance_id = generate_instance_id()?;
+        let vault = SharedMemoryVault::with_instance_id(&instance_id)?;
+        let sweeper = vault.spawn_sweeper(Duration::from_secs(5));
 
-    let server = VaultIpcServer::bind(&runtime_dir, &instance_id)?;
-    let (srv_stop_tx, mut srv_stop_rx) = tokio::sync::watch::channel(false);
-    let vault_for_srv = vault.clone();
-    let srv_handle = tokio::spawn(async move {
-        server
-            .serve(vault_for_srv, async move {
-                let _ = srv_stop_rx.wait_for(|v| *v).await;
-            })
-            .await
-    });
+        let server = VaultIpcServer::bind(&runtime_dir, &instance_id)?;
+        let (srv_stop_tx, mut srv_stop_rx) = tokio::sync::watch::channel(false);
+        let vault_for_srv = vault.clone();
+        let srv_handle = tokio::spawn(async move {
+            server
+                .serve(vault_for_srv, async move {
+                    let _ = srv_stop_rx.wait_for(|v| *v).await;
+                })
+                .await
+        });
+
+        Some(ActiveMcpVault {
+            vault,
+            sweeper,
+            srv_stop_tx,
+            srv_handle,
+        })
+    } else {
+        None
+    };
 
     let mut lines = BufReader::new(reader).lines();
     tokio::pin!(shutdown);
@@ -434,56 +456,54 @@ where
         };
 
         let response = match req.method.as_str() {
-            "initialize" => {
-                let client_proto = req
-                    .params
-                    .get("protocolVersion")
-                    .and_then(Value::as_str)
-                    .unwrap_or(MCP_PROTOCOL_VERSION);
-                let negotiated = if client_proto.is_empty() {
-                    MCP_PROTOCOL_VERSION
-                } else {
-                    client_proto
-                };
-                JsonRpcResponse::ok(
-                    id,
-                    json!({
-                        "protocolVersion": negotiated,
-                        "capabilities": {
-                            "tools": { "listChanged": false }
-                        },
-                        "serverInfo": {
-                            "name": "herdr-veil",
-                            "version": env!("CARGO_PKG_VERSION")
-                        }
-                    }),
-                )
-            }
-            "ping" => JsonRpcResponse::ok(id, json!({})),
-            "tools/list" => JsonRpcResponse::ok(
+            "initialize" => JsonRpcResponse::ok(
                 id,
                 json!({
-                    "tools": [tool_definition()]
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {
+                        "tools": { "listChanged": false }
+                    },
+                    "serverInfo": {
+                        "name": "herdr-veil",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
                 }),
             ),
+            "ping" => JsonRpcResponse::ok(id, json!({})),
+            "tools/list" => {
+                let tools = if active.is_some() {
+                    vec![tool_definition()]
+                } else {
+                    Vec::new()
+                };
+                JsonRpcResponse::ok(id, json!({ "tools": tools }))
+            }
             "tools/call" => match serde_json::from_value::<ToolCallParams>(req.params) {
-                Ok(call) if call.name == REQUEST_SECRET_TOOL => {
-                    let mut tool_stop = srv_stop_tx.subscribe();
-                    match handle_request_secret(
-                        call.arguments,
-                        &runtime_dir,
-                        &hc,
-                        &vault,
-                        async move {
-                            let _ = tool_stop.wait_for(|v| *v).await;
-                        },
-                    )
-                    .await
-                    {
-                        Ok(result) => JsonRpcResponse::ok(id, result),
-                        Err((code, msg)) => JsonRpcResponse::err(id, code, msg),
+                Ok(call) if call.name == REQUEST_SECRET_TOOL => match active.as_ref() {
+                    Some(active_vault) => {
+                        let mut tool_stop = active_vault.srv_stop_tx.subscribe();
+                        match handle_request_secret(
+                            call.arguments,
+                            &runtime_dir,
+                            &hc,
+                            &active_vault.vault,
+                            async move {
+                                let _ = tool_stop.wait_for(|v| *v).await;
+                            },
+                        )
+                        .await
+                        {
+                            Ok(result) => JsonRpcResponse::ok(id, result),
+                            Err((code, msg)) => JsonRpcResponse::err(id, code, msg),
+                        }
                     }
-                }
+                    None => {
+                        let err_res = RequestSecretResult::Error {
+                            message: "unable to determine terminal id (HC_TERMINAL_ID unset and ancestor PID lookup found no hc terminal)".into(),
+                        };
+                        JsonRpcResponse::ok(id, format_tool_result(&err_res, true))
+                    }
+                },
                 Ok(call) => {
                     JsonRpcResponse::err(id, -32602, format!("unknown tool '{}'", call.name))
                 }
@@ -503,10 +523,12 @@ where
         writer.flush().await?;
     }
 
-    let _ = srv_stop_tx.send(true);
-    let _ = srv_handle.await;
-    sweeper.abort();
-    vault.clear();
+    if let Some(active_vault) = active {
+        let _ = active_vault.srv_stop_tx.send(true);
+        let _ = active_vault.srv_handle.await;
+        active_vault.sweeper.abort();
+        active_vault.vault.clear();
+    }
     Ok(())
 }
 

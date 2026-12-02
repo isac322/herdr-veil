@@ -1,9 +1,11 @@
 ---
 name: herdr-veil
-description: Request and inject secrets blindly through Herdr.app without exposing credentials in chat, prompts, transcripts, disk, or terminal PTYs.
+description: Request and inject secrets blindly through Herdr.app when running inside a Herdr terminal ($HC_TERMINAL_ID set), without exposing credentials in chat, prompts, transcripts, disk, or terminal PTYs.
 ---
 
 # Using `herdr-veil`
+
+> **Herdr-only**: Use `herdr-veil` only inside a Herdr terminal (`$HC_TERMINAL_ID` is set or the `request_secret` MCP tool is available). Outside Herdr, do not invoke `herdr-veil`.
 
 Never ask the user to paste passwords, API keys, tokens, or passphrases in chat, and never write secrets to `.env` files, temp files, shell history, or CLI arguments.
 

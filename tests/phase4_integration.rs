@@ -523,3 +523,99 @@ fn standalone_ask_submits_and_cancels_cleanly() {
     assert!(!marker.exists());
     watch_cancel.terminate();
 }
+
+#[test]
+fn mcp_stdio_noop_outside_herdr_exposes_no_tools_and_binds_no_socket() {
+    let seq = P4_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let root = PathBuf::from(format!("/tmp/hv-p4-mcp-noop-{pid}-{seq}"));
+    let runtime_dir = root.join("run");
+    fs::create_dir_all(&runtime_dir).unwrap();
+    fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+
+    let mut mcp_cmd = StdCommand::new(herdr_veil_bin());
+    mcp_cmd
+        .env_remove("HC_TERMINAL_ID")
+        .env_remove("HERDR_VEIL_IPC")
+        .env("HERDR_VEIL_HC_BIN", "/usr/bin/false")
+        .env("HERDR_VEIL_RUNTIME_DIR", &runtime_dir)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut mcp_child = mcp_cmd.spawn().unwrap();
+    let mut mcp_in = mcp_child.stdin.take().unwrap();
+    let mut mcp_out = BufReader::new(mcp_child.stdout.take().unwrap());
+
+    // 1. initialize pins server's supported protocolVersion instead of echoing future client versions.
+    let init_resp = send_jsonrpc(
+        &mut mcp_in,
+        &mut mcp_out,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2026-07-28" }
+        }),
+    );
+    assert_eq!(init_resp["result"]["protocolVersion"], "2024-11-05");
+    assert_eq!(init_resp["result"]["serverInfo"]["name"], "herdr-veil");
+
+    // 2. ping succeeds cleanly.
+    let ping_resp = send_jsonrpc(
+        &mut mcp_in,
+        &mut mcp_out,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }),
+    );
+    assert_eq!(ping_resp["result"], json!({}));
+
+    // 3. tools/list returns an empty tool array outside Herdr.
+    let list_resp = send_jsonrpc(
+        &mut mcp_in,
+        &mut mcp_out,
+        &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
+    );
+    assert_eq!(list_resp["result"]["tools"], json!([]));
+
+    // 4. No MCP vault socket was created in runtime_dir.
+    let entries: Vec<_> = fs::read_dir(&runtime_dir)
+        .unwrap()
+        .map(|res| res.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        entries.is_empty(),
+        "expected no sockets in runtime_dir, found: {entries:?}"
+    );
+
+    // 5. Direct tools/call request_secret returns a clean tool error without crashing.
+    let call_resp = send_jsonrpc(
+        &mut mcp_in,
+        &mut mcp_out,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "request_secret",
+                "arguments": { "purpose": "Should fail outside Herdr" }
+            }
+        }),
+    );
+    assert_eq!(call_resp["result"]["isError"], true);
+    let structured: RequestSecretResult =
+        serde_json::from_value(call_resp["result"]["structuredContent"].clone()).unwrap();
+    assert!(matches!(structured, RequestSecretResult::Error { .. }));
+
+    // 6. EOF exits cleanly.
+    drop(mcp_in);
+    let status = mcp_child.wait().unwrap();
+    assert!(status.success());
+}
