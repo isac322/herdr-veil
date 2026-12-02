@@ -873,6 +873,18 @@ where
         return Ok(());
     }
 
+    let mut resolved_agent = meta.agent;
+    let mut resolved_cwd = meta.cwd;
+    if resolved_agent.is_none() || resolved_cwd.is_none() {
+        let (hc_agent, hc_cwd) = config.hc.get_terminal_context(&address.to_wire()).await;
+        if resolved_agent.is_none() {
+            resolved_agent = hc_agent;
+        }
+        if resolved_cwd.is_none() {
+            resolved_cwd = hc_cwd;
+        }
+    }
+
     let bridge = EphemeralHttpBridge::bind(req_id).await?;
     let mut descriptor = UiHandoffDescriptor {
         req_id: req_id.to_owned(),
@@ -880,6 +892,10 @@ where
         terminal: meta.terminal.or_else(|| Some(address.terminal.clone())),
         purpose: meta.purpose,
         bind_command: meta.bind_command,
+        trigger_kind: meta.trigger_kind,
+        caller_command: meta.caller_command,
+        agent: resolved_agent,
+        cwd: resolved_cwd,
         fields: meta.fields,
         bridge_url: bridge.bridge_url(),
         token: Zeroizing::new(bridge.token().to_owned()),

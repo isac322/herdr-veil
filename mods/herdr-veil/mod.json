@@ -3,6 +3,9 @@
   "title": "Herdr Veil",
   "overlay": {
     "kind": "dialog",
-    "width": 540
+    "frame": "none",
+    "modal": true,
+    "width": 1,
+    "height": 1
   }
 }

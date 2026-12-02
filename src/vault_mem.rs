@@ -430,7 +430,8 @@ pub async fn run_ask(
     spec: crate::exec_wrap::ExecSpec,
 ) -> ExitCode {
     use crate::askpass::{
-        DialogRequestOutcome, request_dialog_delivery, wait_for_termination_signal,
+        DialogRequestOutcome, RequestContext, current_display_cwd, detect_agent_from_env,
+        request_dialog_delivery_with_context, wait_for_termination_signal,
     };
     use crate::exec_wrap::execute_with_secrets;
     use crate::ipc;
@@ -494,13 +495,21 @@ pub async fn run_ask(
         }
     };
 
-    let outcome = match request_dialog_delivery(
+    let req_ctx = RequestContext {
+        trigger_kind: Some("ask".to_owned()),
+        caller_command: None,
+        agent: detect_agent_from_env(),
+        cwd: current_display_cwd(),
+    };
+
+    let outcome = match request_dialog_delivery_with_context(
         &runtime_dir,
         &hc,
         &terminal,
         purpose_trimmed,
         effective_fields,
         Some(spec.command.clone()),
+        req_ctx,
         ttl.as_secs(),
         Duration::from_secs(timeout_secs),
         wait_for_termination_signal(),

@@ -218,6 +218,83 @@ pub async fn wait_for_termination_signal() {
     }
 }
 
+/// Non-secret caller context surfaced in the Herdr.app dialog header and command block.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RequestContext {
+    pub trigger_kind: Option<String>,
+    pub caller_command: Option<String>,
+    pub agent: Option<String>,
+    pub cwd: Option<String>,
+}
+
+/// Returns the current working directory formatted with a leading `~` when under `$HOME`.
+pub fn current_display_cwd() -> Option<String> {
+    let dir = std::env::current_dir().ok()?;
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+        .map(PathBuf::from);
+    if let Some(home_dir) = home {
+        if dir == home_dir {
+            return Some("~".to_owned());
+        }
+        if let Ok(rel) = dir.strip_prefix(&home_dir) {
+            return Some(format!("~/{}", rel.to_string_lossy()));
+        }
+    }
+    Some(dir.to_string_lossy().into_owned())
+}
+
+/// Normalizes a raw harness/binary identifier into a human-friendly coding agent name,
+/// returning `None` for plain interactive shells.
+pub fn normalize_agent_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lc = trimmed.to_ascii_lowercase();
+    let base = lc
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(&lc)
+        .trim_end_matches(".exe");
+    match base {
+        "sh" | "bash" | "zsh" | "fish" | "dash" | "ksh" | "nu" | "pwsh" | "powershell" | "cmd" => {
+            None
+        }
+        "claude" | "claude-code" | "claude code" => Some("Claude Code".to_owned()),
+        "codex" => Some("Codex".to_owned()),
+        "omp" | "pi" | "oh-my-pi" => Some("OMP".to_owned()),
+        "omo" | "oh-my-opencode" | "opencode" => Some("OMO".to_owned()),
+        "agy" | "antigravity" | "antigravity-cli" => Some("Antigravity".to_owned()),
+        _ => Some(trimmed.to_owned()),
+    }
+}
+
+/// Detects the active AI coding agent from standard harness environment variables.
+pub fn detect_agent_from_env() -> Option<String> {
+    if let Ok(explicit) = std::env::var("HERDR_VEIL_AGENT")
+        && let Some(norm) = normalize_agent_name(&explicit)
+    {
+        return Some(norm);
+    }
+    let checks: &[(&[&str], &str)] = &[
+        (&["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"], "Claude Code"),
+        (&["CODEX_SANDBOX", "CODEX_THREAD_ID"], "Codex"),
+        (&["PI_SESSION_ID", "OMP_SESSION_ID"], "OMP"),
+        (&["ANTIGRAVITY_CLI", "AGY_CONVERSATION_ID"], "Antigravity"),
+    ];
+    for (vars, label) in checks {
+        if vars
+            .iter()
+            .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
+        {
+            return Some((*label).to_owned());
+        }
+    }
+    None
+}
+
 fn current_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -225,18 +302,16 @@ fn current_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Shared dialog request lifecycle used by `askpass`, `mcp`, and standalone `ask`.
-///
-/// Binds local IPC and writes non-secret metadata before setting `veil.req=<req_id>`,
-/// and guarantees metadata + label cleanup via [`RequestCleanupGuard`].
+/// Shared dialog request lifecycle with explicit non-secret caller context.
 #[allow(clippy::too_many_arguments)]
-pub async fn request_dialog_delivery<F>(
+pub async fn request_dialog_delivery_with_context<F>(
     runtime_dir: &Path,
     hc: &HcClient,
     terminal: &str,
     purpose: String,
     fields: Vec<FieldSpec>,
     bind_command: Option<Vec<String>>,
+    context: RequestContext,
     ttl_secs: u64,
     timeout: Duration,
     shutdown: F,
@@ -256,6 +331,10 @@ where
         purpose,
         fields,
         bind_command,
+        trigger_kind: context.trigger_kind,
+        caller_command: context.caller_command,
+        agent: context.agent,
+        cwd: context.cwd,
         ttl_secs,
         expires_at_ms,
     };
@@ -287,6 +366,40 @@ where
     }
 }
 
+/// Shared dialog request lifecycle used by `askpass`, `mcp`, and standalone `ask`.
+///
+/// Binds local IPC and writes non-secret metadata before setting `veil.req=<req_id>`,
+/// and guarantees metadata + label cleanup via [`RequestCleanupGuard`].
+#[allow(clippy::too_many_arguments)]
+pub async fn request_dialog_delivery<F>(
+    runtime_dir: &Path,
+    hc: &HcClient,
+    terminal: &str,
+    purpose: String,
+    fields: Vec<FieldSpec>,
+    bind_command: Option<Vec<String>>,
+    ttl_secs: u64,
+    timeout: Duration,
+    shutdown: F,
+) -> Result<DialogRequestOutcome, DialogError>
+where
+    F: Future<Output = ()>,
+{
+    request_dialog_delivery_with_context(
+        runtime_dir,
+        hc,
+        terminal,
+        purpose,
+        fields,
+        bind_command,
+        RequestContext::default(),
+        ttl_secs,
+        timeout,
+        shutdown,
+    )
+    .await
+}
+
 /// Executes the `herdr-veil askpass` lifecycle and writes the secret once to `stdout` on success.
 pub async fn run_askpass(prompt_args: Vec<String>) -> ExitCode {
     let hc = HcClient::from_env();
@@ -307,13 +420,21 @@ pub async fn run_askpass(prompt_args: Vec<String>) -> ExitCode {
         }
     };
 
-    let outcome = match request_dialog_delivery(
+    let req_ctx = RequestContext {
+        trigger_kind: Some("askpass".to_owned()),
+        caller_command: ctx.caller_command.clone(),
+        agent: detect_agent_from_env(),
+        cwd: current_display_cwd(),
+    };
+
+    let outcome = match request_dialog_delivery_with_context(
         &runtime_dir,
         &hc,
         &terminal,
         build_purpose(&ctx),
         vec![FieldSpec::secret("password", &ctx.prompt)],
         None,
+        req_ctx,
         timeout.as_secs(),
         timeout,
         wait_for_termination_signal(),
@@ -406,5 +527,23 @@ mod tests {
             "https://git.local:".into(),
         ]);
         assert_eq!(ctx_with_args.prompt, "Password for https://git.local:");
+    }
+
+    #[test]
+    fn normalize_agent_name_maps_harnesses_and_skips_shells() {
+        assert_eq!(
+            normalize_agent_name("claude").as_deref(),
+            Some("Claude Code")
+        );
+        assert_eq!(
+            normalize_agent_name("/usr/bin/codex").as_deref(),
+            Some("Codex")
+        );
+        assert_eq!(normalize_agent_name("agy").as_deref(), Some("Antigravity"));
+        assert_eq!(normalize_agent_name("pi").as_deref(), Some("OMP"));
+        assert_eq!(normalize_agent_name("opencode").as_deref(), Some("OMO"));
+        assert_eq!(normalize_agent_name("zsh"), None);
+        assert_eq!(normalize_agent_name("/bin/bash"), None);
+        assert_eq!(normalize_agent_name(""), None);
     }
 }

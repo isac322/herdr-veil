@@ -58,20 +58,20 @@ docker run --rm \
       sudo apt-get install -y -qq --no-install-recommends ffmpeg >/dev/null
     fi
 
-    # Clean synthetic environment (MED-25: no personal hostnames, users, or secrets).
+    # Clean synthetic environment (no personal hostnames, users, or secrets).
     cat > "$HOME/.bashrc" <<'"'"'EOF'"'"'
 export PS1="$ "
 export HISTFILE=/dev/null
 export TERM=xterm-256color
 EOF
-    mkdir -p "$HOME/demo-api"
-    if [ ! -d "$HOME/demo-api/.git" ]; then
-      git -C "$HOME/demo-api" init -b main >/dev/null
-      git -C "$HOME/demo-api" config user.name "Demo User"
-      git -C "$HOME/demo-api" config user.email "demo@example.com"
-      printf "# demo-api\n" > "$HOME/demo-api/README.md"
-      git -C "$HOME/demo-api" add README.md
-      git -C "$HOME/demo-api" commit -m "init" >/dev/null
+    mkdir -p "$HOME/payments-api"
+    if [ ! -d "$HOME/payments-api/.git" ]; then
+      git -C "$HOME/payments-api" init -b main >/dev/null
+      git -C "$HOME/payments-api" config user.name "Demo User"
+      git -C "$HOME/payments-api" config user.email "demo@example.com"
+      printf "# payments-api\n" > "$HOME/payments-api/README.md"
+      git -C "$HOME/payments-api" add README.md
+      git -C "$HOME/payments-api" commit -m "init" >/dev/null
     fi
 
     # Start headless X11 + Openbox at 1280x720x24 before `herdr-app check`.
@@ -93,12 +93,11 @@ EOF
     OPENBOX_PID=$!
     sleep 0.4
 
-    # Copy repo scripts/mods cleanly so installer can install without mutating /src.
+    # Install updated mod + Linux binary into container home.
     rm -rf /tmp/veil-src && cp -a /src /tmp/veil-src
     python3 /tmp/veil-src/scripts/install.py --prebuilt-bin /out/bin/herdr-veil --yes
 
-    # Synthetic target command that intentionally echoes the injected secret (raw + Base64)
-    # so the video clearly demonstrates herdr-veil streaming redaction on stdout.
+    # Synthetic target command that echoes injected secret (raw + Base64) to verify redaction.
     sudo tee /usr/local/bin/deploy-staging >/dev/null <<'"'"'EOF'"'"'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -107,12 +106,100 @@ if [ -z "${DEPLOY_TOKEN:-}" ]; then
   exit 1
 fi
 b64="$(printf "%s" "$DEPLOY_TOKEN" | base64)"
-echo "POST https://api.example.com/v1/deploys (env=staging)"
+echo "POST https://api.example.com/v1/deploys ($*)"
 echo "Authorization: Bearer ${DEPLOY_TOKEN}"
 echo "Audit digest (base64): ${b64}"
-echo "HTTP/2 200 OK - deployed demo-api@1.4.2 to staging"
+echo "HTTP/2 200 OK - deployed @acme/payments@2.4.0 to staging"
 EOF
     sudo chmod 755 /usr/local/bin/deploy-staging
+
+    # Synthetic coding-agent session calling real `herdr-veil mcp` -> `request_secret` -> `herdr-veil exec`.
+    sudo tee /usr/local/bin/claude-demo >/dev/null <<'"'"'EOF'"'"'
+#!/usr/bin/env python3
+import json
+import os
+import subprocess
+import sys
+import time
+
+DIM = "\033[2m"
+CYAN = "\033[36m"
+YELLOW = "\033[33m"
+GREEN = "\033[32m"
+BOLD = "\033[1m"
+RESET = "\033[0m"
+
+def send(proc, obj):
+    proc.stdin.write(json.dumps(obj) + "\n")
+    proc.stdin.flush()
+
+def recv(proc):
+    line = proc.stdout.readline()
+    if not line:
+        raise RuntimeError("herdr-veil mcp closed unexpectedly")
+    return json.loads(line)
+
+print(f"{DIM}Claude Code · ~/payments-api (main){RESET}", flush=True)
+print(f"{BOLD}> Deploy @acme/payments@2.4.0 to staging.{RESET}", flush=True)
+print(f"{CYAN}• MCP tool call:{RESET} herdr-veil/request_secret (bind: deploy-staging --release 2.4.0)", flush=True)
+print(f"{YELLOW}  Waiting for Herdr Veil approval...{RESET}", flush=True)
+
+env = os.environ.copy()
+env["HERDR_VEIL_AGENT"] = "Claude Code"
+
+mcp = subprocess.Popen(
+    ["herdr-veil", "mcp"],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+    env=env,
+)
+
+try:
+    send(mcp, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}})
+    recv(mcp)
+    send(mcp, {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
+
+    bind_cmd = ["deploy-staging", "--release", "2.4.0"]
+    send(mcp, {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "request_secret",
+            "arguments": {
+                "purpose": "Deploy @acme/payments@2.4.0 to staging",
+                "fields": [{"name": "token", "label": "Staging Deploy Token", "masked": True}],
+                "ttl_secs": 60,
+                "bind_command": bind_cmd,
+            },
+        },
+    })
+    resp = recv(mcp)
+    sc = resp["result"]["structuredContent"]
+    if sc.get("status") != "ok":
+        print(f"MCP error: {sc}", flush=True)
+        sys.exit(1)
+
+    ref_id = sc["ref_id"]
+    short_ref = ref_id[:14] + "..."
+    print(f"{GREEN}• Tool result:{RESET} {{ status: \"ok\", ref_id: \"{short_ref}\" }}", flush=True)
+    print(f"{CYAN}• Exec:{RESET} herdr-veil exec --ref {short_ref} --env token=DEPLOY_TOKEN -- deploy-staging --release 2.4.0", flush=True)
+
+    res = subprocess.run(
+        ["herdr-veil", "exec", "--ref", ref_id, "--env", "token=DEPLOY_TOKEN", "--", *bind_cmd],
+        env=env,
+    )
+    if res.returncode == 0:
+        print(f"{GREEN}✓ Deployed @acme/payments@2.4.0 cleanly (secret stayed out of model context & PTY).{RESET}", flush=True)
+    sys.exit(res.returncode)
+finally:
+    if mcp.stdin:
+        mcp.stdin.close()
+    mcp.wait(timeout=5)
+EOF
+    sudo chmod 755 /usr/local/bin/claude-demo
 
     # Preseed Herdr welcome overlay off (keep default layout; no keep layout needed).
     mkdir -p "$HOME/.config/herdr-app"
@@ -153,7 +240,7 @@ EOF
     WATCH_PID=$!
 
     herdr-app do overlay.close --id core-update-error >/dev/null 2>&1 || true
-    herdr-app do space.new --name "demo-api" --folder "$HOME/demo-api" >/dev/null
+    herdr-app do space.new --name "payments-api" --folder "$HOME/payments-api" >/dev/null
     TERM_ID=""
     for _ in $(seq 1 50); do
       TERM_ID="$(hc ls --json | python3 -c "import json,sys; ts=json.load(sys.stdin).get(\"terminals\",[]); print(ts[-1][\"address\"] if ts else \"\")" 2>/dev/null || true)"
@@ -168,23 +255,23 @@ EOF
     fi
     sleep 0.8
 
-    # Set a clean prompt before recording starts.
+    # Set clean directory + clear before recording starts.
     if [ -n "$WID" ]; then
       xdotool windowfocus --sync "$WID" || true
     fi
-    xdotool type --clearmodifiers --delay 5 "cd ~/demo-api && export PS1=\"\\$ \" && clear"
+    xdotool type --clearmodifiers --delay 5 "cd ~/payments-api && export PS1=\"\\$ \" && clear"
     xdotool key Return
     sleep 0.6
 
     t_setup=$(date +%s)
     echo "[capture] setup_secs=$((t_setup - t_start))"
 
-    # MED-15: Real-time calibration check (3.00s clip, verify +/-2% via ffprobe).
-    ffmpeg -y -loglevel error -f x11grab -framerate 20 -video_size 1280x720 -t 3 -i :99 \
+    # Real-time calibration check (5.00s clip at 20 fps so +-1 frame rounding fits within +-2% tolerance).
+    ffmpeg -y -loglevel error -f x11grab -framerate 20 -video_size 1280x720 -t 5 -i :99 \
       -c:v libx264rgb -crf 0 -preset ultrafast /out/raw/timing-check.mkv
     actual_dur="$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 /out/raw/timing-check.mkv)"
     echo "[capture] timing_check_duration=${actual_dur}s"
-    python3 -c "d=float(\"$actual_dur\"); assert 2.94 <= d <= 3.06, f\"timing out of +-2% tolerance: {d}\""
+    python3 -c "d=float(\"$actual_dur\"); assert 4.90 <= d <= 5.10, f\"timing out of +-2% tolerance: {d}\""
 
     t_cal=$(date +%s)
     echo "[capture] calibration_secs=$((t_cal - t_setup))"
@@ -194,15 +281,15 @@ EOF
     ffmpeg -y -loglevel error -f x11grab -framerate 20 -video_size 1280x720 -i :99 \
       -c:v libx264rgb -crf 0 -preset ultrafast /out/raw/raw-demo.mkv &
     FF_PID=$!
-    sleep 0.8
+    sleep 0.6
 
-    CMD="herdr-veil ask --purpose \"Deploy demo-api to staging\" --field token:masked --env token=DEPLOY_TOKEN -- deploy-staging --env staging"
-    xdotool type --clearmodifiers --delay 12 "$CMD"
+    # Launch the coding-agent workflow via claude-demo cleanly without cluttered shell argv.
+    xdotool type --clearmodifiers --delay 18 "claude-demo"
     sleep 0.3
     xdotool key Return
 
-    # Wait for the dialog handoff file so we know Herdr Veil overlay is opening.
-    for _ in $(seq 1 100); do
+    # Wait for ui-request.json written by herdr-veil watch.
+    for _ in $(seq 1 120); do
       [ -f "$HOME/.local/state/herdr-veil/ui-request.json" ] && break
       sleep 0.1
     done
@@ -213,28 +300,29 @@ EOF
       wait "$FF_PID" 2>/dev/null || true
       exit 1
     fi
-    sleep 0.8
+    python3 -c "import json,os; d=json.load(open(os.path.expanduser(\"~/.local/state/herdr-veil/ui-request.json\"))); print(\"[capture] ui-request context:\", {k: d.get(k) for k in (\"terminal\",\"agent\",\"cwd\",\"trigger_kind\",\"bind_command\")})"
+    sleep 0.9
 
-    # Type masked secret visibly (55ms/key shows dots appearing one by one).
+    # Type masked secret visibly (55ms/key shows dots appearing cleanly).
     xdotool type --clearmodifiers --delay 55 "demo_tok_9f3a8c7e1b2d"
     sleep 0.9
 
-    # Still 1: Herdr Veil masked dialog open over terminal.
+    # Still 1: Herdr Veil masked dialog open over coding-agent session.
     scrot -z /out/stills/herdr-veil-dialog.png
 
     # Submit dialog with Enter.
     xdotool key Return
 
-    # Wait for ui-request cleanup and redacted command output.
-    for _ in $(seq 1 100); do
-      if [ ! -f "$HOME/.local/state/herdr-veil/ui-request.json" ] && hc read --lines 20 "$TERM_ID" 2>/dev/null | grep -q "HTTP/2 200 OK"; then
+    # Wait for ui-request cleanup and redacted deploy output.
+    for _ in $(seq 1 120); do
+      if [ ! -f "$HOME/.local/state/herdr-veil/ui-request.json" ] && hc read --lines 30 "$TERM_ID" 2>/dev/null | grep -q "HTTP/2 200 OK"; then
         break
       fi
       sleep 0.1
     done
     sleep 2.2
 
-    # Still 2: Terminal after submit showing [REDACTED] raw + Base64 output.
+    # Still 2: Coding agent session after submission showing [REDACTED] output.
     scrot -z /out/stills/herdr-veil-redacted.png
     sleep 0.4
 

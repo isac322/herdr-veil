@@ -639,6 +639,39 @@ pub fn collect_ancestor_pids() -> Vec<u32> {
     ancestors
 }
 
+/// Extracts `(agent, cwd)` from `hc get <terminal> --json` output, normalizing known
+/// coding-agent names while ignoring plain interactive shells.
+pub fn parse_terminal_context_json(bytes: &[u8]) -> Option<(Option<String>, Option<String>)> {
+    let val: Value = serde_json::from_slice(bytes).ok()?;
+    let obj = val.as_object()?;
+
+    let raw_agent = obj
+        .get("labels")
+        .and_then(Value::as_object)
+        .and_then(|l| l.get("t3.agent"))
+        .and_then(Value::as_str)
+        .or_else(|| obj.get("agent").and_then(Value::as_str))
+        .or_else(|| {
+            obj.get("foreground")
+                .and_then(Value::as_object)
+                .and_then(|fg| fg.get("name"))
+                .and_then(Value::as_str)
+        });
+    let agent = raw_agent.and_then(crate::askpass::normalize_agent_name);
+
+    let cwd = obj
+        .get("foreground")
+        .and_then(Value::as_object)
+        .and_then(|fg| fg.get("cwd"))
+        .and_then(Value::as_str)
+        .or_else(|| obj.get("cwd").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    Some((agent, cwd))
+}
+
 /// Thin wrapper around the `hc` (`herdr-core`) CLI.
 #[derive(Debug, Clone)]
 pub struct HcClient {
@@ -763,6 +796,28 @@ impl HcClient {
     /// Returns the configured executable path.
     pub fn bin(&self) -> &Path {
         &self.bin
+    }
+
+    /// Best-effort lookup of non-secret terminal context (`agent`, `cwd`) from `hc get <terminal> --json`.
+    pub async fn get_terminal_context(
+        &self,
+        terminal_wire: &str,
+    ) -> (Option<String>, Option<String>) {
+        if parse_terminal_address(terminal_wire).is_err() {
+            return (None, None);
+        }
+        let Ok(out) = Command::new(&self.bin)
+            .args(["get", terminal_wire, "--json"])
+            .stdin(Stdio::null())
+            .output()
+            .await
+        else {
+            return (None, None);
+        };
+        if !out.status.success() {
+            return (None, None);
+        }
+        parse_terminal_context_json(&out.stdout).unwrap_or((None, None))
     }
 
     /// Sets `key=value` on `terminal` via `hc label <terminal> <key>=<value>`.
@@ -1307,5 +1362,33 @@ esac
         assert_eq!(resolved.as_deref(), Some("t5m"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn terminal_context_parser_extracts_agent_and_cwd_and_ignores_plain_shell() {
+        let agent_json = br#"{
+            "address": "t4p",
+            "cwd": "/home/user/repo",
+            "foreground": {"name": "bash", "cwd": "/home/user/repo/api", "pid": 123},
+            "labels": {"t3.agent": "claude"}
+        }"#;
+        assert_eq!(
+            parse_terminal_context_json(agent_json),
+            Some((
+                Some("Claude Code".into()),
+                Some("/home/user/repo/api".into())
+            ))
+        );
+
+        let shell_only_json = br#"{
+            "address": "t1",
+            "cwd": "/tmp/work",
+            "foreground": {"name": "zsh", "cwd": "/tmp/work", "pid": 456},
+            "labels": {}
+        }"#;
+        assert_eq!(
+            parse_terminal_context_json(shell_only_json),
+            Some((None, Some("/tmp/work".into())))
+        );
     }
 }

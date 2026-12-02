@@ -1055,6 +1055,10 @@ mod tests {
             purpose: "Sudo test".into(),
             fields: vec![FieldSpec::secret("password", "Password")],
             bind_command: None,
+            trigger_kind: None,
+            caller_command: None,
+            agent: None,
+            cwd: None,
             ttl_secs: 60,
             expires_at_ms: 1_700_000_000_000,
         };
@@ -1340,6 +1344,10 @@ mod tests {
             purpose: "Fallback probe".into(),
             fields: vec![FieldSpec::secret("password", "Password")],
             bind_command: None,
+            trigger_kind: None,
+            caller_command: None,
+            agent: None,
+            cwd: None,
             ttl_secs: 60,
             expires_at_ms: 1_700_000_000_000,
         };

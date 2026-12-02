@@ -3,21 +3,63 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { props, closeOverlay, theme, checking, setBadge, notify, readTextFile, home } from "herdr";
+import {
+  props,
+  closeOverlay,
+  theme,
+  settings as hostSettings,
+  layout,
+  shared,
+  checking,
+  setBadge,
+  notify,
+  readTextFile,
+  home,
+} from "herdr";
 
 const HANDOFF_REL = "/.local/state/herdr-veil/ui-request.json";
+const CANCEL_REASON = "cancelled";
+const CLOSED_REASON = "closed";
 
 const SAMPLE = {
   req_id: "check",
-  machine: "mac-mini",
+  machine: null,
   terminal: "t1",
-  purpose: "Run sudo nixos-rebuild switch",
-  bind_command: ["sudo", "-A", "nixos-rebuild", "switch"],
-  fields: [{ name: "password", label: "Password", masked: true }],
+  agent: "Claude Code",
+  cwd: "~/infra",
+  trigger_kind: "askpass",
+  caller_command: "sudo -A nixos-rebuild switch",
+  purpose: "[sudo] password for user: — sudo -A nixos-rebuild switch",
+  bind_command: null,
+  fields: [{ name: "password", label: "[sudo] password for user:", masked: true }],
   bridge_url: "",
   token: "",
   deadline_ms: 0,
 };
+
+function isHexDark(hex) {
+  const clean = String(hex || "").replace(/^#/, "");
+  if (clean.length < 6) return true;
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  if (![r, g, b].every(Number.isFinite)) return true;
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b < 140;
+}
+
+function uiSizes() {
+  const hs = typeof hostSettings === "function" ? hostSettings() : null;
+  const raw = Number(hs?.ui_font_size);
+  const body = Number.isFinite(raw) && raw >= 9 && raw <= 24 ? raw : 13;
+  return {
+    title: Math.round((body + 0.5) * 10) / 10,
+    body,
+    control: Math.round((body - 0.5) * 10) / 10,
+    sub: Math.max(10, Math.round((body - 1) * 10) / 10),
+    meta: Math.max(9.5, Math.round((body - 2) * 10) / 10),
+    codeFamily: hs?.font_family || null,
+  };
+}
 
 function normalizeKey(ev) {
   const ks = ev?.keystroke || ev || {};
@@ -27,31 +69,209 @@ function normalizeKey(ev) {
   const alt = Boolean(mods.alt || mods.option);
   const platform = Boolean(mods.platform || mods.cmd || mods.command || mods.meta || mods.super);
   const shift = Boolean(mods.shift);
+  const fn = Boolean(mods.function);
   return {
     key,
     shift,
-    unmodified: !control && !alt && !platform && !Boolean(mods.function),
-    noPrimaryMods: !control && !alt && !platform && !Boolean(mods.function),
+    unmodified: !control && !alt && !platform && !fn,
+    noPrimaryMods: !control && !alt && !platform && !fn,
   };
 }
 
+function hasKeepLayoutNode(node) {
+  if (!node || typeof node !== "object") return false;
+  if (node.toast === "keep-toast") return true;
+  if (node.theme && (node.theme.dark === "keep" || node.theme.light === "keep-light")) return true;
+  const modName = node.content?.mod;
+  if (typeof modName === "string" && modName.startsWith("keep-")) return true;
+  if (Array.isArray(node.children)) {
+    for (const child of node.children) {
+      if (hasKeepLayoutNode(child)) return true;
+    }
+  }
+  return false;
+}
+
+function isKeepLayoutActive() {
+  try {
+    if (typeof layout === "function") {
+      const tree = layout();
+      if (hasKeepLayoutNode(tree?.root || tree)) return true;
+    }
+  } catch {}
+  try {
+    if (typeof shared === "function") {
+      if (shared("keep.settings") != null || shared("keep.sideW") != null) return true;
+    }
+  } catch {}
+  return false;
+}
+
 function palette() {
-  const t = theme() || {};
+  const tTok = (typeof theme === "function" ? theme() : null) || {};
+  const hs = typeof hostSettings === "function" ? hostSettings() : null;
+  const isDark =
+    typeof hs?.dark === "boolean"
+      ? hs.dark
+      : isHexDark(tTok.background || tTok.popover || "#09090b");
+
+  const canvas = tTok.canvas || tTok.background || (isDark ? "#08090b" : "#ffffff");
+  const chrome = tTok.chrome || (isDark ? "#0e1016" : "#f2f4f8");
+  const popover = tTok.popover || (isDark ? "#141821" : "#ffffff");
+  const raised = tTok.raised || (isDark ? "#1a202d" : "#e6eaf1");
+  const hover = tTok.hover || (isDark ? "#212838" : "#dde3ed");
+  const border = tTok.border || (isDark ? "#1c212c" : "#dde2ec");
+  const fg = tTok.foreground || (isDark ? "#f3f4f6" : "#111827");
+  const muted = tTok.muted || (isDark ? "#9ca3af" : "#4b5563");
+  const dim = tTok.dim || (isDark ? "#8b95a7" : "#525965");
+  const accent = tTok.accent || (isDark ? "#2563eb" : "#1d4ed8");
+  const accentText = tTok.accent_text || (isDark ? "#60a5fa" : "#1d4ed8");
+  const solid = tTok.solid || fg;
+  const solidFg = tTok.solid_foreground || (isDark ? "#08090b" : "#ffffff");
+  const blocked = tTok.blocked || (isDark ? "#f59e0b" : "#b45309");
+  const danger = tTok.ansi1 || (isDark ? "#f87171" : "#b91c1c");
+
   return {
-    popover: t.popover || "#141821",
-    background: t.background || "#08090b",
-    raised: t.raised || "#1a202d",
-    input: t.input || t.raised || "#1a202d",
-    border: t.border || "#2b3240",
-    fg: t.foreground || "#e4e7ec",
-    muted: t.muted || "#98a2b3",
-    dim: t.dim || "#667085",
-    accent: t.accent || "#2563eb",
-    solid: t.solid || t.accent || "#2563eb",
-    solidFg: t.solid_foreground || "#ffffff",
-    blocked: t.blocked || "#f59e0b",
-    danger: t.ansi1 || "#e06c75",
+    isDark,
+    canvas,
+    chrome,
+    popover,
+    raised,
+    hover,
+    input: tTok.input || raised,
+    codeBg: tTok.canvas || tTok.background || (isDark ? "#08090b" : "#f6f8fb"),
+    border,
+    borderStrong: isDark ? "#2d3548" : "#c5cddc",
+    floatEdge: isDark ? "#ffffff18" : "#0f172a1c",
+    rimTop: isDark ? "#ffffff20" : "#ffffffeb",
+    scrim: isDark ? "#020308a8" : "#0f172a4a",
+    fg,
+    muted,
+    dim,
+    accent,
+    accentText,
+    solid,
+    solidFg,
+    blocked,
+    blockedFg: "#ffffff",
+    blockedSurface: isDark ? "#291e08" : "#fef3c7",
+    blockedBorder: isDark ? "#5e4312" : "#fcd34d",
+    danger,
+    dangerSurface: isDark ? "#2e1215" : "#fee2e2",
   };
+}
+
+function resolveOrigin(req) {
+  const machine = typeof req.machine === "string" && req.machine.trim() ? req.machine.trim() : null;
+  const terminal = typeof req.terminal === "string" && req.terminal.trim() ? req.terminal.trim() : null;
+  const agent = typeof req.agent === "string" && req.agent.trim() ? req.agent.trim() : null;
+  const cwd = typeof req.cwd === "string" && req.cwd.trim() ? req.cwd.trim() : null;
+
+  const isRemote = Boolean(machine);
+  const who = agent || terminal || "local";
+  let where = "";
+  if (isRemote) {
+    where = cwd ? `${machine}:${cwd}` : terminal ? `${machine} · ${terminal}` : machine;
+  } else if (cwd) {
+    where = cwd;
+  } else if (agent) {
+    where = terminal ? `local · ${terminal}` : "local";
+  } else {
+    where = "local";
+  }
+
+  return { who, where, isRemote };
+}
+
+function isSudoCommand(req, cmdText) {
+  const text = `${req?.purpose || ""} ${cmdText || ""}`.toLowerCase();
+  return text.includes("sudo") || text.includes("[sudo]");
+}
+
+function buildActionButton(
+  c,
+  sz,
+  { id, label, variant = "secondary", flush = false, minW = null, disabled = false, onClick }
+) {
+  let bg = c.raised;
+  let fg = c.fg;
+  let hovBg = c.hover;
+
+  if (variant === "primary") {
+    bg = c.solid;
+    fg = c.solidFg;
+    hovBg = c.solid;
+  } else if (variant === "warn") {
+    bg = c.blocked;
+    fg = c.blockedFg;
+    hovBg = c.blocked;
+  }
+
+  if (disabled) {
+    bg = c.raised;
+    fg = c.dim;
+  }
+
+  let el = h_flex()
+    .flex_none()
+    .px(flush ? 14 : 12)
+    .rounded(flush ? 0 : 6)
+    .bg(bg)
+    .items_center()
+    .justify_center();
+
+  if (id) el = el.id(id);
+  el = flush ? el.h_full() : el.h(30);
+  if (minW != null) el = el.min_w(minW);
+
+  if (!disabled && variant === "secondary" && !flush) {
+    el = el.border_1().border_color(c.borderStrong);
+  }
+
+  if (!disabled) {
+    el = el
+      .cursor_pointer()
+      .hover((sh) => (variant === "secondary" ? sh.bg(hovBg) : sh.opacity(0.9)))
+      .on_mouse_down("left", (_ev, cx) => cx?.stop_propagation?.())
+      .on_click((ev, cx) => {
+        cx?.stop_propagation?.();
+        onClick?.(ev, cx);
+      });
+  } else {
+    el = el.opacity(0.6);
+  }
+
+  let txt = div().text_size(sz.control).text_color(fg).child(label);
+  txt = variant === "secondary" ? txt.font_medium() : txt.font_semibold();
+  return el.child(txt);
+}
+
+function buildFloatingCard(c, { id, width, isKeep, child }) {
+  let inner = v_flex()
+    .relative()
+    .w_full()
+    .bg(c.popover)
+    .rounded(8)
+    .overflow_hidden()
+    .child(child);
+
+  if (isKeep) {
+    inner = inner.child(div().absolute().top(0).left(0).right(0).h(1).bg(c.rimTop));
+  }
+
+  // Keep shadow_* on outer wrappers that do not clip with overflow_hidden.
+  const edgeCol = isKeep ? c.floatEdge : c.border;
+  const layer3 = div().w_full().rounded(8).shadow_lg().border_1().border_color(edgeCol).child(inner);
+  const layer2 = div().w_full().rounded(8).shadow_xl().child(layer3);
+  return div()
+    .id(id)
+    .relative()
+    .w(width)
+    .max_w("94%")
+    .rounded(8)
+    .shadow_2xl()
+    .on_mouse_down("left", (_e, cx) => cx?.stop_propagation?.())
+    .child(layer2);
 }
 
 export default class HerdrVeilDialog extends View {
@@ -82,12 +302,17 @@ export default class HerdrVeilDialog extends View {
       try {
         const raw = await readTextFile(home() + HANDOFF_REL);
         req = raw ? JSON.parse(raw) : null;
-      } catch (_err) {
+      } catch {
         req = null;
       }
       if (this._closed) return;
 
-      if (!req || !Array.isArray(req.fields) || req.fields.length === 0 || (req.deadline_ms && req.deadline_ms <= Date.now())) {
+      if (
+        !req ||
+        !Array.isArray(req.fields) ||
+        req.fields.length === 0 ||
+        (req.deadline_ms && req.deadline_ms <= Date.now())
+      ) {
         this.state = "empty";
         this.finished = true;
         c.notify();
@@ -149,14 +374,18 @@ export default class HerdrVeilDialog extends View {
     this.req = req;
     this.focusedIdx = 0;
     this.inputs = req.fields.map((field, idx) => {
-      const state = InputState.new({ placeholder: field.label || field.name });
+      const placeholder = field.masked === false ? field.label || field.name : "Password / token";
+      const state = InputState.new({ placeholder });
       state.set_masked(field.masked !== false);
-      state.on("focus", () => {
-        this.focusedIdx = idx;
+      state.on("focus", (_ev, c) => {
+        if (this.focusedIdx !== idx) {
+          this.focusedIdx = idx;
+          c?.notify?.();
+        }
       });
       state.on("submit", (_ev, c) => {
         if (idx + 1 < this.inputs.length) {
-          this.focusField(idx + 1);
+          this.focusField(idx + 1, c);
         } else {
           this.submit(c);
         }
@@ -173,11 +402,12 @@ export default class HerdrVeilDialog extends View {
     this.state = "form";
   }
 
-  focusField(idx) {
+  focusField(idx, cx = null) {
     if (this.inputs.length === 0) return;
     const bounded = ((idx % this.inputs.length) + this.inputs.length) % this.inputs.length;
     this.focusedIdx = bounded;
     this.inputs[bounded]?.focus();
+    cx?.notify?.();
   }
 
   toggleMask(idx, cx) {
@@ -213,8 +443,7 @@ export default class HerdrVeilDialog extends View {
       const val = this.inputs[i].value();
       if (!val) {
         this.error = "All fields are required.";
-        this.focusField(i);
-        cx?.notify?.();
+        this.focusField(i, cx);
         return;
       }
       payload[this.req.fields[i].name] = val;
@@ -251,7 +480,7 @@ export default class HerdrVeilDialog extends View {
     });
   }
 
-  cancel(reason, _cx) {
+  cancel(reason = CANCEL_REASON, _cx) {
     if (this.finished || !this.req) {
       closeOverlay(props()?.overlay);
       return;
@@ -273,7 +502,7 @@ export default class HerdrVeilDialog extends View {
 
     if (!this.finished && this.req && !checking()) {
       this.finished = true;
-      this.postCancelBeacon("closed");
+      this.postCancelBeacon(CLOSED_REASON);
     }
 
     this.clearInputs();
@@ -294,216 +523,396 @@ export default class HerdrVeilDialog extends View {
     const nk = normalizeKey(ev);
     if (nk.key === "escape" && nk.unmodified) {
       cx?.stop_propagation?.();
-      this.cancel("cancelled", cx);
+      this.cancel(CANCEL_REASON, cx);
     } else if (nk.key === "tab" && nk.noPrimaryMods && this.inputs.length > 0) {
       cx?.stop_propagation?.();
       const delta = nk.shift ? -1 : 1;
-      this.focusField(this.focusedIdx + delta);
-      cx?.notify?.();
+      this.focusField(this.focusedIdx + delta, cx);
     } else if (nk.key === "enter" && nk.unmodified && this.state === "form") {
       cx?.stop_propagation?.();
       if (this.focusedIdx + 1 < this.inputs.length) {
-        this.focusField(this.focusedIdx + 1);
+        this.focusField(this.focusedIdx + 1, cx);
       } else {
         this.submit(cx);
       }
     }
   }
 
-  render(_cx) {
-    const c = palette();
-    const req = this.req || SAMPLE;
-    const hostLabel = req.machine
-      ? `${req.machine}${req.terminal ? ` / ${req.terminal}` : ""}`
-      : req.terminal || "local";
-    const countdownText = this.remainingSecs != null ? `${this.remainingSecs}s` : null;
-    const countdownUrgent = this.remainingSecs != null && this.remainingSecs <= 15;
+  renderHeader(c, sz, { who, where, isRemote, isElevated, urgentText, isKeep }) {
+    const indicatorColor = isElevated ? c.blocked : c.accentText;
+    const badgeLabel = urgentText || (isRemote ? "Remote" : null);
 
-    return v_flex()
-      .id("herdr-veil-dialog")
-      .p(16)
-      .gap(12)
-      .bg(c.popover)
-      .border_1()
-      .border_color(c.border)
-      .rounded(8)
-      .track_focus(this.handle)
-      .on_key_down((ev, c2) => this.handleKeyDown(ev, c2))
+    let head = h_flex()
+      .flex_none()
+      .w_full()
+      .min_w(0)
+      .bg(c.chrome)
+      .justify_between();
+
+    if (isKeep) {
+      head = head.h(36).pl(12).pr(0).items_stretch().gap(6);
+    } else {
+      head = head.px(14).py(10).items_center().gap(8).border_b(1).border_color(c.border);
+    }
+
+    const left = h_flex()
+      .flex_1()
+      .min_w(0)
+      .overflow_hidden()
+      .items_center()
+      .gap(7)
+      .child(div().flex_none().w(7).h(7).rounded_full().bg(indicatorColor))
+      .child(div().flex_none().text_size(sz.title).font_semibold().text_color(c.fg).child(who))
       .child(
-        h_flex()
+        div()
+          .flex_1()
+          .min_w(0)
+          .overflow_hidden()
+          .text_size(sz.sub)
+          .text_color(isRemote ? c.blocked : c.muted)
+          .truncate()
+          .child(where)
+      );
+
+    let right = h_flex().flex_none().gap(0).items_stretch();
+    if (isKeep) right = right.h_full();
+    else right = right.items_center();
+
+    if (badgeLabel) {
+      const pill = div()
+        .px(7)
+        .py(2)
+        .rounded(4)
+        .bg(c.blockedSurface)
+        .border_1()
+        .border_color(c.blockedBorder)
+        .text_size(sz.meta)
+        .font_semibold()
+        .text_color(c.blocked)
+        .child(badgeLabel);
+      right = right.child(
+        isKeep ? h_flex().h_full().items_center().pr(8).child(pill) : pill
+      );
+    }
+
+    if (isKeep) {
+      right = right.child(
+        div()
+          .id("veil-close")
+          .flex_none()
+          .w(36)
+          .h_full()
+          .bg(c.raised)
+          .flex()
           .items_center()
-          .justify_between()
-          .gap(8)
-          .child(
-            div()
-              .text_size(15)
-              .font_semibold()
-              .text_color(c.fg)
-              .child("Herdr Veil — Blind Secret Handoff")
-          )
-          .children(
-            countdownText
-              ? [
-                  div()
-                    .px(8)
-                    .py(2)
-                    .rounded(4)
-                    .bg(c.raised)
-                    .border_1()
-                    .border_color(countdownUrgent ? c.blocked : c.border)
-                    .text_size(11)
-                    .font_medium()
-                    .text_color(countdownUrgent ? c.blocked : c.muted)
-                    .child(countdownText),
-                ]
-              : []
-          )
-      )
-      .child(
-        h_flex()
-          .items_center()
-          .gap(6)
-          .child(div().text_size(12).text_color(c.dim).child("Source:"))
-          .child(
-            div()
-              .px(6)
-              .py(2)
-              .rounded(4)
-              .bg(c.raised)
-              .text_size(11)
-              .font_medium()
-              .text_color(c.fg)
-              .child(hostLabel)
-          )
-      )
-      .child(
-        this.state === "empty"
-          ? div().text_size(13).text_color(c.muted).child("No active secret request.")
-          : div().text_size(13).text_color(c.fg).child(req.purpose || "")
-      )
-      .children(
-        req.bind_command?.length
-          ? [
-              v_flex()
-                .p(10)
-                .gap(4)
-                .rounded(6)
-                .bg(c.background)
-                .border_1()
-                .border_color(c.accent)
-                .child(
-                  div()
-                    .text_size(11)
-                    .font_semibold()
-                    .text_color(c.muted)
-                    .child("Approved command binding")
-                )
-                .child(
-                  div()
-                    .text_size(12)
-                    .font_medium()
-                    .text_color(c.fg)
-                    .child(req.bind_command.join(" "))
-                ),
-            ]
-          : []
-      )
-      .children(
+          .justify_center()
+          .cursor_pointer()
+          .hover((sh) => sh.bg(c.hover))
+          .on_mouse_down("left", (_e, cx) => cx?.stop_propagation?.())
+          .on_click((_e, cx) => {
+            cx?.stop_propagation?.();
+            this.cancel(CANCEL_REASON, cx);
+          })
+          .child(div().text_size(sz.title).font_medium().text_color(c.muted).child("×"))
+      );
+    }
+
+    return head.child(left).child(right);
+  }
+
+  renderBody(c, sz, req, { cmdText, isUnboundMcp, isKeep }) {
+    const showPurpose = req.trigger_kind !== "askpass" || !cmdText;
+
+    let body = v_flex().w_full().bg(c.popover).px(isKeep ? 14 : 16).py(14).gap(11);
+
+    if (this.state === "empty") {
+      return body.child(
+        div().text_size(sz.body).text_color(c.muted).child("No active secret request.")
+      );
+    }
+
+    if (showPurpose && req.purpose) {
+      body = body.child(div().text_size(sz.body).text_color(c.fg).child(req.purpose));
+    }
+
+    if (cmdText) {
+      let cmdBox = div()
+        .w_full()
+        .bg(c.codeBg)
+        .rounded(isKeep ? 0 : 6)
+        .px(11)
+        .py(9)
+        .when(!isKeep, (el) => el.border_1().border_color(c.border))
+        .child(
+          div()
+            .text_size(sz.sub)
+            .text_color(c.fg)
+            .when(Boolean(sz.codeFamily), (el) => el.font_family(sz.codeFamily))
+            .child(cmdText)
+        );
+      body = body.child(cmdBox);
+    }
+
+    if (isUnboundMcp) {
+      const warnBox = h_flex()
+        .w_full()
+        .bg(c.blockedSurface)
+        .rounded(isKeep ? 0 : 6)
+        .overflow_hidden()
+        .items_stretch()
+        .when(isKeep, (el) => el.child(div().w(2).flex_none().self_stretch().bg(c.blocked)))
+        .when(!isKeep, (el) => el.border_1().border_color(c.blockedBorder))
+        .child(
+          div()
+            .flex_1()
+            .px(10)
+            .py(7)
+            .text_size(sz.sub)
+            .text_color(c.blocked)
+            .child("Not locked to a single command.")
+        );
+      body = body.child(warnBox);
+    }
+
+    if (this.inputs.length > 0) {
+      body = body.children(
         this.inputs.map((inputState, idx) => {
           const field = req.fields[idx];
+          const focused = this.focusedIdx === idx;
+          let rowWrap = h_flex()
+            .w_full()
+            .bg(c.input)
+            .rounded(isKeep ? 0 : 6)
+            .overflow_hidden()
+            .border_1()
+            .border_color(focused ? c.accent : isKeep ? "#00000000" : c.borderStrong);
+
+          if (isKeep) {
+            rowWrap = rowWrap
+              .h(34)
+              .pl(10)
+              .pr(0)
+              .gap(0)
+              .items_stretch()
+              .child(h_flex().flex_1().min_w(0).items_center().child(Input.new(inputState).flex_1().min_w(0)))
+              .child(
+                div()
+                  .id(`veil-toggle-${idx}`)
+                  .flex_none()
+                  .h_full()
+                  .px(10)
+                  .bg(c.raised)
+                  .flex()
+                  .items_center()
+                  .justify_center()
+                  .cursor_pointer()
+                  .hover((sh) => sh.bg(c.hover))
+                  .on_mouse_down("left", (_e, cx) => cx?.stop_propagation?.())
+                  .on_click((_ev, c2) => {
+                    c2?.stop_propagation?.();
+                    this.toggleMask(idx, c2);
+                  })
+                  .child(
+                    div()
+                      .text_size(sz.meta)
+                      .font_medium()
+                      .text_color(c.muted)
+                      .child(this.revealed[idx] ? "Hide" : "Show")
+                  )
+              );
+          } else {
+            rowWrap = rowWrap
+              .pl(10)
+              .pr(6)
+              .py(4)
+              .gap(6)
+              .items_center()
+              .child(Input.new(inputState).flex_1().min_w(0))
+              .child(
+                div()
+                  .id(`veil-toggle-${idx}`)
+                  .flex_none()
+                  .px(8)
+                  .py(3)
+                  .rounded(4)
+                  .bg(c.raised)
+                  .border_1()
+                  .border_color(c.borderStrong)
+                  .cursor_pointer()
+                  .hover((sh) => sh.bg(c.hover))
+                  .on_mouse_down("left", (_e, cx) => cx?.stop_propagation?.())
+                  .on_click((_ev, c2) => {
+                    c2?.stop_propagation?.();
+                    this.toggleMask(idx, c2);
+                  })
+                  .child(
+                    div()
+                      .text_size(sz.meta)
+                      .font_medium()
+                      .text_color(c.fg)
+                      .child(this.revealed[idx] ? "Hide" : "Show")
+                  )
+              );
+          }
+
           return v_flex()
             .gap(4)
             .child(
               div()
-                .text_size(12)
-                .font_medium()
+                .text_size(sz.sub)
+                .font_semibold()
                 .text_color(c.muted)
                 .child(field.label || field.name)
             )
-            .child(
-              h_flex()
-                .gap(8)
-                .items_center()
-                .child(
-                  div()
-                    .flex_1()
-                    .px(8)
-                    .py(4)
-                    .rounded(4)
-                    .bg(c.input)
-                    .border_1()
-                    .border_color(this.focusedIdx === idx ? c.accent : c.border)
-                    .child(Input.new(inputState))
-                )
-                .child(
-                  div()
-                    .id(`veil-toggle-${idx}`)
-                    .px(8)
-                    .py(5)
-                    .rounded(4)
-                    .bg(c.raised)
-                    .border_1()
-                    .border_color(c.border)
-                    .text_size(11)
-                    .font_medium()
-                    .text_color(c.fg)
-                    .cursor_pointer()
-                    .on_click((_ev, c2) => this.toggleMask(idx, c2))
-                    .child(this.revealed[idx] ? "Hide" : "Show")
-                )
-            );
+            .child(rowWrap);
+        })
+      );
+    }
+
+    if (this.error) {
+      body = body.child(
+        div()
+          .w_full()
+          .px(10)
+          .py(7)
+          .rounded(isKeep ? 0 : 6)
+          .bg(c.dangerSurface)
+          .when(!isKeep, (el) => el.border_1().border_color(c.danger))
+          .text_size(sz.sub)
+          .text_color(c.danger)
+          .child(this.error)
+      );
+    }
+
+    return body;
+  }
+
+  renderFooter(c, sz, { isKeep, isElevatedAction }) {
+    let foot = h_flex()
+      .flex_none()
+      .w_full()
+      .min_w(0)
+      .bg(c.chrome)
+      .justify_between();
+
+    if (isKeep) {
+      foot = foot.h(36).pl(12).pr(0).items_stretch().gap(8);
+    } else {
+      foot = foot.px(14).py(10).items_center().gap(8).border_t(1).border_color(c.border);
+    }
+
+    const leftNote = div().text_size(sz.meta).text_color(c.dim).child("Memory only");
+
+    let rightActions = h_flex().flex_none();
+    if (isKeep) rightActions = rightActions.h_full().gap(0).items_stretch();
+    else rightActions = rightActions.gap(8).items_center();
+
+    if (this.state === "empty") {
+      rightActions = rightActions.child(
+        buildActionButton(c, sz, {
+          id: "veil-cancel",
+          label: "Close",
+          variant: "secondary",
+          flush: isKeep,
+          minW: isKeep ? 78 : null,
+          onClick: (_ev, c2) => closeOverlay(props()?.overlay),
+        })
+      );
+      return foot.child(leftNote).child(rightActions);
+    }
+
+    const isBusy = this.state === "submitting";
+    const submitLabel = isBusy ? "Sending..." : isElevatedAction ? "Authorize" : "Submit";
+    const submitVariant = isElevatedAction ? "warn" : "primary";
+
+    rightActions = rightActions
+      .child(
+        buildActionButton(c, sz, {
+          id: "veil-cancel",
+          label: "Cancel",
+          variant: "secondary",
+          flush: isKeep,
+          minW: isKeep ? 78 : null,
+          disabled: isBusy,
+          onClick: (_ev, c2) => this.cancel(CANCEL_REASON, c2),
         })
       )
-      .children(
-        this.error
-          ? [
-              div()
-                .px(8)
-                .py(6)
-                .rounded(4)
-                .bg(c.raised)
-                .border_1()
-                .border_color(c.danger)
-                .text_size(12)
-                .text_color(c.danger)
-                .child(this.error),
-            ]
-          : []
+      .child(
+        buildActionButton(c, sz, {
+          id: "veil-submit",
+          label: submitLabel,
+          variant: submitVariant,
+          flush: isKeep,
+          minW: isKeep ? 90 : null,
+          disabled: isBusy,
+          onClick: (_ev, c2) => this.submit(c2),
+        })
+      );
+
+    return foot.child(leftNote).child(rightActions);
+  }
+
+  render(_cx) {
+    const c = palette();
+    const sz = uiSizes();
+    const isKeep = isKeepLayoutActive();
+    const req = this.req || SAMPLE;
+    const origin = resolveOrigin(req);
+
+    const hasBind = Array.isArray(req.bind_command) && req.bind_command.length > 0;
+    const cmdText = hasBind
+      ? req.bind_command.join(" ")
+      : typeof req.caller_command === "string" && req.caller_command.trim()
+        ? req.caller_command.trim()
+        : "";
+    const isUnboundMcp = req.trigger_kind === "mcp" && !hasBind;
+    const isSudo = isSudoCommand(req, cmdText);
+    const isElevated = origin.isRemote || isSudo || isUnboundMcp;
+    const isElevatedAction = isSudo || isUnboundMcp;
+    const urgentText =
+      this.remainingSecs != null && this.remainingSecs <= 15 ? `${this.remainingSecs}s` : null;
+
+    const cardContent = v_flex()
+      .w_full()
+      .bg(c.popover)
+      .child(
+        this.renderHeader(c, sz, {
+          who: origin.who,
+          where: origin.where,
+          isRemote: origin.isRemote,
+          isElevated,
+          urgentText,
+          isKeep,
+        })
+      )
+      .child(this.renderBody(c, sz, req, { cmdText, isUnboundMcp, isKeep }))
+      .child(this.renderFooter(c, sz, { isKeep, isElevatedAction }));
+
+    return div()
+      .id("herdr-veil-frame")
+      .relative()
+      .size_full()
+      .flex()
+      .items_center()
+      .justify_center()
+      .p(24)
+      .track_focus(this.handle)
+      .on_key_down((ev, c2) => this.handleKeyDown(ev, c2))
+      .child(
+        div()
+          .id("herdr-veil-scrim")
+          .absolute()
+          .inset_0()
+          .bg(c.scrim)
+          .on_mouse_down("left", (_e, cx) => cx?.stop_propagation?.())
       )
       .child(
-        h_flex()
-          .justify_end()
-          .gap(8)
-          .child(
-            div()
-              .id("veil-cancel")
-              .px(12)
-              .py(6)
-              .rounded(4)
-              .bg(c.raised)
-              .border_1()
-              .border_color(c.border)
-              .text_size(12)
-              .font_medium()
-              .text_color(c.fg)
-              .cursor_pointer()
-              .on_click((_ev, c2) => this.cancel("cancelled", c2))
-              .child("Cancel")
-          )
-          .child(
-            div()
-              .id("veil-submit")
-              .px(12)
-              .py(6)
-              .rounded(4)
-              .bg(c.solid)
-              .text_size(12)
-              .font_semibold()
-              .text_color(c.solidFg)
-              .cursor_pointer()
-              .on_click((_ev, c2) => this.submit(c2))
-              .child(this.state === "submitting" ? "Sending..." : "Submit")
-          )
+        buildFloatingCard(c, {
+          id: "herdr-veil-dialog",
+          width: 470,
+          isKeep,
+          child: cardContent,
+        })
       );
   }
 }

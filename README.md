@@ -1,10 +1,10 @@
 # herdr-veil
 
-Keep passwords, API tokens, and sudo passphrases out of AI coding agent prompts, transcripts, logs, and disk. When an agent or command needs a credential, `herdr-veil` opens a masked input dialog inside [Herdr](https://herdr.dev) and injects the secret straight into the target child process (`--env`, `--stdin`, or Unix `--fd`), on the local machine or any remote `hc` host across Linux, macOS, and Windows.
+Keep passwords, API tokens, and sudo passphrases out of AI coding agent prompts, transcripts, logs, and disk. When an agent (`claude`, `codex`, `omp`, `agy`) or command needs a credential, `herdr-veil` opens a masked input sheet inside [Herdr](https://herdr.dev) and injects the secret straight into the target child process (`--env`, `--stdin`, or Unix `--fd`), locally or on any remote `hc` host across Linux, macOS, and Windows.
 
-![herdr-veil prompting in Herdr.app with a masked dialog and redacting secret output in the terminal](assets/media/clips/herdr-veil-demo.png)
+![herdr-veil prompting from a coding agent inside Herdr.app and redacting secret output in the terminal](assets/media/clips/herdr-veil-demo.png)
 
-*Recorded in `herdr-app`: requesting a staging deploy token, typing into the masked dialog, injecting via memory, and redacting both raw and Base64 output on `stdout`.*
+*Recorded in `herdr-app`: a synthetic Claude Code session calls `herdr-veil mcp` (`request_secret`) for a bound `deploy-staging` command, takes a masked token through the Herdr dialog, executes `herdr-veil exec`, and redacts both raw and Base64 token values on `stdout`.*
 
 ## Install with an agent
 
@@ -35,15 +35,19 @@ On MCP calls, `request_secret` supports `bind_command`. The dialog shows the exa
 
 ## Inside Herdr
 
-When a request arrives from any local or remote terminal, `herdr-veil watch` wakes on the `veil.req` terminal label, opens a one-shot loopback endpoint (`127.0.0.1` with a per-request 256-bit Bearer token), and pops the `Herdr Veil` dialog over the current workspace:
+When a secret request arrives from a local or remote terminal, `herdr-veil watch` wakes on the `veil.req` terminal label, opens a one-shot `127.0.0.1` loopback listener with a per-request 256-bit Bearer token, and opens the `Herdr Veil` modal over the active workspace:
 
-![Herdr Veil dialog showing source terminal, purpose, bound command, masked input, and countdown timer](assets/media/stills/herdr-veil-dialog.png)
+![Herdr Veil dialog showing agent name, working directory, bound command, and masked input](assets/media/stills/herdr-veil-dialog.png)
 
-The dialog displays the source terminal address (`t1`), the agent's stated `purpose`, the approved command binding, masked inputs with an explicit `Show` toggle, and a live countdown timer (up to 300 seconds by default).
+The dialog keeps only what you need to decide:
 
-As soon as you press Enter or click `Submit`, the dialog closes, `herdr-veil watch` shuts down the temporary HTTP listener and pipes the bytes straight to the waiting terminal via `hc exec [-i]`, and Herdr confirms delivery in memory. Any accidental echo of the secret or its Base64 or URL-encoded form in `stdout` or `stderr` is replaced with `[REDACTED]`:
+- **Origin header**: active agent (or terminal ID fallback) and working directory or remote `machine:cwd`, inheriting Herdr's current `theme()` palette and `settings()` typography. When the `herdr-keep` layout is active, it automatically switches to `herdr-keep`'s full-bleed header, sharp `0px` buttons, and flush close control.
+- **Purpose and command**: the stated `purpose` and locked `bind_command` (or askpass caller command), with a warning whenever an MCP call is not bound to a single command.
+- **Calm controls**: masked input with an explicit `Show`/`Hide` toggle, a countdown badge shown only in the last 15 seconds, and two clean actions (`Cancel` returns `Esc` immediately and tells MCP agents to stop and wait for your next instruction instead of retrying).
 
-![Terminal after submission showing redacted stdout lines and the memory-only delivery notification](assets/media/stills/herdr-veil-redacted.png)
+After submission, `herdr-veil watch` closes the ephemeral HTTP port at once and streams the bytes through `hc exec [-i]`. Any accidental echo of the secret or its Base64 or URL-encoded form on `stdout` or `stderr` becomes `[REDACTED]`:
+
+![Coding agent terminal after submission showing [REDACTED] stdout lines and the memory-only delivery toast](assets/media/stills/herdr-veil-redacted.png)
 
 ## Why herdr-veil
 
@@ -207,6 +211,8 @@ Run the test suite after source edits:
 
 ```bash
 cargo test
+node tests/test_mod_dialog.mjs
+python3 -m unittest tests/test_install_py.py
 ```
 
 Licensed under the MIT License (see [Cargo.toml](Cargo.toml)).

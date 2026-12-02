@@ -173,6 +173,14 @@ pub struct RequestMetadata {
     pub fields: Vec<FieldSpec>,
     #[serde(default)]
     pub bind_command: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
     pub ttl_secs: u64,
     #[serde(default)]
     pub expires_at_ms: u64,
@@ -189,6 +197,14 @@ pub struct UiHandoffDescriptor {
     pub purpose: String,
     #[serde(default)]
     pub bind_command: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
     pub fields: Vec<FieldSpec>,
     pub bridge_url: String,
     pub token: Zeroizing<String>,
@@ -203,6 +219,10 @@ impl fmt::Debug for UiHandoffDescriptor {
             .field("terminal", &self.terminal)
             .field("purpose", &self.purpose)
             .field("bind_command", &self.bind_command)
+            .field("trigger_kind", &self.trigger_kind)
+            .field("caller_command", &self.caller_command)
+            .field("agent", &self.agent)
+            .field("cwd", &self.cwd)
             .field("fields", &self.fields)
             .field("bridge_url", &self.bridge_url)
             .field("token", &REDACTED_DEBUG)
@@ -523,6 +543,10 @@ mod tests {
             purpose: "Sudo package install".into(),
             fields: vec![FieldSpec::secret("password", "Password")],
             bind_command: Some(vec!["sudo".into(), "-A".into(), "true".into()]),
+            trigger_kind: Some("askpass".into()),
+            caller_command: Some("sudo -A true".into()),
+            agent: Some("Claude Code".into()),
+            cwd: Some("~/infra".into()),
             ttl_secs: 60,
             expires_at_ms: 1_700_000_060_000,
         };
@@ -532,6 +556,14 @@ mod tests {
         let json = serde_json::to_string(&meta).unwrap();
         let parsed: RequestMetadata = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, meta);
+
+        // Legacy v1 JSON without optional context fields must still deserialize cleanly.
+        let legacy_json = r#"{"req_id":"req_0123456789abcdef0123456789abcdef","machine":null,"terminal":"t1","purpose":"Legacy prompt","fields":[{"name":"secret","label":"Secret","masked":true}],"bind_command":null,"ttl_secs":60,"expires_at_ms":1700000060000}"#;
+        let legacy_parsed: RequestMetadata = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy_parsed.trigger_kind, None);
+        assert_eq!(legacy_parsed.caller_command, None);
+        assert_eq!(legacy_parsed.agent, None);
+        assert_eq!(legacy_parsed.cwd, None);
     }
 
     #[test]
@@ -592,6 +624,10 @@ mod tests {
             terminal: Some("t3".into()),
             purpose: "Authenticate deploy".into(),
             bind_command: Some(vec!["deploy".into(), "--prod".into()]),
+            trigger_kind: Some("mcp".into()),
+            caller_command: None,
+            agent: Some("Codex".into()),
+            cwd: Some("/srv/deploy".into()),
             fields: vec![FieldSpec {
                 name: "api_token".into(),
                 label: "API Token".into(),
@@ -605,6 +641,8 @@ mod tests {
         let dbg = format!("{desc:?}");
         assert!(!dbg.contains("super-secret-bearer-token-value"));
         assert!(dbg.contains("[REDACTED]"));
+        assert!(dbg.contains("Codex"));
+        assert!(dbg.contains("/srv/deploy"));
 
         let json = serde_json::to_string(&desc).unwrap();
         let parsed: UiHandoffDescriptor = serde_json::from_str(&json).unwrap();

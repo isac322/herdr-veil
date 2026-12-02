@@ -16,7 +16,10 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
 
-use crate::askpass::{DialogRequestOutcome, request_dialog_delivery, wait_for_termination_signal};
+use crate::askpass::{
+    DialogRequestOutcome, RequestContext, current_display_cwd, detect_agent_from_env,
+    request_dialog_delivery_with_context, wait_for_termination_signal,
+};
 use crate::ipc::{self, IpcError, VaultIpcServer};
 use crate::protocol::{
     DeliverMessage, FieldSpec, ProtocolError, RequestSecretResult, SecretBundle,
@@ -253,6 +256,14 @@ fn parse_request_secret_args(raw: Value) -> Result<ParsedRequestSecret, String> 
     })
 }
 
+fn format_cancel_message(reason: &str) -> String {
+    if matches!(reason.trim(), "" | "cancelled" | "closed") {
+        "Cancelled by user. Stop and wait for the user's next instruction instead of retrying automatically.".to_owned()
+    } else {
+        reason.to_owned()
+    }
+}
+
 fn format_tool_result(result: &RequestSecretResult, is_error: bool) -> Value {
     let text = serde_json::to_string(result).unwrap_or_else(|_| {
         r#"{"status":"error","message":"failed to serialize result"}"#.to_owned()
@@ -290,13 +301,20 @@ where
     };
 
     let bind_argv = binding.as_ref().map(|b| b.argv.clone());
-    let outcome = request_dialog_delivery(
+    let req_ctx = RequestContext {
+        trigger_kind: Some("mcp".to_owned()),
+        caller_command: None,
+        agent: detect_agent_from_env(),
+        cwd: current_display_cwd(),
+    };
+    let outcome = request_dialog_delivery_with_context(
         runtime_dir,
         hc,
         &terminal,
         purpose,
         fields,
         bind_argv.clone(),
+        req_ctx,
         ttl.as_secs(),
         timeout,
         shutdown,
@@ -326,7 +344,9 @@ where
             }
         }
         Ok(DialogRequestOutcome::Message(DeliverMessage::Cancel { reason, .. })) => {
-            let res = RequestSecretResult::Cancelled { message: reason };
+            let res = RequestSecretResult::Cancelled {
+                message: format_cancel_message(&reason),
+            };
             Ok(format_tool_result(&res, true))
         }
         Ok(DialogRequestOutcome::Message(DeliverMessage::Timeout { .. }))
@@ -566,6 +586,17 @@ mod tests {
                 "bind_command": []
             }))
             .is_err()
+        );
+    }
+
+    #[test]
+    fn plain_cancel_reason_instructs_agent_to_stop_and_wait() {
+        assert!(format_cancel_message("cancelled").contains("Stop and wait"));
+        assert!(format_cancel_message("closed").contains("Stop and wait"));
+        assert!(format_cancel_message("").contains("Stop and wait"));
+        assert_eq!(
+            format_cancel_message("herdr_app_unavailable"),
+            "herdr_app_unavailable"
         );
     }
 }
