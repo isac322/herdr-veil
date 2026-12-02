@@ -2,7 +2,9 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::io::{self, Write as _};
+use std::io;
+#[cfg(unix)]
+use std::io::Write as _;
 use std::process::{ExitCode, Stdio};
 use std::sync::Arc;
 
@@ -17,6 +19,7 @@ use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::process::Command;
 use tokio::sync::Mutex;
+#[cfg(unix)]
 use tokio::task::JoinSet;
 use zeroize::{Zeroize, Zeroizing};
 

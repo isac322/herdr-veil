@@ -1,6 +1,8 @@
 //! `herdr-core` (`hc`) signaling, event/snapshot parsing, and stdin-pipe delivery bridge.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
+#[cfg(unix)]
+use std::collections::HashSet;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -607,11 +609,11 @@ fn read_ppid_unix(pid: u32) -> Option<u32> {
 /// Collects the current process PID and its ancestor PIDs up to PID 1.
 pub fn collect_ancestor_pids() -> Vec<u32> {
     let mut ancestors = Vec::new();
-    let mut seen = HashSet::new();
-    let mut pid = std::process::id();
 
     #[cfg(unix)]
     {
+        let mut seen = HashSet::new();
+        let mut pid = std::process::id();
         for _ in 0..64 {
             if pid == 0 || !seen.insert(pid) {
                 break;
@@ -632,7 +634,6 @@ pub fn collect_ancestor_pids() -> Vec<u32> {
 
     #[cfg(not(unix))]
     {
-        let _ = (&mut seen, pid);
         ancestors.push(std::process::id());
     }
 

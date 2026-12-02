@@ -1018,7 +1018,9 @@ pub use platform::{mcp_socket_path, socket_path};
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{FieldSpec, generate_req_id};
+    #[cfg(unix)]
+    use crate::protocol::FieldSpec;
+    use crate::protocol::generate_req_id;
     use std::collections::BTreeMap;
 
     struct TempRuntimeDir {
