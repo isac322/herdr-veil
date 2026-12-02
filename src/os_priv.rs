@@ -1603,7 +1603,7 @@ mod platform_win {
 
     pub fn open_exclusive_private(path: &Path) -> io::Result<File> {
         let sd = OwnerOnlySecurityDescriptor::for_current_user()?;
-        let mut attrs = SECURITY_ATTRIBUTES {
+        let attrs = SECURITY_ATTRIBUTES {
             nLength: u32::try_from(std::mem::size_of::<SECURITY_ATTRIBUTES>())
                 .map_err(|_| io::Error::other("SECURITY_ATTRIBUTES size overflow"))?,
             lpSecurityDescriptor: sd.as_ptr(),

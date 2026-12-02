@@ -3,7 +3,9 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
-use std::io::{self, Read as _, Write as _};
+#[cfg(unix)]
+use std::io::Read as _;
+use std::io::{self, Write as _};
 use std::path::Path;
 use std::process::{Command as StdCommand, ExitCode, Stdio};
 use std::sync::{Arc, OnceLock};
@@ -1023,17 +1025,14 @@ fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
-    if meta.is_dir() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        (meta.permissions().mode() & 0o111) != 0
+        !meta.is_dir() && (meta.permissions().mode() & 0o111) != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        !meta.is_dir()
     }
 }
 
