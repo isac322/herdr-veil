@@ -16,7 +16,8 @@ use herdr_veil::askpass::RequestCleanupGuard;
 use herdr_veil::os_priv::{open_pty_pair, set_nonblocking};
 use herdr_veil::remote::HcClient;
 use herdr_veil::status::{
-    BLOCKED_MSG, ProgramStatus, STATUS_LABEL, StatusTakeover, encode_saved, open_terminal_pty,
+    BLOCKED_MSG, ProgramStatus, STATUS_LABEL, SavedRecord, StatusTakeover, encode_saved,
+    open_terminal_pty,
 };
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -107,13 +108,46 @@ impl Drop for Terminal {
     }
 }
 
-/// Mock `hc` whose `get` prints the JSON currently stored in `state.json`, or hangs once
-/// [`MockHc::stall`] was called.
+/// Mock `hc` (Python): `get` prints `state.json`, `label` stores labels in it like
+/// `herdr-core`. Every call is logged. `stall` makes calls hang, `slow` delays them, and
+/// `fail_labels` makes `label` fail.
 struct MockHc {
     root: PathBuf,
     state: PathBuf,
     client: HcClient,
 }
+
+const MOCK_HC: &str = r#"import json, os, sys, time
+root = sys.argv[1]
+args = sys.argv[2:]
+with open(os.path.join(root, "calls"), "a") as f:
+    f.write(" ".join(args) + "\n")
+if os.path.exists(os.path.join(root, "stall")):
+    time.sleep(60)
+if os.path.exists(os.path.join(root, "slow")):
+    time.sleep(0.4)
+path = os.path.join(root, "state.json")
+with open(path) as f:
+    state = json.load(f)
+if args[:1] == ["get"] and args[2:3] == ["--json"]:
+    print(json.dumps(state))
+    sys.exit(0)
+if args[:1] == ["label"]:
+    if os.path.exists(os.path.join(root, "fail_labels")):
+        sys.exit(1)
+    labels = state.setdefault("labels", {})
+    for pair in args[2:]:
+        key, value = pair.split("=", 1)
+        if value:
+            labels[key] = value
+        else:
+            labels.pop(key, None)
+    with open(path + ".tmp", "w") as f:
+        json.dump(state, f)
+    os.replace(path + ".tmp", path)
+    sys.exit(0)
+sys.exit(2)
+"#;
 
 impl MockHc {
     fn new() -> Self {
@@ -124,11 +158,12 @@ impl MockHc {
         ));
         fs::create_dir_all(&root).unwrap();
         let state = root.join("state.json");
+        fs::write(&state, "{}").unwrap();
+        fs::write(root.join("mock_hc.py"), MOCK_HC).unwrap();
         let bin = root.join("hc");
         let script = format!(
-            "#!/bin/sh\necho \"$*\" >> '{root}/calls'\n[ \"$1\" = get ] && [ \"$3\" = --json ] || exit 2\n[ -e '{root}/stall' ] && exec sleep 60\n[ -e '{root}/slow' ] && sleep 0.4\ncat '{state}'\n",
-            root = root.display(),
-            state = state.display()
+            "#!/bin/sh\nexec python3 '{root}/mock_hc.py' '{root}' \"$@\"\n",
+            root = root.display()
         );
         // Write from a child process so parallel test forks never inherit a writable FD (ETXTBSY).
         let mut writer = Command::new("/bin/sh")
@@ -151,20 +186,38 @@ impl MockHc {
         }
     }
 
+    fn read_state(&self) -> serde_json::Value {
+        serde_json::from_str(&fs::read_to_string(&self.state).unwrap()).unwrap()
+    }
+
+    /// Sets the terminal's pid and root status, keeping its labels except `veil.req`.
     fn set(&self, pid: u32, status: &str) {
         self.set_owned(pid, status, None);
     }
 
     /// Like [`Self::set`], with the terminal's `veil.req` label naming the owning request.
     fn set_owned(&self, pid: u32, status: &str, owner: Option<&str>) {
-        let labels = owner.map_or_else(String::new, |o| {
-            format!(r#","labels":{{"veil.req":"{o}"}}"#)
+        let mut labels = self.read_state()["labels"].clone();
+        if !labels.is_object() {
+            labels = serde_json::json!({});
+        }
+        let map = labels.as_object_mut().unwrap();
+        match owner {
+            Some(o) => map.insert("veil.req".into(), o.into()),
+            None => map.remove("veil.req"),
+        };
+        let state = serde_json::json!({
+            "address": "t7",
+            "state": "live",
+            "pid": pid,
+            "status": serde_json::from_str::<serde_json::Value>(status).unwrap(),
+            "labels": labels,
         });
-        fs::write(
-            &self.state,
-            format!(r#"{{"address":"t7","state":"live","pid":{pid},"status":{status}{labels}}}"#),
-        )
-        .unwrap();
+        fs::write(&self.state, state.to_string()).unwrap();
+    }
+
+    fn label(&self, key: &str) -> Option<String> {
+        self.read_state()["labels"][key].as_str().map(str::to_owned)
     }
 
     fn calls(&self) -> String {
@@ -177,6 +230,10 @@ impl MockHc {
 
     fn slow(&self) {
         fs::write(self.root.join("slow"), "").unwrap();
+    }
+
+    fn fail_labels(&self) {
+        fs::write(self.root.join("fail_labels"), "").unwrap();
     }
 }
 
@@ -371,12 +428,18 @@ async fn a_superseding_request_adopts_the_takeover_and_restores_last() {
     a.restore(&hc.client).await;
     assert!(term.drain().is_empty());
 
+    assert!(
+        hc.label(STATUS_LABEL).is_some(),
+        "A leaves the saved record to B"
+    );
+
     hc.set_owned(term.pid(), &blocked_status("codex"), None);
     b.restore(&hc.client).await;
     assert_eq!(
         String::from_utf8(term.drain()).unwrap(),
         "\x1b]7501;app=codex:state=working\x07"
     );
+    assert_eq!(hc.label(STATUS_LABEL), None, "B retires it");
 }
 
 #[tokio::test]
@@ -473,6 +536,7 @@ async fn an_interrupted_request_heals_a_takeover_left_for_it() {
         String::from_utf8(term.drain()).unwrap(),
         "\x1b]7501;app=codex:state=working\x07"
     );
+    assert_eq!(hc.label(STATUS_LABEL), None);
 
     // Healing never touches a root that shows anything else.
     hc.set_owned(term.pid(), r#"{"app":"codex","state":"idle"}"#, None);
@@ -481,29 +545,92 @@ async fn an_interrupted_request_heals_a_takeover_left_for_it() {
 }
 
 #[tokio::test]
-async fn a_takeover_saves_the_replaced_record_for_adopters() {
+async fn a_takeover_saves_the_replaced_record_and_retires_it_after_restoring() {
     let mut term = Terminal::spawn();
     let hc = MockHc::new();
-    hc.set(
+    let working = r#"{"app":"claude-code","msg":"1 shell still running","state":"working"}"#;
+    hc.set_owned(term.pid(), working, Some(REQ_A));
+    let a = StatusTakeover::begin(&hc.client, "t7", REQ_A)
+        .await
+        .expect("takeover");
+    term.drain();
+    let saved = encode_saved(&SavedRecord {
+        req: REQ_A.into(),
+        status: ProgramStatus {
+            state: "working".into(),
+            app: Some("claude-code".into()),
+            msg: Some("1 shell still running".into()),
+            ..ProgramStatus::default()
+        },
+    });
+    assert_eq!(hc.label(STATUS_LABEL), saved);
+
+    hc.set_owned(term.pid(), &blocked_status("claude-code"), None);
+    a.restore(&hc.client).await;
+    assert!(!term.drain().is_empty(), "restored");
+    assert_eq!(hc.label(STATUS_LABEL), None, "retired after the restore");
+}
+
+#[tokio::test]
+async fn a_skipped_restore_still_retires_the_saved_record() {
+    let mut term = Terminal::spawn();
+    let hc = MockHc::new();
+    hc.set_owned(
         term.pid(),
-        r#"{"app":"claude-code","msg":"1 shell still running","state":"working"}"#,
+        r#"{"app":"omp","state":"working"}"#,
+        Some(REQ_A),
+    );
+    let a = StatusTakeover::begin(&hc.client, "t7", REQ_A)
+        .await
+        .expect("takeover");
+    term.drain();
+    assert!(hc.label(STATUS_LABEL).is_some());
+
+    // The user interrupted the agent: it reported idle, which wins.
+    hc.set_owned(term.pid(), r#"{"app":"omp","state":"idle"}"#, None);
+    a.restore(&hc.client).await;
+    assert!(term.drain().is_empty());
+    assert_eq!(hc.label(STATUS_LABEL), None);
+}
+
+#[tokio::test]
+async fn a_failed_save_takes_nothing_over() {
+    let mut term = Terminal::spawn();
+    let hc = MockHc::new();
+    hc.set_owned(
+        term.pid(),
+        r#"{"app":"codex","state":"working"}"#,
+        Some(REQ_A),
+    );
+    hc.fail_labels();
+    assert!(
+        StatusTakeover::begin(&hc.client, "t7", REQ_A)
+            .await
+            .is_none()
+    );
+    assert!(
+        term.drain().is_empty(),
+        "no blocked record without a backup"
+    );
+}
+
+#[tokio::test]
+async fn healing_retires_a_saved_record_whose_takeover_is_gone() {
+    let mut term = Terminal::spawn();
+    let hc = MockHc::new();
+    hc.set_owned(
+        term.pid(),
+        r#"{"app":"codex","state":"working"}"#,
+        Some(REQ_A),
     );
     let _a = StatusTakeover::begin(&hc.client, "t7", REQ_A)
         .await
         .expect("takeover");
     term.drain();
-    let saved = encode_saved(&ProgramStatus {
-        state: "working".into(),
-        app: Some("claude-code".into()),
-        msg: Some("1 shell still running".into()),
-        ..ProgramStatus::default()
-    })
-    .unwrap();
-    assert!(
-        hc.calls()
-            .lines()
-            .any(|l| l == format!("label t7 {STATUS_LABEL}={saved}")),
-        "calls: {}",
-        hc.calls()
-    );
+
+    // The agent reported again and the owner went away without retiring its backup.
+    hc.set_owned(term.pid(), r#"{"app":"codex","state":"done"}"#, None);
+    StatusTakeover::heal(&hc.client, "t7", REQ_B).await;
+    assert!(term.drain().is_empty());
+    assert_eq!(hc.label(STATUS_LABEL), None);
 }
