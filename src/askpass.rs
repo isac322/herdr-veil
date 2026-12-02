@@ -12,7 +12,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::ipc::{self, IpcError, RequestListener};
 use crate::protocol::{DeliverMessage, FieldSpec, ProtocolError, RequestMetadata, generate_req_id};
 use crate::remote::{HcClient, RemoteError, VEIL_REQUEST_LABEL};
-use crate::status::{SavedLabel, StatusTakeover};
+use crate::status::{Retire, StatusTakeover};
 
 /// Default timeout in seconds for an `askpass` prompt.
 pub const DEFAULT_ASKPASS_TIMEOUT_SECS: u64 = 300;
@@ -141,8 +141,8 @@ pub struct RequestCleanupGuard {
     status: Option<StatusTakeover>,
     /// Whether the takeover (or, without one, healing) has been settled.
     status_settled: bool,
-    /// Backup labels still to retire; kept until each clear completes.
-    retire: Vec<SavedLabel>,
+    /// Backup labels still to retire; kept until the clear completes.
+    retire: Option<Retire>,
     cleaned: bool,
 }
 
@@ -157,7 +157,7 @@ impl RequestCleanupGuard {
             label_set: false,
             status: None,
             status_settled: false,
-            retire: Vec::new(),
+            retire: None,
             cleaned: false,
         }
     }
@@ -200,9 +200,9 @@ impl RequestCleanupGuard {
             }
             self.status_settled = true;
         }
-        while let Some(label) = self.retire.last() {
-            label.clear(&self.hc).await;
-            self.retire.pop();
+        if let Some(retire) = &self.retire {
+            retire.clear(&self.hc).await;
+            self.retire = None;
         }
         self.cleaned = true;
     }
@@ -229,8 +229,8 @@ impl Drop for RequestCleanupGuard {
                 self.retire = StatusTakeover::heal_blocking(&self.hc, &self.terminal, &self.req_id);
             }
         }
-        for label in self.retire.drain(..) {
-            label.clear_blocking(&self.hc);
+        if let Some(retire) = self.retire.take() {
+            retire.clear_blocking(&self.hc);
         }
     }
 }

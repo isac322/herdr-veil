@@ -250,8 +250,8 @@ impl Drop for MockHc {
 
 /// Runs [`StatusTakeover::heal`] and retires what it returns, like request cleanup does.
 async fn heal(hc: &MockHc, req_id: &str) {
-    for label in StatusTakeover::heal(&hc.client, "t7", req_id).await {
-        label.clear(&hc.client).await;
+    if let Some(retire) = StatusTakeover::heal(&hc.client, "t7", req_id).await {
+        retire.clear(&hc.client).await;
     }
 }
 
@@ -313,7 +313,7 @@ async fn marks_working_agent_blocked_then_restores_its_exact_record() {
     assert_eq!(
         String::from_utf8(term.drain()).unwrap(),
         format!(
-            "\x1b]7501;app=claude-code:msg={}:state=working\x07",
+            "\x18\x1b]7501;app=claude-code:msg={}:state=working\x07",
             STANDARD.encode("1 shell still running")
         )
     );
@@ -356,7 +356,7 @@ async fn restores_even_when_the_core_has_not_parsed_the_takeover_yet() {
     takeover.restore(&hc.client).await;
     assert_eq!(
         String::from_utf8(term.drain()).unwrap(),
-        "\x1b]7501;app=codex:state=working\x07"
+        "\x18\x1b]7501;app=codex:state=working\x07"
     );
 }
 
@@ -449,7 +449,7 @@ async fn a_superseding_request_adopts_the_takeover_and_restores_last() {
     b.restore(&hc.client).await;
     assert_eq!(
         String::from_utf8(term.drain()).unwrap(),
-        "\x1b]7501;app=codex:state=working\x07"
+        "\x18\x1b]7501;app=codex:state=working\x07"
     );
     assert_eq!(hc.label(&status_label(REQ_A)), None, "B retires it");
 }
@@ -509,7 +509,7 @@ async fn aborted_cleanup_still_restores_from_drop() {
     }
     assert_eq!(
         String::from_utf8(out).unwrap(),
-        "\x1b]7501;app=codex:state=working\x07"
+        "\x18\x1b]7501;app=codex:state=working\x07"
     );
 }
 
@@ -546,7 +546,7 @@ async fn an_interrupted_request_heals_a_takeover_left_for_it() {
     heal(&hc, REQ_B).await;
     assert_eq!(
         String::from_utf8(term.drain()).unwrap(),
-        "\x1b]7501;app=codex:state=working\x07"
+        "\x18\x1b]7501;app=codex:state=working\x07"
     );
     assert_eq!(hc.label(&status_label(REQ_A)), None);
 
@@ -690,10 +690,28 @@ async fn healing_settles_a_takeover_that_may_still_be_pending() {
     assert_eq!(
         String::from_utf8(term.drain()).unwrap(),
         format!(
-            "\x1b]7501;app=codex:msg={}:state=working\x07",
+            "\x18\x1b]7501;app=codex:msg={}:state=working\x07",
             STANDARD.encode("1 shell still running")
         ),
         "the saved record is asserted again, ending any pending report"
     );
     assert_eq!(hc.label(&status_label(REQ_A)), None);
+}
+
+#[tokio::test]
+async fn a_settled_takeover_also_retires_stale_backups() {
+    let mut term = Terminal::spawn();
+    let hc = MockHc::new();
+    let working = r#"{"app":"codex","state":"working"}"#;
+    hc.set_owned(term.pid(), working, Some(REQ_A));
+    hc.put_label(&status_label(REQ_B), "stale");
+    let a = StatusTakeover::begin(&hc.client, "t7", REQ_A)
+        .await
+        .expect("takeover");
+    term.drain();
+
+    hc.set_owned(term.pid(), &blocked_status("codex"), None);
+    a.restore(&hc.client).await;
+    assert_eq!(hc.label(&status_label(REQ_A)), None);
+    assert_eq!(hc.label(&status_label(REQ_B)), None);
 }
