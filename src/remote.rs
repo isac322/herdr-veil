@@ -89,11 +89,16 @@ impl fmt::Display for TerminalAddress {
 
 /// Splits a terminal address into optional machine name and local terminal ID.
 pub fn parse_terminal_address(raw: &str) -> Result<TerminalAddress, RemoteError> {
-    if raw.is_empty() || raw.chars().any(char::is_whitespace) {
+    if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(RemoteError::InvalidAddress(raw.to_owned()));
     }
     if let Some((machine, terminal)) = raw.rsplit_once('/') {
-        if machine.is_empty() || machine.contains('/') || terminal.is_empty() {
+        if machine.is_empty()
+            || machine.contains('/')
+            || machine.starts_with('-')
+            || terminal.is_empty()
+            || terminal.starts_with('-')
+        {
             return Err(RemoteError::InvalidAddress(raw.to_owned()));
         }
         Ok(TerminalAddress {
@@ -101,6 +106,9 @@ pub fn parse_terminal_address(raw: &str) -> Result<TerminalAddress, RemoteError>
             terminal: terminal.to_owned(),
         })
     } else {
+        if raw.starts_with('-') {
+            return Err(RemoteError::InvalidAddress(raw.to_owned()));
+        }
         Ok(TerminalAddress {
             machine: None,
             terminal: raw.to_owned(),
@@ -590,17 +598,22 @@ fn read_ppid_proc(pid: u32) -> Option<u32> {
 
 #[cfg(unix)]
 fn read_ppid_unix(pid: u32) -> Option<u32> {
-    if let Ok(out) = std::process::Command::new("ps")
+    #[cfg(target_os = "linux")]
+    if let Some(ppid) = read_ppid_proc(pid) {
+        return Some(ppid);
+    }
+    let ps_bin = if cfg!(target_os = "macos") {
+        "/bin/ps"
+    } else {
+        "ps"
+    };
+    if let Ok(out) = std::process::Command::new(ps_bin)
         .args(["-o", "ppid=", "-p", &pid.to_string()])
         .stdin(Stdio::null())
         .output()
         && out.status.success()
         && let Ok(ppid) = String::from_utf8_lossy(&out.stdout).trim().parse::<u32>()
     {
-        return Some(ppid);
-    }
-    #[cfg(target_os = "linux")]
-    if let Some(ppid) = read_ppid_proc(pid) {
         return Some(ppid);
     }
     None
@@ -1152,8 +1165,19 @@ mod tests {
             }
         );
 
-        for bad in ["", "t5 m", "/t7", "mac/", "a/b/t7", "mac/t 7"] {
-            assert!(parse_terminal_address(bad).is_err(), "bad={bad}");
+        for bad in [
+            "",
+            "t5 m",
+            "/t7",
+            "mac/",
+            "a/b/t7",
+            "mac/t 7",
+            "-t5m",
+            "-mac/t7",
+            "mac/-t7",
+            "mac/t\x007",
+        ] {
+            assert!(parse_terminal_address(bad).is_err(), "bad={bad:?}");
         }
     }
 

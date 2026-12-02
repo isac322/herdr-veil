@@ -180,8 +180,9 @@ pub fn derive_redaction_patterns<'a>(
 }
 
 /// Chunk-boundary-safe streaming multi-pattern redactor.
+#[derive(Clone)]
 pub struct StreamingRedactor {
-    automaton: Option<AhoCorasick>,
+    automaton: Option<Arc<AhoCorasick>>,
     max_pattern_len: usize,
     pending: Zeroizing<Vec<u8>>,
 }
@@ -223,10 +224,26 @@ impl StreamingRedactor {
         patterns.clear();
 
         Ok(Self {
-            automaton: Some(automaton),
+            automaton: Some(Arc::new(automaton)),
             max_pattern_len,
-            pending: Zeroizing::new(Vec::with_capacity(max_pattern_len * 2)),
+            pending: Zeroizing::new(Vec::with_capacity(
+                (max_pattern_len * 2).max(STREAM_CHUNK_BYTES + max_pattern_len),
+            )),
         })
+    }
+
+    /// Builds a paired `(stdout, stderr)` redactor sharing a single compiled automaton.
+    pub fn new_pair<'a>(
+        secrets: impl IntoIterator<Item = &'a [u8]>,
+        config: &RedactorConfig,
+    ) -> Result<(Self, Self), ExecError> {
+        let first = Self::new(secrets, config)?;
+        let second = Self {
+            automaton: first.automaton.clone(),
+            max_pattern_len: first.max_pattern_len,
+            pending: Zeroizing::new(Vec::with_capacity(first.pending.capacity())),
+        };
+        Ok((first, second))
     }
 
     /// Processes an incoming chunk and appends guaranteed-safe redacted bytes to `out`.
@@ -562,91 +579,6 @@ fn env_value_os_string(bytes: &[u8]) -> std::ffi::OsString {
     std::ffi::OsString::from(s)
 }
 
-#[cfg(unix)]
-mod unix_fd {
-    use std::io;
-    use std::os::fd::{FromRawFd as _, OwnedFd, RawFd};
-
-    use tokio::process::Command;
-
-    fn set_cloexec(fd: RawFd) -> io::Result<()> {
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-        if flags < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-
-    pub(super) fn make_cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-        let mut fds = [-1 as RawFd; 2];
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // Wrap immediately so any early error closes both ends.
-        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-        set_cloexec(fds[0])?;
-        set_cloexec(fds[1])?;
-        Ok((read_fd, write_fd))
-    }
-
-    /// Registers `pre_exec` FD remapping using strictly async-signal-safe `libc` calls.
-    pub(super) fn install_fd_remap(cmd: &mut Command, mut mapping: Vec<(RawFd, i32)>) {
-        if mapping.is_empty() {
-            return;
-        }
-        let max_dst = mapping.iter().map(|&(_, dst)| dst).max().unwrap_or(0);
-        // SAFETY: Closure performs only async-signal-safe fcntl/dup2/close calls
-        // on valid pipe FDs held open in the parent until spawn returns.
-        unsafe {
-            cmd.pre_exec(move || {
-                // First move any source FD that collides with another target FD
-                // above `max_dst` so subsequent `dup2` calls cannot clobber it.
-                for i in 0..mapping.len() {
-                    let src = mapping[i].0;
-                    let self_dst = mapping[i].1;
-                    let collides = src != self_dst && mapping.iter().any(|&(_, dst)| dst == src);
-                    if collides {
-                        let moved = libc::fcntl(src, libc::F_DUPFD_CLOEXEC, max_dst + 1);
-                        if moved < 0 {
-                            return Err(io::Error::last_os_error());
-                        }
-                        let _ = libc::close(src);
-                        mapping[i].0 = moved;
-                    }
-                }
-
-                for &(src, dst) in &mapping {
-                    if src == dst {
-                        let flags = libc::fcntl(dst, libc::F_GETFD);
-                        if flags < 0 {
-                            return Err(io::Error::last_os_error());
-                        }
-                        if libc::fcntl(dst, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
-                            return Err(io::Error::last_os_error());
-                        }
-                    } else {
-                        loop {
-                            if libc::dup2(src, dst) >= 0 {
-                                break;
-                            }
-                            let err = io::Error::last_os_error();
-                            if err.raw_os_error() != Some(libc::EINTR) {
-                                return Err(err);
-                            }
-                        }
-                        let _ = libc::close(src);
-                    }
-                }
-                Ok(())
-            });
-        }
-    }
-}
-
 /// Executes `spec` with secrets from `secrets`, injecting only into the child and
 /// streaming `stdout`/`stderr` through chunk-boundary-safe redactors.
 pub async fn execute_with_secrets<WOut, WErr>(
@@ -683,14 +615,15 @@ where
         }
     }
 
-    let stdout_redactor = StreamingRedactor::new(secrets.values(), &spec.redactor_config)?;
-    let stderr_redactor = StreamingRedactor::new(secrets.values(), &spec.redactor_config)?;
+    let (stdout_redactor, stderr_redactor) =
+        StreamingRedactor::new_pair(secrets.values(), &spec.redactor_config)?;
     drop(secrets);
 
     let mut cmd = Command::new(&spec.command[0]);
     cmd.args(&spec.command[1..]);
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
+    cmd.kill_on_drop(true);
     if stdin_payload.is_some() {
         cmd.stdin(Stdio::piped());
     } else if spec.inherit_stdin {
@@ -712,12 +645,12 @@ where
         let mut writers = Vec::with_capacity(fd_payloads.len());
 
         for (target_fd, payload) in fd_payloads {
-            let (read_fd, write_fd) = unix_fd::make_cloexec_pipe()?;
+            let (read_fd, write_fd) = crate::os_priv::make_cloexec_pipe()?;
             mapping.push((read_fd.as_raw_fd(), target_fd));
             read_fds.push(read_fd);
             writers.push((write_fd, payload));
         }
-        unix_fd::install_fd_remap(&mut cmd, mapping);
+        crate::os_priv::install_fd_remap(&mut cmd, mapping);
         (read_fds, writers)
     };
 
@@ -728,6 +661,7 @@ where
     };
 
     let mut child = cmd.spawn().map_err(ExecError::SpawnFailed)?;
+    drop(cmd);
 
     #[cfg(unix)]
     drop(read_fds_to_drop);

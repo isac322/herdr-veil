@@ -14,7 +14,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
 
 use crate::askpass::{
     DialogRequestOutcome, RequestContext, current_display_cwd, detect_agent_from_env,
@@ -422,13 +422,14 @@ where
         None
     };
 
-    let mut lines = BufReader::new(reader).lines();
+    const MAX_MCP_LINE_BYTES: usize = 1024 * 1024;
+    let mut lines = BufReader::new(reader);
     tokio::pin!(shutdown);
 
     loop {
         let line_opt = tokio::select! {
             _ = &mut shutdown => None,
-            res = lines.next_line() => res?,
+            res = ipc::read_bounded_line(&mut lines, MAX_MCP_LINE_BYTES) => res?,
         };
         let Some(line) = line_opt else {
             break;
@@ -482,7 +483,7 @@ where
                 Ok(call) if call.name == REQUEST_SECRET_TOOL => match active.as_ref() {
                     Some(active_vault) => {
                         let mut tool_stop = active_vault.srv_stop_tx.subscribe();
-                        match handle_request_secret(
+                        let call_fut = handle_request_secret(
                             call.arguments,
                             &runtime_dir,
                             &hc,
@@ -490,9 +491,17 @@ where
                             async move {
                                 let _ = tool_stop.wait_for(|v| *v).await;
                             },
-                        )
-                        .await
-                        {
+                        );
+                        tokio::pin!(call_fut);
+                        let call_res = tokio::select! {
+                            res = &mut call_fut => res,
+                            _ = &mut shutdown => {
+                                let _ = active_vault.srv_stop_tx.send(true);
+                                let _ = tokio::time::timeout(Duration::from_secs(2), &mut call_fut).await;
+                                break;
+                            }
+                        };
+                        match call_res {
                             Ok(result) => JsonRpcResponse::ok(id, result),
                             Err((code, msg)) => JsonRpcResponse::err(id, code, msg),
                         }
@@ -619,6 +628,127 @@ mod tests {
         assert_eq!(
             format_cancel_message("herdr_app_unavailable"),
             "herdr_app_unavailable"
+        );
+    }
+
+    struct TestDir(PathBuf);
+    impl TestDir {
+        fn new(tag: &str) -> Self {
+            let id = crate::protocol::generate_instance_id().unwrap_or_else(|_| "0".into());
+            let short = &id[..id.len().min(8)];
+            let name = format!("hv-m-{tag}-{}-{short}", std::process::id());
+            let path = if cfg!(unix) {
+                PathBuf::from(format!("/tmp/{name}"))
+            } else {
+                std::env::temp_dir().join(name)
+            };
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_mcp_request_line_fails_with_message_too_large() {
+        let dir = TestDir::new("oversized");
+        let big = vec![b'a'; (1024 * 1024) + 64];
+        let mut out = Vec::new();
+        let err = run_mcp_io(
+            std::io::Cursor::new(big),
+            &mut out,
+            dir.0.clone(),
+            HcClient::new("/nonexistent-hc-bin"),
+            std::future::pending(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, McpError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::InvalidData),
+            "unexpected error variant: {err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_interrupts_pending_request_secret_promptly_and_cleans_label() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use tokio::io::AsyncWriteExt as _;
+
+        let dir = TestDir::new("shutdown");
+        let runtime_dir = dir.0.join("rt");
+        let log_path = dir.0.join("hc.log");
+        let hc_path = dir.0.join("hc");
+        let ppid = crate::os_priv::parent_pid();
+        let script = format!(
+            "#!/bin/sh\n\
+             echo \"$*\" >> '{}'\n\
+             case \"$1\" in\n\
+               ls) printf '[{{\"address\":\"t1\",\"state\":\"live\",\"pid\":{ppid}}}]\\n' ;;\n\
+               get) printf '{{\"address\":\"t1\",\"state\":\"live\",\"pid\":{ppid},\"labels\":{{}}}}\\n' ;;\n\
+               *) exit 0 ;;\n\
+             esac\n",
+            log_path.display()
+        );
+        std::fs::write(&hc_path, script).unwrap();
+        std::fs::set_permissions(&hc_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let (mut stdin_tx, stdin_rx) = tokio::io::duplex(4096);
+        let (stdout_tx, _stdout_rx) = tokio::io::duplex(4096);
+        let notify = std::sync::Arc::new(tokio::sync::Notify::new());
+        let notify_wait = notify.clone();
+
+        let srv_task = tokio::spawn(async move {
+            run_mcp_io(
+                stdin_rx,
+                stdout_tx,
+                runtime_dir,
+                HcClient::new(hc_path),
+                async move { notify_wait.notified().await },
+            )
+            .await
+        });
+
+        let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"request_secret","arguments":{"purpose":"Interrupt test","timeout_secs":120}}}"#;
+        stdin_tx.write_all(call.as_bytes()).await.unwrap();
+        stdin_tx.write_all(b"\n").await.unwrap();
+        stdin_tx.flush().await.unwrap();
+
+        // Wait until mock hc logs `label <term> veil.req=`.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            assert!(
+                !srv_task.is_finished(),
+                "mcp task exited early before request_secret started"
+            );
+            let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+            if log.contains("label ") && log.contains("veil.req=") {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for veil.req label set; log={log}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let start = tokio::time::Instant::now();
+        notify.notify_one();
+        let res = tokio::time::timeout(Duration::from_secs(3), srv_task)
+            .await
+            .expect("shutdown should interrupt pending request_secret promptly")
+            .unwrap();
+        assert!(res.is_ok(), "unexpected mcp error: {res:?}");
+        assert!(start.elapsed() < Duration::from_secs(3));
+
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(
+            log.lines().any(|line| line.ends_with("veil.req=")),
+            "expected empty veil.req= cleanup in hc log, got:\n{log}"
         );
     }
 }

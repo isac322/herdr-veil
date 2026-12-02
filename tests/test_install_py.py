@@ -316,6 +316,115 @@ class InstallerTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             mod.safe_extract_tar_gz(link_tar, extract_link)
 
+    def test_atomic_binary_replace_swaps_inode(self) -> None:
+        self.bin_dir.mkdir(parents=True, exist_ok=True)
+        dest_bin = self.bin_dir / BIN_NAME
+        dest_bin.write_text("#!/bin/sh\necho old\n", encoding="utf-8")
+        old_ino = dest_bin.stat().st_ino
+
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(INSTALL_PY),
+                "--agent-only",
+                "--prebuilt-bin",
+                str(self.fake_bin),
+                "--bin-dir",
+                str(self.bin_dir),
+                "--app-home",
+                str(self.app_home),
+                "--yes",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        new_ino = dest_bin.stat().st_ino
+        if not IS_WINDOWS:
+            self.assertNotEqual(old_ino, new_ino)
+        self.assertIn("fake-herdr-veil", dest_bin.read_text(encoding="utf-8"))
+
+    def test_package_release_produces_deterministic_archive(self) -> None:
+        pkg_py = REPO_ROOT / "scripts" / "package_release.py"
+        out1 = self.root / "pkg1.tar.gz"
+        out2 = self.root / "pkg2.tar.gz"
+        for out_file in (out1, out2):
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    str(pkg_py),
+                    "--target",
+                    "aarch64-apple-darwin",
+                    "--binary",
+                    str(self.fake_bin),
+                    "--out",
+                    str(out_file),
+                    "--source-date-epoch",
+                    "1704067200",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+        h1 = hashlib.sha256(out1.read_bytes()).hexdigest()
+        h2 = hashlib.sha256(out2.read_bytes()).hexdigest()
+        self.assertEqual(h1, h2)
+
+        with tarfile.open(out1, "r:gz") as tf:
+            names = tf.getnames()
+            self.assertIn("herdr-veil/mods/herdr-veil/main.js", names)
+            self.assertIn("herdr-veil/scripts/install.py", names)
+            self.assertIn("herdr-veil/agents/SKILL.md", names)
+            for member in tf.getmembers():
+                self.assertEqual(member.mtime, 1704067200)
+                self.assertEqual(member.uid, 0)
+                self.assertEqual(member.gid, 0)
+
+    def test_release_attestation_flags_dry_run_and_required_failure(self) -> None:
+        dry_req = subprocess.run(
+            [
+                sys.executable,
+                str(INSTALL_PY),
+                "--release",
+                "--require-attestation",
+                "--bin-dir",
+                str(self.bin_dir),
+                "--app-home",
+                str(self.app_home),
+                "--dry-run",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(dry_req.returncode, 0, dry_req.stderr)
+        self.assertIn("gh attestation verify", dry_req.stdout)
+
+        mod = _load_install_module()
+        sample = self.root / "att.tar.gz"
+        sample.write_bytes(b"payload")
+        old_path = os.environ.get("PATH", "")
+        try:
+            os.environ["PATH"] = ""
+            with self.assertRaises(SystemExit):
+                mod.verify_gh_attestation(
+                    sample,
+                    "isac322/herdr-veil",
+                    require_attestation=True,
+                    skip_attestation=False,
+                )
+            mod.verify_gh_attestation(
+                sample,
+                "isac322/herdr-veil",
+                require_attestation=False,
+                skip_attestation=True,
+            )
+        finally:
+            os.environ["PATH"] = old_path
+
 
 if __name__ == "__main__":
     unittest.main()

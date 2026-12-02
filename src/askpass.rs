@@ -59,7 +59,7 @@ pub fn askpass_timeout() -> Duration {
 
 #[cfg(target_os = "linux")]
 fn read_parent_cmdline_os() -> Option<String> {
-    let ppid = unsafe { libc::getppid() };
+    let ppid = crate::os_priv::parent_pid();
     if ppid <= 1 {
         return None;
     }
@@ -78,12 +78,13 @@ fn read_parent_cmdline_os() -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn read_parent_cmdline_os() -> Option<String> {
-    let ppid = unsafe { libc::getppid() };
+    let ppid = crate::os_priv::parent_pid();
     if ppid <= 1 {
         return None;
     }
-    let out = std::process::Command::new("ps")
+    let out = std::process::Command::new("/bin/ps")
         .args(["-o", "args=", "-p", &ppid.to_string()])
+        .stdin(std::process::Stdio::null())
         .output()
         .ok()?;
     if !out.status.success() {

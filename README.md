@@ -167,10 +167,11 @@ python3 install.py --release --start-service
 rm -f install.py
 ```
 
-Or verify and extract an archive manually:
+Or verify checksums and SLSA provenance before extracting an archive manually:
 
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing
+gh attestation verify herdr-veil-<os>-<arch>.tar.gz --repo isac322/herdr-veil
 tar -xzf herdr-veil-<os>-<arch>.tar.gz
 cd herdr-veil
 python3 scripts/install.py --start-service

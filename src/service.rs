@@ -149,6 +149,9 @@ Type=simple\n\
 ExecStart={escaped_bin} watch\n\
 Restart=on-failure\n\
 RestartSec=2\n\
+LimitCORE=0\n\
+UMask=0077\n\
+NoNewPrivileges=yes\n\
 \n\
 [Install]\n\
 WantedBy=default.target\n"
@@ -304,14 +307,7 @@ pub fn render_manifest(target: ServiceTarget, binary_path: &Path) -> String {
 }
 
 fn current_uid_domain() -> String {
-    #[cfg(unix)]
-    {
-        format!("gui/{}", unsafe { libc::geteuid() })
-    }
-    #[cfg(not(unix))]
-    {
-        "gui/0".to_owned()
-    }
+    format!("gui/{}", crate::os_priv::effective_uid())
 }
 
 fn planned_commands(
@@ -694,6 +690,9 @@ mod tests {
         let linux = render_manifest(ServiceTarget::LinuxSystemdUser, &bin);
         assert!(linux.contains(r#"ExecStart="/opt/herdr&veil/\"bin\"/herdr-veil" watch"#));
         assert!(linux.contains("Restart=on-failure"));
+        assert!(linux.contains("LimitCORE=0"));
+        assert!(linux.contains("UMask=0077"));
+        assert!(linux.contains("NoNewPrivileges=yes"));
         assert!(linux.contains("WantedBy=default.target"));
 
         let macos = render_manifest(ServiceTarget::MacOsLaunchd, &bin);

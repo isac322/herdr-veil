@@ -16,10 +16,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::askpass::wait_for_termination_signal;
@@ -77,13 +77,13 @@ pub enum WatchError {
 /// Constant-time equality comparison over byte slices.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     let max_len = a.len().max(b.len());
-    let mut diff = a.len() ^ b.len();
+    let mut diff = std::hint::black_box(a.len() ^ b.len());
     for i in 0..max_len {
-        let x = a.get(i).copied().unwrap_or(0);
-        let y = b.get(i).copied().unwrap_or(0);
+        let x = std::hint::black_box(*a.get(i).unwrap_or(&0));
+        let y = std::hint::black_box(*b.get(i).unwrap_or(&0));
         diff |= usize::from(x ^ y);
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 /// Resolves the UI-host state directory where `ui-request.json` is written.
@@ -105,44 +105,16 @@ pub fn ui_state_dir() -> Result<PathBuf, WatchError> {
         .join("herdr-veil"))
 }
 
-/// Writes the UI handoff descriptor atomically with `0600` permissions on Unix.
+/// Writes the UI handoff descriptor atomically via an exclusive private temp file.
 pub fn write_handoff_descriptor(
     state_dir: &Path,
     descriptor: &UiHandoffDescriptor,
 ) -> Result<PathBuf, WatchError> {
     ipc::ensure_runtime_dir(state_dir)?;
     let final_path = state_dir.join(UI_REQUEST_FILENAME);
-    let tmp_path = state_dir.join(format!("{UI_REQUEST_FILENAME}.tmp"));
     let mut bytes = Zeroizing::new(serde_json::to_vec(descriptor).map_err(ProtocolError::from)?);
-
-    let write_res: Result<(), WatchError> = (|| {
-        use std::io::Write as _;
-
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.mode(0o600);
-        }
-
-        let mut file = opts.open(&tmp_path)?;
-        file.write_all(&bytes)?;
-        file.flush()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
-        }
-        drop(file);
-        fs::rename(&tmp_path, &final_path)?;
-        Ok(())
-    })();
-
+    let write_res = ipc::write_private_file_atomic(&final_path, &bytes);
     bytes.zeroize();
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
     write_res?;
     Ok(final_path)
 }
@@ -260,35 +232,52 @@ impl EphemeralHttpBridge {
     where
         F: Future<Output = ()>,
     {
+        const MAX_CONCURRENT_HTTP_CONNS: usize = 8;
         let deadline = tokio::time::Instant::now() + timeout;
+        let expected_port = self.addr.port();
+        let req_id = std::sync::Arc::new(self.req_id.clone());
+        let token = std::sync::Arc::new(Zeroizing::new(self.token.as_str().to_owned()));
+        let sem = std::sync::Arc::new(Semaphore::new(MAX_CONCURRENT_HTTP_CONNS));
+        let (res_tx, mut res_rx) = mpsc::channel::<BridgeResolution>(1);
         tokio::pin!(shutdown);
 
         loop {
-            let accept_res = tokio::select! {
+            tokio::select! {
+                biased;
                 _ = &mut shutdown => return Err(WatchError::Shutdown),
-                res = tokio::time::timeout_at(deadline, self.listener.accept()) => {
-                    match res {
-                        Ok(inner) => inner,
-                        Err(_) => return Ok(BridgeResolution::Timeout),
+                maybe_res = res_rx.recv() => {
+                    if let Some(resolution) = maybe_res {
+                        return Ok(resolution);
                     }
+                    return Err(WatchError::Shutdown);
                 }
-            };
-
-            let (stream, _peer) = match accept_res {
-                Ok(pair) => pair,
-                Err(_) => continue,
-            };
-
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let io_timeout = remaining.min(Duration::from_secs(5));
-            match tokio::time::timeout(
-                io_timeout,
-                handle_http_connection(stream, &self.req_id, &self.token),
-            )
-            .await
-            {
-                Ok(Ok(Some(resolution))) => return Ok(resolution),
-                Ok(Ok(None)) | Ok(Err(_)) | Err(_) => continue,
+                accept_res = tokio::time::timeout_at(deadline, self.listener.accept()) => {
+                    let (stream, _peer) = match accept_res {
+                        Ok(Ok(pair)) => pair,
+                        Ok(Err(_)) => continue,
+                        Err(_) => return Ok(BridgeResolution::Timeout),
+                    };
+                    let Ok(permit) = sem.clone().try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    let io_timeout = remaining.min(Duration::from_secs(5));
+                    let req_id_c = req_id.clone();
+                    let token_c = token.clone();
+                    let tx_c = res_tx.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        if let Ok(Ok(Some(resolution))) = tokio::time::timeout(
+                            io_timeout,
+                            handle_http_connection(stream, expected_port, &req_id_c, &token_c),
+                        )
+                        .await
+                        {
+                            let _ = tx_c.try_send(resolution);
+                        }
+                    });
+                }
             }
         }
     }
@@ -332,38 +321,50 @@ async fn read_chunked_body(
     stream: &mut TcpStream,
     initial: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, WatchError> {
+    const MAX_CHUNKED_RAW_BYTES: usize = MAX_IPC_MESSAGE_BYTES + 2048;
     let mut raw = Zeroizing::new(initial.to_vec());
-    let mut out = Zeroizing::new(Vec::new());
-    let mut pos = 0usize;
+    if raw.len() > MAX_CHUNKED_RAW_BYTES {
+        raw.zeroize();
+        return Err(WatchError::Ipc(IpcError::PayloadTooLarge));
+    }
+    let mut out = Zeroizing::new(Vec::with_capacity(initial.len().min(MAX_IPC_MESSAGE_BYTES)));
     let mut scratch = Zeroizing::new([0u8; 4096]);
 
     loop {
         let line_end = loop {
-            if let Some(rel) = raw[pos..].windows(2).position(|w| w == b"\r\n") {
-                break pos + rel;
+            if let Some(rel) = raw.windows(2).position(|w| w == b"\r\n") {
+                break rel;
             }
-            if raw.len() - pos > 1024 {
+            if raw.len() > 1024 {
                 raw.zeroize();
                 out.zeroize();
+                scratch.zeroize();
                 return Err(WatchError::InvalidHttp("chunk header too long".into()));
             }
             let n = stream.read(&mut *scratch).await?;
             if n == 0 {
                 raw.zeroize();
                 out.zeroize();
+                scratch.zeroize();
                 return Err(WatchError::InvalidHttp(
                     "unexpected EOF in chunked body".into(),
                 ));
             }
+            if raw.len().saturating_add(n) > MAX_CHUNKED_RAW_BYTES {
+                raw.zeroize();
+                out.zeroize();
+                scratch.zeroize();
+                return Err(WatchError::Ipc(IpcError::PayloadTooLarge));
+            }
             raw.extend_from_slice(&scratch[..n]);
         };
 
-        let size_line = std::str::from_utf8(&raw[pos..line_end])
+        let size_line = std::str::from_utf8(&raw[..line_end])
             .map_err(|_| WatchError::InvalidHttp("non-UTF-8 chunk size".into()))?;
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
         let chunk_len = usize::from_str_radix(size_hex, 16)
             .map_err(|_| WatchError::InvalidHttp("invalid chunk size".into()))?;
-        pos = line_end + 2;
+        let mut pos = line_end + 2;
 
         if chunk_len == 0 {
             raw.zeroize();
@@ -387,6 +388,12 @@ async fn read_chunked_body(
                     "unexpected EOF in chunk data".into(),
                 ));
             }
+            if raw.len().saturating_add(n) > MAX_CHUNKED_RAW_BYTES {
+                raw.zeroize();
+                out.zeroize();
+                scratch.zeroize();
+                return Err(WatchError::Ipc(IpcError::PayloadTooLarge));
+            }
             raw.extend_from_slice(&scratch[..n]);
         }
 
@@ -398,11 +405,42 @@ async fn read_chunked_body(
             return Err(WatchError::InvalidHttp("missing CRLF after chunk".into()));
         }
         pos += chunk_len + 2;
+        raw[..pos].zeroize();
+        raw.drain(..pos);
+    }
+}
+
+fn is_valid_loopback_host(val: &str, expected_port: u16) -> bool {
+    let trimmed = val.trim();
+    trimmed == "127.0.0.1" || trimmed == format!("127.0.0.1:{expected_port}")
+}
+
+fn sanitize_cancel_reason(raw: &str) -> String {
+    const MAX_REASON_BYTES: usize = 128;
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let stripped = cleaned.trim().trim_start_matches('-').trim();
+    if stripped.is_empty() {
+        return "cancelled".to_owned();
+    }
+    let mut end = stripped.len().min(MAX_REASON_BYTES);
+    while !stripped.is_char_boundary(end) {
+        end -= 1;
+    }
+    let slice = stripped[..end].trim();
+    if slice.is_empty() {
+        "cancelled".to_owned()
+    } else {
+        slice.to_owned()
     }
 }
 
 async fn handle_http_connection(
     mut stream: TcpStream,
+    expected_port: u16,
     expected_req_id: &str,
     expected_token: &str,
 ) -> Result<Option<BridgeResolution>, WatchError> {
@@ -472,16 +510,32 @@ async fn handle_http_connection(
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
     let mut expect_continue = false;
+    let mut host_invalid = false;
 
     for line in lines {
         if let Some((name, val)) = line.split_once(':') {
             let name_lc = name.trim().to_ascii_lowercase();
             let val_trimmed = val.trim();
             match name_lc.as_str() {
+                "host" => {
+                    if !is_valid_loopback_host(val_trimmed, expected_port) {
+                        host_invalid = true;
+                    }
+                }
                 "authorization" => {
                     auth_header = Some(Zeroizing::new(val_trimmed.to_owned()));
                 }
                 "content-length" => {
+                    if content_length.is_some() {
+                        buf.zeroize();
+                        let _ = write_http_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            r#"{"error":"duplicate content-length"}"#,
+                        )
+                        .await;
+                        return Ok(None);
+                    }
                     if let Ok(len) = val_trimmed.parse::<usize>() {
                         content_length = Some(len);
                     } else {
@@ -504,6 +558,24 @@ async fn handle_http_connection(
                 _ => {}
             }
         }
+    }
+
+    if host_invalid {
+        buf.zeroize();
+        let _ =
+            write_http_response(&mut stream, "403 Forbidden", r#"{"error":"invalid host"}"#).await;
+        return Ok(None);
+    }
+
+    if is_chunked && content_length.is_some() {
+        buf.zeroize();
+        let _ = write_http_response(
+            &mut stream,
+            "400 Bad Request",
+            r#"{"error":"conflicting framing headers"}"#,
+        )
+        .await;
+        return Ok(None);
     }
 
     let authorized = auth_header
@@ -646,27 +718,29 @@ async fn handle_http_connection(
     }
 
     let _ = write_http_response(&mut stream, "200 OK", r#"{"status":"ok"}"#).await;
-    if payload.reason == "timeout" {
+    let sanitized_reason = sanitize_cancel_reason(&payload.reason);
+    if sanitized_reason == "timeout" {
         Ok(Some(BridgeResolution::Timeout))
     } else {
         Ok(Some(BridgeResolution::Cancel {
-            reason: payload.reason,
+            reason: sanitized_reason,
         }))
     }
 }
 
-const REMOTE_VEIL_SH_RESOLVER: &str = r#"p=$(command -v herdr-veil 2>/dev/null || true)
+const REMOTE_VEIL_SH_RESOLVER: &str = r#"p=""
+u=${USER:-$(id -un 2>/dev/null || true)}
+for d in "$HOME/.local/bin" "$HOME/.nix-profile/bin" "/etc/profiles/per-user/$u/bin" /usr/local/bin /opt/homebrew/bin; do
+  if [ -n "$d" ] && [ -x "$d/herdr-veil" ]; then
+    p="$d/herdr-veil"
+    break
+  fi
+done
 if [ -z "$p" ]; then
-  u=${USER:-$(id -un 2>/dev/null || true)}
-  for d in "$HOME/.local/bin" "$HOME/.nix-profile/bin" "/etc/profiles/per-user/$u/bin" /usr/local/bin /opt/homebrew/bin; do
-    if [ -n "$d" ] && [ -x "$d/herdr-veil" ]; then
-      p="$d/herdr-veil"
-      break
-    fi
-  done
+  p=$(command -v herdr-veil 2>/dev/null || true)
 fi
 if [ -z "$p" ]; then
-  echo "herdr-veil: binary not found in PATH or standard user bin directories" >&2
+  echo "herdr-veil: binary not found in standard user bin directories or PATH" >&2
   exit 127
 fi
 exec "$p" "$@""#;
@@ -808,12 +882,13 @@ async fn send_remote_cancel(
     req_id: &str,
     reason: &str,
 ) {
+    let clean_reason = sanitize_cancel_reason(reason);
     let args = vec![
         "deliver".into(),
         req_id.to_owned(),
         "--cancel".into(),
         "--reason".into(),
-        reason.to_owned(),
+        clean_reason,
     ];
     let _ = config.exec_remote_stdout(machine, &args).await;
 }
@@ -1038,10 +1113,11 @@ where
             }
         };
 
+        const MAX_EVENT_LINE_BYTES: usize = 4 * 1024 * 1024;
         let Some(stdout) = child.stdout.take() else {
             break 'outer;
         };
-        let mut lines = BufReader::new(stdout).lines();
+        let mut lines = BufReader::new(stdout);
         let mut tracker = VeilLabelTracker::new();
 
         loop {
@@ -1051,7 +1127,7 @@ where
                     let _ = child.wait().await;
                     break 'outer;
                 }
-                res = lines.next_line() => res,
+                res = ipc::read_bounded_line(&mut lines, MAX_EVENT_LINE_BYTES) => res,
             };
 
             match line_res {
@@ -1260,5 +1336,90 @@ mod tests {
             .unwrap();
         assert_eq!(res, BridgeResolution::Timeout);
         assert!(TcpStream::connect(addr_to).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn bridge_hardens_host_framing_chunk_oom_hol_dos_and_reason() {
+        let req_id = generate_req_id().unwrap();
+        let bridge = EphemeralHttpBridge::bind(&req_id).await.unwrap();
+        let addr = bridge.local_addr();
+        let token = bridge.token().to_owned();
+        let waiter =
+            tokio::spawn(async move { bridge.wait_for_resolution(Duration::from_secs(5)).await });
+
+        // 1. Wrong Host header rejected with 403.
+        let bad_host = format!(
+            "POST /submit HTTP/1.1\r\nHost: evil.example:{}\r\nAuthorization: Bearer {token}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+            addr.port()
+        );
+        let (st_host, _) = send_raw_http(addr, &bad_host).await;
+        assert_eq!(st_host, 403);
+
+        // 2. Conflicting Transfer-Encoding + Content-Length rejected with 400.
+        let te_cl = format!(
+            "POST /submit HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {token}\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\nConnection: close\r\n\r\n0\r\n\r\n",
+            addr.port()
+        );
+        let (st_te_cl, _) = send_raw_http(addr, &te_cl).await;
+        assert_eq!(st_te_cl, 400);
+
+        // 3. Duplicate Content-Length rejected with 400.
+        let dup_cl = format!(
+            "POST /submit HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Length: 2\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        );
+        let (st_dup, _) = send_raw_http(addr, &dup_cl).await;
+        assert_eq!(st_dup, 400);
+
+        // 4. Slow/stalled HoL connection must not block a concurrent valid /cancel.
+        let stalled = TcpStream::connect(addr).await.unwrap();
+        let evil_reason = format!("---evil\nflag-{}", "a".repeat(200));
+        let cancel_body =
+            serde_json::json!({ "req_id": req_id, "reason": evil_reason }).to_string();
+        let req_port = format!(
+            "POST /cancel HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{cancel_body}",
+            addr.port(),
+            cancel_body.len()
+        );
+        let (st_cancel, _) = send_raw_http(addr, &req_port).await;
+        assert_eq!(st_cancel, 200);
+        drop(stalled);
+
+        match waiter.await.unwrap().unwrap() {
+            BridgeResolution::Cancel { reason } => {
+                assert!(!reason.starts_with('-'));
+                assert!(!reason.contains('\n'));
+                assert!(reason.len() <= 128);
+            }
+            other => panic!("expected Cancel, got {other:?}"),
+        }
+
+        // 5. Large chunked payload with many small chunks + extensions must remain bounded
+        // and succeed cleanly within MAX_IPC_MESSAGE_BYTES.
+        let req_id2 = generate_req_id().unwrap();
+        let bridge2 = EphemeralHttpBridge::bind(&req_id2).await.unwrap();
+        let addr2 = bridge2.local_addr();
+        let token2 = bridge2.token().to_owned();
+        let waiter2 =
+            tokio::spawn(async move { bridge2.wait_for_resolution(Duration::from_secs(5)).await });
+
+        let val = "x".repeat(2048);
+        let full_json = format!(r#"{{"req_id":"{req_id2}","fields":{{"tok":"{val}"}}}}"#);
+        let mut chunked_body = String::new();
+        for piece in full_json.as_bytes().chunks(64) {
+            chunked_body.push_str(&format!("{:x};ext={}\r\n", piece.len(), "y".repeat(64)));
+            chunked_body.push_str(std::str::from_utf8(piece).unwrap());
+            chunked_body.push_str("\r\n");
+        }
+        chunked_body.push_str("0\r\n\r\n");
+        let chunk_req = format!(
+            "POST /submit HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {token2}\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{chunked_body}",
+            addr2.port()
+        );
+        let (st_chunk, _) = send_raw_http(addr2, &chunk_req).await;
+        assert_eq!(st_chunk, 200);
+        assert!(matches!(
+            waiter2.await.unwrap().unwrap(),
+            BridgeResolution::Submit { .. }
+        ));
     }
 }

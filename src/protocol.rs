@@ -467,12 +467,12 @@ impl VaultIpcResponse {
             Self::Ok { mut fields_b64 } => {
                 let mut bundle = SecretBundle::new();
                 while let Some((name, encoded)) = fields_b64.pop_first() {
-                    let decoded = Zeroizing::new(
+                    let mut decoded = Zeroizing::new(
                         BASE64_STANDARD
                             .decode(encoded.as_bytes())
                             .map_err(|err| ProtocolError::InvalidEncoding(err.to_string()))?,
                     );
-                    bundle.insert(name, decoded.to_vec());
+                    bundle.insert(name, std::mem::take(&mut *decoded));
                 }
                 Ok(bundle)
             }

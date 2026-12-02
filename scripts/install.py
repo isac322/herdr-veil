@@ -157,7 +157,72 @@ def download_url_bytes(url: str) -> bytes:
         raise SystemExit(f"Failed to download {url}: {exc.reason}") from exc
 
 
-def download_and_verify_release(repo: str, version: str, dest: Path, dry_run: bool) -> Path:
+def verify_gh_attestation(
+    archive_path: Path,
+    repo: str,
+    *,
+    require_attestation: bool,
+    skip_attestation: bool,
+) -> None:
+    if skip_attestation:
+        print(f"Skipping GitHub build attestation check for {archive_path.name} (--skip-attestation).")
+        return
+
+    gh = shutil.which("gh")
+    if not gh:
+        msg = "`gh` CLI not found on PATH; cannot verify GitHub build provenance attestation."
+        if require_attestation:
+            raise SystemExit(f"{msg} (--require-attestation)")
+        print(f"Note: {msg} Continuing with SHA256SUMS.txt check only.")
+        return
+
+    res = subprocess.run(
+        [gh, "attestation", "verify", str(archive_path), "--repo", repo],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode == 0:
+        print(f"Verified GitHub build provenance attestation for {archive_path.name}.")
+        return
+
+    detail = (res.stderr or res.stdout).strip() or f"exit status {res.returncode}"
+    if require_attestation:
+        raise SystemExit(
+            f"GitHub build provenance attestation verification failed for {archive_path.name}: {detail}"
+        )
+    print(
+        f"Warning: `gh attestation verify` did not verify {archive_path.name} ({detail}); "
+        "continuing with verified SHA256SUMS.txt. Pass --require-attestation to fail closed."
+    )
+
+
+def atomic_install_file(src: Path, dest: Path, mode: int | None = None) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.tmp.", dir=str(dest.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as out_f, src.open("rb") as in_f:
+            shutil.copyfileobj(in_f, out_f, length=65536)
+            out_f.flush()
+            os.fsync(out_f.fileno())
+        if mode is not None and not IS_WINDOWS:
+            os.chmod(tmp_path, mode)
+        os.replace(tmp_path, dest)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+
+
+def download_and_verify_release(
+    repo: str,
+    version: str,
+    dest: Path,
+    dry_run: bool,
+    *,
+    require_attestation: bool = False,
+    skip_attestation: bool = False,
+) -> Path:
     asset = detect_release_asset()
     if version == "latest":
         base_url = f"https://github.com/{repo}/releases/latest/download"
@@ -170,6 +235,12 @@ def download_and_verify_release(repo: str, version: str, dest: Path, dry_run: bo
     if dry_run:
         print(f"[dry-run] Would download checksums: {sums_url}")
         print(f"[dry-run] Would download archive:   {asset_url}")
+        if skip_attestation:
+            print("[dry-run] Would skip `gh attestation verify` (--skip-attestation)")
+        elif require_attestation:
+            print(f"[dry-run] Would require `gh attestation verify {asset} --repo {repo}`")
+        else:
+            print(f"[dry-run] Would run `gh attestation verify {asset} --repo {repo}` if `gh` is available")
         print(f"[dry-run] Would verify SHA-256 and extract to {dest / 'herdr-veil'}")
         return dest / "herdr-veil"
 
@@ -185,6 +256,12 @@ def download_and_verify_release(repo: str, version: str, dest: Path, dry_run: bo
     archive_path.write_bytes(download_url_bytes(asset_url))
     verify_sha256(archive_path, expected)
     print(f"Verified SHA-256 checksum for {asset}.")
+    verify_gh_attestation(
+        archive_path,
+        repo,
+        require_attestation=require_attestation,
+        skip_attestation=skip_attestation,
+    )
     return safe_extract_tar_gz(archive_path, dest)
 
 
@@ -282,6 +359,9 @@ def main(argv: list[str] | None = None) -> int:
     src.add_argument("--from-source", action="store_true", help="Build herdr-veil from source via cargo build --release.")
 
     parser.add_argument("--repo", default=DEFAULT_REPO, help=f"GitHub owner/repo used with --release (default: {DEFAULT_REPO}).")
+    att = parser.add_mutually_exclusive_group()
+    att.add_argument("--require-attestation", action="store_true", help="Fail if `gh attestation verify` is unavailable or fails for --release archives.")
+    att.add_argument("--skip-attestation", action="store_true", help="Skip optional `gh attestation verify` check when downloading with --release.")
     parser.add_argument("--start-service", action="store_true", help="Register and start `herdr-veil watch` user service on UI host.")
     parser.add_argument("--bin-dir", default=None, help="Binary install directory (default: ~/.local/bin).")
     parser.add_argument("--app-home", default=None, help="Herdr.app config directory (default: ~/.config/herdr-app).")
@@ -317,7 +397,14 @@ def main(argv: list[str] | None = None) -> int:
     ) as tmp_dir:
         if args.release:
             assert tmp_dir is not None
-            root = download_and_verify_release(args.repo, args.release, Path(tmp_dir), args.dry_run)
+            root = download_and_verify_release(
+                args.repo,
+                args.release,
+                Path(tmp_dir),
+                args.dry_run,
+                require_attestation=args.require_attestation,
+                skip_attestation=args.skip_attestation,
+            )
         else:
             root = repo_root()
 
@@ -332,12 +419,13 @@ def main(argv: list[str] | None = None) -> int:
         mod_dest = app_home / "mods" / "herdr-veil"
 
         if args.dry_run:
-            print(f"[dry-run] Would copy {src_bin} -> {dest_bin}")
+            print(f"[dry-run] Would atomically install {src_bin} -> {dest_bin}")
         else:
-            bin_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src_bin, dest_bin)
-            if not IS_WINDOWS:
-                os.chmod(dest_bin, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
+            atomic_install_file(
+                src_bin,
+                dest_bin,
+                mode=(stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH),
+            )
 
         install_askpass_alias(dest_bin, askpass_alias, args.dry_run)
 

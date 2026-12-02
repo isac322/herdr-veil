@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -11,7 +13,7 @@ use herdr_veil::protocol::{FieldSpec, is_valid_ref_id};
 use herdr_veil::remote::DeliverMode;
 use herdr_veil::service::{ServiceAction, ServiceTarget};
 use herdr_veil::vault_mem::parse_field_spec;
-use herdr_veil::{askpass, ipc, mcp, protocol, remote, service, vault_mem, watch};
+use herdr_veil::{askpass, ipc, mcp, os_priv, protocol, remote, service, vault_mem, watch};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -277,18 +279,35 @@ fn main() -> ExitCode {
     if let Some(arg0) = std::env::args_os().next()
         && is_askpass_multicall(&arg0)
     {
+        os_priv::harden_process(false);
         let prompt: Vec<String> = std::env::args().skip(1).collect();
         return run_with_tokio(askpass::run_askpass(prompt));
     }
 
     let cli = Cli::parse();
     match cli.command {
-        Commands::Askpass { prompt } => run_with_tokio(askpass::run_askpass(prompt)),
-        Commands::Ask(args) => run_with_tokio(run_ask_cli(args)),
-        Commands::Exec(args) => run_with_tokio(run_exec_cli(args)),
-        Commands::Mcp => run_with_tokio(mcp::run_mcp()),
-        Commands::Watch => run_with_tokio(watch::run_watch()),
+        Commands::Askpass { prompt } => {
+            os_priv::harden_process(false);
+            run_with_tokio(askpass::run_askpass(prompt))
+        }
+        Commands::Ask(args) => {
+            os_priv::harden_process(false);
+            run_with_tokio(run_ask_cli(args))
+        }
+        Commands::Exec(args) => {
+            os_priv::harden_process(false);
+            run_with_tokio(run_exec_cli(args))
+        }
+        Commands::Mcp => {
+            os_priv::harden_process(true);
+            run_with_tokio(mcp::run_mcp())
+        }
+        Commands::Watch => {
+            os_priv::harden_process(true);
+            run_with_tokio(watch::run_watch())
+        }
         Commands::Deliver(args) => {
+            os_priv::harden_process(true);
             let mode = if args.cancel {
                 DeliverMode::Cancel {
                     reason: args.reason,
@@ -300,14 +319,20 @@ fn main() -> ExitCode {
             };
             run_with_tokio(remote::run_deliver(args.req_id, mode))
         }
-        Commands::Meta { req_id } => protocol::run_meta(&req_id),
-        Commands::Service(args) => service::run_service(
-            args.action.into(),
-            args.dry_run,
-            args.target,
-            args.bin,
-            args.base_dir,
-        ),
+        Commands::Meta { req_id } => {
+            os_priv::harden_process(true);
+            protocol::run_meta(&req_id)
+        }
+        Commands::Service(args) => {
+            os_priv::harden_process(true);
+            service::run_service(
+                args.action.into(),
+                args.dry_run,
+                args.target,
+                args.bin,
+                args.base_dir,
+            )
+        }
     }
 }
 

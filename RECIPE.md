@@ -15,16 +15,18 @@ Tell the user what `herdr-veil` installs and how it handles credentials, then wa
 
 Release archives (`herdr-veil-<os>-<arch>.tar.gz`) bundle the native/static `herdr-veil` Rust binary alongside the precompiled `mods/herdr-veil/` UI bundle (`main.js`, `mod.json`, `custom_skins.js`). End users do **not** need `cargo`, `rustup`, or `bun` installed.
 
-After user approval, download and install the latest verified GitHub Release:
+After user approval, download and install the latest verified GitHub Release (verifies `SHA256SUMS.txt` and checks SLSA provenance via `gh attestation verify` when `gh` is available; pass `--require-attestation` to enforce hard failure when `gh` is missing or unauthenticated):
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/isac322/herdr-veil/main/scripts/install.py
 python3 install.py --release --start-service --yes
 ```
 
-Or manually download and extract the archive matching the host OS/architecture (`macos-aarch64`, `macos-x86_64`, `linux-x86_64`, `linux-aarch64`, `windows-x86_64`), verify against `SHA256SUMS.txt`, and run:
+Or manually download and extract the archive matching the host OS/architecture (`macos-aarch64`, `macos-x86_64`, `linux-x86_64`, `linux-aarch64`, `windows-x86_64`), verify both `SHA256SUMS.txt` and build provenance **before** extracting, and run:
 
 ```bash
+sha256sum -c SHA256SUMS.txt --ignore-missing
+gh attestation verify herdr-veil-<os>-<arch>.tar.gz --repo isac322/herdr-veil  # optional if gh installed
 tar -xzf herdr-veil-<os>-<arch>.tar.gz
 cd herdr-veil
 python3 scripts/install.py --start-service --yes

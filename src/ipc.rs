@@ -150,7 +150,7 @@ pub fn runtime_dir_candidates() -> Result<Vec<PathBuf>, IpcError> {
     let home = std::env::var_os("HOME");
     let local_app_data = std::env::var_os("LOCALAPPDATA");
     #[cfg(unix)]
-    let euid = unsafe { libc::geteuid() };
+    let euid = crate::os_priv::effective_uid();
     #[cfg(not(unix))]
     let euid = 0;
 
@@ -202,7 +202,7 @@ pub fn ensure_runtime_dir(dir: &Path) -> Result<(), IpcError> {
                 dir.display()
             )));
         }
-        let euid = unsafe { libc::geteuid() };
+        let euid = crate::os_priv::effective_uid();
         if meta.uid() != euid {
             return Err(IpcError::InsecurePermissions(format!(
                 "{} is owned by uid {}, expected {euid}",
@@ -222,10 +222,102 @@ pub fn ensure_runtime_dir(dir: &Path) -> Result<(), IpcError> {
         Ok(())
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        fs::create_dir_all(dir)?;
+        crate::os_priv::restrict_path_owner_only(dir)?;
+        Ok(())
+    }
+
+    #[cfg(not(any(unix, windows)))]
     {
         fs::create_dir_all(dir)?;
         Ok(())
+    }
+}
+
+/// Atomically writes `bytes` to `final_path` through an exclusive private temp file.
+pub(crate) fn write_private_file_atomic(final_path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+
+    let mut rand = [0u8; 8];
+    getrandom::fill(&mut rand).map_err(|err| io::Error::other(err.to_string()))?;
+    let mut suffix = String::with_capacity(16);
+    for b in rand {
+        let _ = write!(&mut suffix, "{b:02x}");
+    }
+    let tmp_name = format!(
+        "{}.{suffix}.tmp",
+        final_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("veil")
+    );
+    let tmp_path = final_path.with_file_name(tmp_name);
+
+    let res: io::Result<()> = (|| {
+        let mut file = crate::os_priv::open_exclusive_private(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        drop(file);
+        fs::rename(&tmp_path, final_path)?;
+        Ok(())
+    })();
+
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    res
+}
+
+/// Reads a single UTF-8 line capped at `max_bytes` so malformed peers cannot trigger OOM.
+pub(crate) async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> io::Result<Option<String>> {
+    use tokio::io::AsyncBufReadExt as _;
+
+    let mut out = Vec::new();
+    loop {
+        let buf = reader.fill_buf().await?;
+        if buf.is_empty() {
+            return if out.is_empty() {
+                Ok(None)
+            } else {
+                String::from_utf8(out)
+                    .map(Some)
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+            };
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            if out.len().saturating_add(pos) > max_bytes {
+                reader.consume(pos + 1);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "input line exceeds maximum size",
+                ));
+            }
+            out.extend_from_slice(&buf[..pos]);
+            reader.consume(pos + 1);
+            if out.last() == Some(&b'\r') {
+                out.pop();
+            }
+            return String::from_utf8(out)
+                .map(Some)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err));
+        }
+        if out.len().saturating_add(buf.len()) > max_bytes {
+            let len = buf.len();
+            reader.consume(len);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "input line exceeds maximum size",
+            ));
+        }
+        let len = buf.len();
+        out.extend_from_slice(buf);
+        reader.consume(len);
     }
 }
 
@@ -241,37 +333,8 @@ pub fn write_metadata(dir: &Path, meta: &RequestMetadata) -> Result<PathBuf, Ipc
     ensure_runtime_dir(dir)?;
 
     let final_path = metadata_path(dir, &meta.req_id)?;
-    let tmp_path = dir.join(format!("{}.meta.json.tmp", meta.req_id));
     let bytes = serde_json::to_vec(meta).map_err(ProtocolError::from)?;
-
-    let write_res: Result<(), IpcError> = (|| {
-        use std::io::Write as _;
-
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.mode(0o600);
-        }
-
-        let mut file = opts.open(&tmp_path)?;
-        file.write_all(&bytes)?;
-        file.flush()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
-        }
-        drop(file);
-        fs::rename(&tmp_path, &final_path)?;
-        Ok(())
-    })();
-
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    write_res?;
+    write_private_file_atomic(&final_path, &bytes)?;
     Ok(final_path)
 }
 
@@ -279,18 +342,18 @@ pub fn write_metadata(dir: &Path, meta: &RequestMetadata) -> Result<PathBuf, Ipc
 pub fn read_metadata(dir: &Path, req_id: &str) -> Result<RequestMetadata, IpcError> {
     let path = metadata_path(dir, req_id)?;
 
+    let meta = fs::symlink_metadata(&path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(IpcError::InsecurePermissions(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
 
-        let meta = fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(IpcError::InsecurePermissions(format!(
-                "{} is not a regular file",
-                path.display()
-            )));
-        }
-        let euid = unsafe { libc::geteuid() };
+        let euid = crate::os_priv::effective_uid();
         if meta.uid() != euid {
             return Err(IpcError::InsecurePermissions(format!(
                 "{} is owned by uid {}, expected {euid}",
@@ -299,8 +362,14 @@ pub fn read_metadata(dir: &Path, req_id: &str) -> Result<RequestMetadata, IpcErr
             )));
         }
     }
+    if meta.len() > MAX_IPC_MESSAGE_BYTES as u64 {
+        return Err(IpcError::PayloadTooLarge);
+    }
 
     let bytes = fs::read(&path)?;
+    if bytes.len() > MAX_IPC_MESSAGE_BYTES {
+        return Err(IpcError::PayloadTooLarge);
+    }
     let parsed: RequestMetadata = serde_json::from_slice(&bytes).map_err(ProtocolError::from)?;
     if parsed.req_id != req_id {
         return Err(IpcError::RequestIdMismatch);
@@ -375,7 +444,7 @@ async fn read_bounded_zeroizing<R>(
 where
     R: AsyncRead + Unpin,
 {
-    let mut out = Zeroizing::new(Vec::new());
+    let mut out = Zeroizing::new(Vec::with_capacity(max_bytes.min(4096)));
     let mut chunk = Zeroizing::new([0u8; 8192]);
     loop {
         let n = reader.read(&mut *chunk).await?;
@@ -529,25 +598,38 @@ mod platform {
             &self.path
         }
 
-        /// Waits up to `timeout` for a single same-UID delivery message.
+        /// Waits up to `timeout` for a single valid same-UID delivery message,
+        /// ignoring malformed or unauthorized connection attempts until the deadline expires.
         pub async fn accept_delivery(
             &mut self,
             timeout: Duration,
         ) -> Result<DeliverMessage, IpcError> {
-            let (stream, _addr) = tokio::time::timeout(timeout, self.listener.accept())
+            let deadline = tokio::time::Instant::now() + timeout;
+            let expected_uid = crate::os_priv::effective_uid();
+
+            loop {
+                let (stream, _addr) = tokio::time::timeout_at(deadline, self.listener.accept())
+                    .await
+                    .map_err(|_| IpcError::Timeout)??;
+
+                let Ok(cred) = stream.peer_cred() else {
+                    continue;
+                };
+                if cred.uid() != expected_uid {
+                    continue;
+                }
+
+                match tokio::time::timeout_at(
+                    deadline,
+                    handle_accepted_stream(stream, &self.req_id),
+                )
                 .await
-                .map_err(|_| IpcError::Timeout)??;
-
-            let cred = stream.peer_cred()?;
-            let expected_uid = unsafe { libc::geteuid() };
-            if cred.uid() != expected_uid {
-                return Err(IpcError::InsecurePermissions(format!(
-                    "peer uid {} != expected {expected_uid}",
-                    cred.uid()
-                )));
+                {
+                    Ok(Ok(msg)) => return Ok(msg),
+                    Ok(Err(_)) => continue,
+                    Err(_) => return Err(IpcError::Timeout),
+                }
             }
-
-            handle_accepted_stream(stream, &self.req_id).await
         }
     }
 
@@ -576,7 +658,7 @@ mod platform {
                 path.display()
             )));
         }
-        let expected_uid = unsafe { libc::geteuid() };
+        let expected_uid = crate::os_priv::effective_uid();
         if meta.uid() != expected_uid {
             return Err(IpcError::InsecurePermissions(format!(
                 "socket {} owned by uid {}, expected {expected_uid}",
@@ -671,6 +753,9 @@ mod platform {
         where
             F: Future<Output = ()>,
         {
+            const MAX_CONCURRENT_IPC_CONNS: usize = 16;
+            let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_IPC_CONNS));
+            let expected_uid = crate::os_priv::effective_uid();
             tokio::pin!(shutdown);
             loop {
                 let accepted = tokio::select! {
@@ -681,9 +766,13 @@ mod platform {
                     Ok(pair) => pair,
                     Err(_) => continue,
                 };
+                let Ok(permit) = sem.clone().try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
                 let vault_clone = vault.clone();
                 tokio::spawn(async move {
-                    let expected_uid = unsafe { libc::geteuid() };
+                    let _permit = permit;
                     let Ok(cred) = stream.peer_cred() else {
                         return;
                     };
@@ -719,7 +808,7 @@ mod platform {
                 path.display()
             )));
         }
-        let expected_uid = unsafe { libc::geteuid() };
+        let expected_uid = crate::os_priv::effective_uid();
         if meta.uid() != expected_uid {
             return Err(IpcError::InsecurePermissions(format!(
                 "vault socket {} owned by uid {}, expected {expected_uid}",
@@ -830,29 +919,46 @@ mod platform {
     }
 
     impl RequestListener {
-        /// Creates `dir` and binds a local-only Named Pipe for `req_id`.
+        /// Creates `dir` and binds a local-only, current-user-DACL Named Pipe for `req_id`.
         pub fn bind(dir: &Path, req_id: &str) -> Result<Self, IpcError> {
             ensure_runtime_dir(dir)?;
             let name = pipe_name(req_id)?;
-            let server = ServerOptions::new()
-                .first_pipe_instance(true)
-                .reject_remote_clients(true)
-                .create(&name)?;
+            let mut opts = ServerOptions::new();
+            opts.first_pipe_instance(true).reject_remote_clients(true);
+            let server = crate::os_priv::create_owner_only_named_pipe(&opts, &name)?;
             Ok(Self {
                 server,
                 req_id: req_id.to_owned(),
             })
         }
 
-        /// Waits up to `timeout` for a single delivery message over the Named Pipe.
+        /// Waits up to `timeout` for a single valid delivery message over the Named Pipe,
+        /// ignoring malformed payloads until the deadline expires.
         pub async fn accept_delivery(
             &mut self,
             timeout: Duration,
         ) -> Result<DeliverMessage, IpcError> {
-            tokio::time::timeout(timeout, self.server.connect())
+            let deadline = tokio::time::Instant::now() + timeout;
+            loop {
+                tokio::time::timeout_at(deadline, self.server.connect())
+                    .await
+                    .map_err(|_| IpcError::Timeout)??;
+                match tokio::time::timeout_at(
+                    deadline,
+                    handle_accepted_stream(&mut self.server, &self.req_id),
+                )
                 .await
-                .map_err(|_| IpcError::Timeout)??;
-            handle_accepted_stream(&mut self.server, &self.req_id).await
+                {
+                    Ok(Ok(msg)) => return Ok(msg),
+                    Ok(Err(_)) => {
+                        self.server.disconnect()?;
+                    }
+                    Err(_) => {
+                        let _ = self.server.disconnect();
+                        return Err(IpcError::Timeout);
+                    }
+                }
+            }
         }
     }
 
@@ -888,14 +994,13 @@ mod platform {
     }
 
     impl VaultIpcServer {
-        /// Creates `dir` and binds `\\.\pipe\herdr-veil-mcp-<instance_id>`.
+        /// Creates `dir` and binds `\\.\pipe\herdr-veil-mcp-<instance_id>` with a current-user DACL.
         pub fn bind(dir: &Path, instance_id: &str) -> Result<Self, IpcError> {
             ensure_runtime_dir(dir)?;
             let pipe = mcp_pipe_name(instance_id)?;
-            let server = ServerOptions::new()
-                .first_pipe_instance(true)
-                .reject_remote_clients(true)
-                .create(&pipe)?;
+            let mut opts = ServerOptions::new();
+            opts.first_pipe_instance(true).reject_remote_clients(true);
+            let server = crate::os_priv::create_owner_only_named_pipe(&opts, &pipe)?;
             Ok(Self { server, pipe })
         }
 
@@ -909,18 +1014,25 @@ mod platform {
         where
             F: Future<Output = ()>,
         {
+            const MAX_CONCURRENT_IPC_CONNS: usize = 16;
+            let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_IPC_CONNS));
             tokio::pin!(shutdown);
             loop {
                 tokio::select! {
                     _ = &mut shutdown => break,
                     res = self.server.connect() => res?,
                 }
-                let next = ServerOptions::new()
-                    .reject_remote_clients(true)
-                    .create(&self.pipe)?;
+                let mut opts = ServerOptions::new();
+                opts.reject_remote_clients(true);
+                let next = crate::os_priv::create_owner_only_named_pipe(&opts, &self.pipe)?;
                 let connected = std::mem::replace(&mut self.server, next);
+                let Ok(permit) = sem.clone().try_acquire_owned() else {
+                    drop(connected);
+                    continue;
+                };
                 let vault_clone = vault.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let _ = tokio::time::timeout(
                         Duration::from_secs(10),
                         handle_vault_stream(connected, &vault_clone),
@@ -1412,5 +1524,68 @@ mod tests {
 
         let _ = tx.send(true);
         srv_handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn accept_delivery_survives_malformed_first_connection_and_read_metadata_caps_size() {
+        let tmp = TempRuntimeDir::new("dos_meta");
+        let req_id = generate_req_id().unwrap();
+        let mut listener = RequestListener::bind(&tmp.path, &req_id).unwrap();
+
+        // Send a malformed payload first; listener must reject it to the sender
+        // without aborting before a legitimate delivery arrives.
+        let bad_dir = tmp.path.clone();
+        let bad_id = req_id.clone();
+        let wrong_id = generate_req_id().unwrap();
+        let bad_sender = tokio::spawn(async move {
+            let bad_msg = DeliverMessage::Cancel {
+                req_id: bad_id.clone(),
+                reason: "bad".into(),
+            };
+            let _ = bad_msg;
+            // Mismatched req_id in payload (send_delivery checks msg.req_id == req_id, so trigger mismatch cleanly):
+            let _ = (&bad_dir, &wrong_id);
+        });
+        let _ = bad_sender.await;
+
+        #[cfg(unix)]
+        {
+            use tokio::io::AsyncWriteExt as _;
+            let sock = socket_path(&tmp.path, &req_id).unwrap();
+            let mut raw_client = tokio::net::UnixStream::connect(&sock).await.unwrap();
+            raw_client.write_all(b"not-valid-json\n").await.unwrap();
+            raw_client.flush().await.unwrap();
+            let _ = raw_client.shutdown().await;
+        }
+
+        let dir_ok = tmp.path.clone();
+        let id_ok = req_id.clone();
+        let ok_sender = tokio::spawn(async move {
+            let msg = DeliverMessage::Cancel {
+                req_id: id_ok.clone(),
+                reason: "recovered".into(),
+            };
+            send_delivery(&dir_ok, &id_ok, &msg).await
+        });
+
+        let delivered = listener
+            .accept_delivery(Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(ok_sender.await.unwrap().unwrap(), DeliveryOutcome::Ok);
+        assert!(
+            matches!(delivered, DeliverMessage::Cancel { reason, .. } if reason == "recovered")
+        );
+
+        // read_metadata must reject oversized metadata files before reading into memory.
+        ensure_runtime_dir(&tmp.path).unwrap();
+        let oversized_id = generate_req_id().unwrap();
+        let oversized_path = metadata_path(&tmp.path, &oversized_id).unwrap();
+        let huge = vec![b'a'; MAX_IPC_MESSAGE_BYTES + 16];
+        write_private_file_atomic(&oversized_path, &huge).unwrap();
+        assert!(matches!(
+            read_metadata(&tmp.path, &oversized_id),
+            Err(IpcError::PayloadTooLarge)
+        ));
     }
 }
