@@ -194,7 +194,7 @@ jobs:
             PYTHON=python
             BIN_EXT=".exe"
           fi
-          SMOKE_DIR="$RUNNER_TEMP/veil-smoke"
+          SMOKE_DIR="dist/veil-smoke"
           rm -rf "$SMOKE_DIR"
           mkdir -p "$SMOKE_DIR"
           tar -xzf "dist/${{ matrix.asset }}" -C "$SMOKE_DIR"

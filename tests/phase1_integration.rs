@@ -1,15 +1,22 @@
 use std::process::Command as StdCommand;
+#[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
 use base64::Engine as _;
+#[cfg(unix)]
 use base64::engine::general_purpose::STANDARD as B64_STD;
 
+#[cfg(unix)]
 use herdr_veil::exec_wrap::{
     ExecError, ExecSpec, InjectionTarget, RedactorConfig, execute_from_vault, execute_with_secrets,
 };
+#[cfg(unix)]
 use herdr_veil::protocol::SecretBundle;
+#[cfg(unix)]
 use herdr_veil::vault_mem::{CommandBinding, SharedMemoryVault, VaultError};
 
+#[cfg(unix)]
 fn make_bundle(pairs: &[(&str, &[u8])]) -> SecretBundle {
     let mut bundle = SecretBundle::new();
     for &(name, value) in pairs {
