@@ -47,3 +47,13 @@ SUDO_ASKPASS="$(command -v herdr-veil-askpass)" sudo -A nixos-rebuild switch
 SSH_ASKPASS="$(command -v herdr-veil-askpass)" SSH_ASKPASS_REQUIRE=force ssh user@host
 GIT_ASKPASS="$(command -v herdr-veil-askpass)" GIT_TERMINAL_PROMPT=0 git fetch
 ```
+
+## 4. Customizing the Herdr Veil Skin
+
+Default Herdr and `herdr-keep` (automatic full-bleed preset) work automatically with `theme()` colors and `settings()` fonts. When the user switches to another layout and asks to match its design:
+
+1. Edit only `~/.config/herdr-app/mods/herdr-veil/custom_skins.js` (never edit `main.js`; `install.py` preserves `custom_skins.js` on upgrade).
+2. Read the target layout in `~/.config/herdr-app/layouts/` and its mod styles in `~/.config/herdr-app/mods/`, then export a renderer keyed by layout name (or `"*"`):
+   `({ c, sz, layoutKey, vm, slots, actions }) => GPUI element`
+3. Use `slots.input(idx)` for every secret field and wire `actions.submit`, `actions.cancel`, `actions.toggleMask(idx)`, and `actions.close`. Never expect `token`, `bridge_url`, or raw input values in `vm`.
+4. Validate with `herdr-app check ~/.config/herdr-app/mods/herdr-veil` before reporting done.

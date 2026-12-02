@@ -247,6 +247,7 @@ function findById(root, id) {
 }
 
 const { default: HerdrVeilDialog } = await import(path.join(MOD_DIR, "main.js"));
+const { customSkins } = await import(path.join(MOD_DIR, "custom_skins.js"));
 
 // 3. Test keep full-bleed layout vs default rounded layout rendering
 {
@@ -351,6 +352,60 @@ globalThis.fetch = async (url, init) => {
   const cancelPost = fetchCalls.find((c) => c.url.endsWith("/cancel"));
   assert.ok(cancelPost, "Escape posts /cancel beacon");
   assert.equal(cancelPost.body.reason, "cancelled");
+  dlg.close(makeCx());
+}
+
+// 5. Test custom_skins.js headless contract (layout prefix matching, secret isolation, fallback on error)
+{
+  let capturedCtx = null;
+  customSkins.zen = (ctx) => {
+    capturedCtx = ctx;
+    return makeRecorder("v_flex")
+      .id("zen-custom-card")
+      .child(makeRecorder("div").child(`${ctx.layoutKey}:${ctx.vm.agent || ctx.vm.who}`))
+      .child(ctx.slots.input(0))
+      .child(makeRecorder("div").id("zen-submit").on_click(ctx.actions.submit).child("Go"));
+  };
+
+  env.checkingMode = false;
+  env.layoutTree = {
+    children: [
+      { id: "head", content: { mod: "zen-header" } },
+      { id: "side", content: { mod: "zen-sidebar" } },
+    ],
+  };
+  env.handoffRaw = JSON.stringify({
+    req_id: "req_11112222333344445555666677778888",
+    terminal: "t9",
+    agent: "Claude Code",
+    cwd: "~/zen-proj",
+    trigger_kind: "mcp",
+    purpose: "Deploy zen",
+    bind_command: ["zen", "deploy"],
+    fields: [{ name: "token", label: "Zen Token", masked: true }],
+    bridge_url: "http://127.0.0.1:47777",
+    token: "top-secret-bridge-token",
+    deadline_ms: Date.now() + 60_000,
+  });
+
+  const dlg = new HerdrVeilDialog();
+  dlg.init({}, makeCx());
+  await new Promise((r) => setTimeout(r, 20));
+  const customTree = dlg.render(makeCx());
+  assert.ok(findById(customTree, "zen-custom-card"), "customSkins.zen rendered when zen-* mods present");
+  assert.ok(findById(customTree, "herdr-veil-scrim"), "main.js wraps custom card with modal scrim when slots.backdrop omitted");
+  assert.equal(capturedCtx.layoutKey, "zen");
+  assert.equal(capturedCtx.vm.token, undefined, "vm must never expose bridge token");
+  assert.equal(capturedCtx.vm.bridge_url, undefined, "vm must never expose bridge_url");
+  assert.ok(!JSON.stringify(capturedCtx.vm).includes("top-secret-bridge-token"), "serialized vm contains zero secrets/tokens");
+
+  // Throwing custom skin must fall back cleanly to built-in dialog instead of crashing.
+  customSkins.zen = () => {
+    throw new Error("custom renderer error");
+  };
+  const fallbackTree = dlg.render(makeCx());
+  assert.ok(findById(fallbackTree, "herdr-veil-dialog"), "broken custom skin safely falls back to built-in card");
+  delete customSkins.zen;
   dlg.close(makeCx());
 }
 

@@ -83,7 +83,33 @@ class InstallerTests(unittest.TestCase):
         self.assertTrue(askpass_alias.exists() or askpass_alias.is_symlink())
         self.assertTrue((mod_dir / "main.js").is_file())
         self.assertTrue((mod_dir / "mod.json").is_file())
+        self.assertTrue((mod_dir / "custom_skins.js").is_file())
         self.assertTrue(manifest_path.is_file())
+
+        # Re-installing must preserve user-customized custom_skins.js while updating main.js.
+        custom_skin_code = 'export const customSkins = { "zen": () => null };\n'
+        (mod_dir / "custom_skins.js").write_text(custom_skin_code, encoding="utf-8")
+        (mod_dir / "main.js").write_text("// outdated\n", encoding="utf-8")
+        re_res = subprocess.run(
+            [
+                sys.executable,
+                str(INSTALL_PY),
+                "--ui-only",
+                "--prebuilt-bin",
+                str(self.fake_bin),
+                "--bin-dir",
+                str(self.bin_dir),
+                "--app-home",
+                str(self.app_home),
+                "--yes",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(re_res.returncode, 0, re_res.stderr)
+        self.assertEqual((mod_dir / "custom_skins.js").read_text(encoding="utf-8"), custom_skin_code)
+        self.assertNotEqual((mod_dir / "main.js").read_text(encoding="utf-8"), "// outdated\n")
 
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         self.assertEqual(manifest["mode"], "ui-only")

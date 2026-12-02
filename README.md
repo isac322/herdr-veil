@@ -41,7 +41,7 @@ When a secret request arrives from a local or remote terminal, `herdr-veil watch
 
 The dialog keeps only what you need to decide:
 
-- **Origin header**: active agent (or terminal ID fallback) and working directory or remote `machine:cwd`, inheriting Herdr's current `theme()` palette and `settings()` typography. When the `herdr-keep` layout is active, it automatically switches to `herdr-keep`'s full-bleed header, sharp `0px` buttons, and flush close control.
+- **Origin header**: active agent (or terminal ID fallback) and working directory or remote `machine:cwd`, inheriting Herdr's current `theme()` palette and `settings()` typography. When the `herdr-keep` layout is active, it automatically switches to `herdr-keep`'s full-bleed header, sharp `0px` buttons, and flush close control. You can also customize any third-party layout cleanly through GPUI JS renderers in `~/.config/herdr-app/mods/herdr-veil/custom_skins.js` (preserved across upgrades, with safe automatic fallback on errors).
 - **Purpose and command**: the stated `purpose` and locked `bind_command` (or askpass caller command), with a warning whenever an MCP call is not bound to a single command.
 - **Calm controls**: masked input with an explicit `Show`/`Hide` toggle, a countdown badge shown only in the last 15 seconds, and two clean actions (`Cancel` returns `Esc` immediately and tells MCP agents to stop and wait for your next instruction instead of retrying).
 

@@ -193,6 +193,22 @@ def main(argv: list[str] | None = None) -> int:
                 shutil.copy2(src_file, dst_file)
             mod_files_installed.append(str(dst_file))
 
+        skins_src = mod_src / "custom_skins.js"
+        skins_dst = mod_dest / "custom_skins.js"
+        if skins_src.is_file():
+            if skins_dst.exists():
+                if args.dry_run:
+                    print(f"[dry-run] Would preserve existing {skins_dst}")
+                else:
+                    print(f"Preserved existing {skins_dst}")
+            else:
+                if args.dry_run:
+                    print(f"[dry-run] Would initialize {skins_src} -> {skins_dst}")
+                else:
+                    mod_dest.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(skins_src, skins_dst)
+            mod_files_installed.append(str(skins_dst))
+
         herdr_app = shutil.which("herdr-app")
         if herdr_app:
             if args.dry_run:

@@ -16,6 +16,7 @@ import {
   readTextFile,
   home,
 } from "herdr";
+import { customSkins } from "./custom_skins.js";
 
 const HANDOFF_REL = "/.local/state/herdr-veil/ui-request.json";
 const CANCEL_REASON = "cancelled";
@@ -105,6 +106,62 @@ function isKeepLayoutActive() {
     }
   } catch {}
   return false;
+}
+
+function collectLayoutModPrefixes(node, acc) {
+  if (!node || typeof node !== "object") return;
+  const modName = node.content?.mod;
+  if (typeof modName === "string") {
+    const prefix = modName.trim().split(/[-_]/)[0]?.toLowerCase();
+    if (prefix) acc.push(prefix);
+  }
+  if (Array.isArray(node.children)) {
+    for (const ch of node.children) collectLayoutModPrefixes(ch, acc);
+  }
+}
+
+function detectActiveLayoutKeys(isKeep) {
+  const keys = [];
+  const pushKey = (k) => {
+    const norm = typeof k === "string" ? k.trim().toLowerCase() : "";
+    if (norm && !keys.includes(norm)) keys.push(norm);
+  };
+
+  try {
+    const hs = typeof hostSettings === "function" ? hostSettings() : null;
+    pushKey(hs?.layout);
+  } catch {}
+
+  let tree = null;
+  try {
+    if (typeof layout === "function") {
+      tree = layout();
+      const root = tree?.root || tree;
+      pushKey(tree?.name);
+      if (root?.id && root.id !== "root") pushKey(root.id);
+    }
+  } catch {}
+
+  if (isKeep) pushKey("keep");
+
+  if (tree) {
+    const prefixes = [];
+    collectLayoutModPrefixes(tree?.root || tree, prefixes);
+    for (const p of prefixes) pushKey(p);
+  }
+
+  pushKey("*");
+  return keys;
+}
+
+function resolveCustomSkin(keys) {
+  if (!customSkins || typeof customSkins !== "object") return null;
+  for (const key of keys) {
+    if (typeof customSkins[key] === "function") {
+      return { key, render: customSkins[key] };
+    }
+  }
+  return null;
 }
 
 function palette() {
@@ -852,6 +909,113 @@ export default class HerdrVeilDialog extends View {
     return foot.child(leftNote).child(rightActions);
   }
 
+  wrapFrame(c, content, { customBackdrop = false } = {}) {
+    let frame = div()
+      .id("herdr-veil-frame")
+      .relative()
+      .size_full()
+      .flex()
+      .items_center()
+      .justify_center()
+      .track_focus(this.handle)
+      .on_key_down((ev, c2) => this.handleKeyDown(ev, c2));
+
+    if (customBackdrop) {
+      return frame.child(content);
+    }
+
+    return frame
+      .p(24)
+      .child(
+        div()
+          .id("herdr-veil-scrim")
+          .absolute()
+          .inset_0()
+          .bg(c.scrim)
+          .on_mouse_down("left", (_e, cx) => cx?.stop_propagation?.())
+      )
+      .child(content);
+  }
+
+  buildSafeViewModel(req, origin, { cmdText, isUnboundMcp, isSudo, isElevated, isElevatedAction, urgentText }) {
+    return {
+      reqId: req.req_id,
+      state: this.state,
+      submitting: this.state === "submitting",
+      who: origin.who,
+      where: origin.where,
+      machine: req.machine || null,
+      terminal: req.terminal || null,
+      agent: req.agent || null,
+      cwd: req.cwd || null,
+      triggerKind: req.trigger_kind || null,
+      purpose: req.purpose || "",
+      cmdText,
+      callerCommand: req.caller_command || null,
+      bindCommand: Array.isArray(req.bind_command) ? [...req.bind_command] : null,
+      isRemote: origin.isRemote,
+      isUnboundMcp,
+      isSudo,
+      isElevated,
+      isElevatedAction,
+      remainingSecs: this.remainingSecs,
+      urgentText,
+      error: this.error || "",
+      fields: this.inputs.map((_, idx) => ({
+        name: req.fields?.[idx]?.name || `field_${idx}`,
+        label: req.fields?.[idx]?.label || req.fields?.[idx]?.name || `Field ${idx + 1}`,
+        masked: req.fields?.[idx]?.masked !== false,
+        revealed: Boolean(this.revealed[idx]),
+        focused: this.focusedIdx === idx,
+      })),
+    };
+  }
+
+  tryRenderCustomSkin(c, sz, isKeep, vm) {
+    const keys = detectActiveLayoutKeys(isKeep);
+    const matched = resolveCustomSkin(keys);
+    if (!matched) return null;
+
+    let usedCustomBackdrop = false;
+    const slots = {
+      input: (idx = 0) => {
+        const inputState = this.inputs[idx];
+        return inputState ? Input.new(inputState).flex_1().min_w(0) : div();
+      },
+      backdrop: (child, { bg = c.scrim } = {}) => {
+        usedCustomBackdrop = true;
+        return div()
+          .id("herdr-veil-custom-backdrop")
+          .relative()
+          .size_full()
+          .bg(bg)
+          .on_mouse_down("left", (_e, cx) => cx?.stop_propagation?.())
+          .child(child);
+      },
+    };
+    const actions = {
+      submit: (_ev, cx) => this.submit(cx),
+      cancel: (_ev, cx) => this.cancel(CANCEL_REASON, cx),
+      close: (_ev, cx) => closeOverlay(props()?.overlay, cx),
+      toggleMask: (idx, cx) => this.toggleMask(idx, cx),
+    };
+
+    try {
+      const rendered = matched.render({
+        c,
+        sz,
+        layoutKey: matched.key,
+        vm,
+        slots,
+        actions,
+      });
+      if (!rendered || typeof rendered !== "object") return null;
+      return this.wrapFrame(c, rendered, { customBackdrop: usedCustomBackdrop });
+    } catch {
+      return null;
+    }
+  }
+
   render(_cx) {
     const c = palette();
     const sz = uiSizes();
@@ -872,6 +1036,19 @@ export default class HerdrVeilDialog extends View {
     const urgentText =
       this.remainingSecs != null && this.remainingSecs <= 15 ? `${this.remainingSecs}s` : null;
 
+    if (this.state !== "empty") {
+      const vm = this.buildSafeViewModel(req, origin, {
+        cmdText,
+        isUnboundMcp,
+        isSudo,
+        isElevated,
+        isElevatedAction,
+        urgentText,
+      });
+      const customFrame = this.tryRenderCustomSkin(c, sz, isKeep, vm);
+      if (customFrame) return customFrame;
+    }
+
     const cardContent = v_flex()
       .w_full()
       .bg(c.popover)
@@ -888,31 +1065,14 @@ export default class HerdrVeilDialog extends View {
       .child(this.renderBody(c, sz, req, { cmdText, isUnboundMcp, isKeep }))
       .child(this.renderFooter(c, sz, { isKeep, isElevatedAction }));
 
-    return div()
-      .id("herdr-veil-frame")
-      .relative()
-      .size_full()
-      .flex()
-      .items_center()
-      .justify_center()
-      .p(24)
-      .track_focus(this.handle)
-      .on_key_down((ev, c2) => this.handleKeyDown(ev, c2))
-      .child(
-        div()
-          .id("herdr-veil-scrim")
-          .absolute()
-          .inset_0()
-          .bg(c.scrim)
-          .on_mouse_down("left", (_e, cx) => cx?.stop_propagation?.())
-      )
-      .child(
-        buildFloatingCard(c, {
-          id: "herdr-veil-dialog",
-          width: 470,
-          isKeep,
-          child: cardContent,
-        })
-      );
+    return this.wrapFrame(
+      c,
+      buildFloatingCard(c, {
+        id: "herdr-veil-dialog",
+        width: 470,
+        isKeep,
+        child: cardContent,
+      })
+    );
   }
 }
