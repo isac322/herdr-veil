@@ -46,7 +46,8 @@ Run all applicable checks before committing any change:
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
-node --check mods/herdr-veil/main.js
+bun run check
+python3 -m unittest tests/test_install_py.py
 ```
 
 When running on a host with `herdr-app` installed, also run:

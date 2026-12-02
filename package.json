@@ -1,0 +1,17 @@
+{
+  "name": "herdr-veil",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:ui": "bun build --check ui/main.ts --outfile=mods/herdr-veil/main.js --format=esm --external=gpui-kit --external=gpui-base --external=herdr --external='*/custom_skins.js'",
+    "typecheck": "bun check",
+    "lint": "bunx biome check .",
+    "lint:fix": "bunx biome check --write .",
+    "test": "bun test --check",
+    "check": "bun run lint && bun run typecheck && bun run build:ui && bun run test"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.9",
+    "@types/bun": "^1.4.5"
+  }
+}

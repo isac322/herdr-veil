@@ -211,7 +211,7 @@ Run the test suite after source edits:
 
 ```bash
 cargo test
-node tests/test_mod_dialog.mjs
+bun run check
 python3 -m unittest tests/test_install_py.py
 ```
 

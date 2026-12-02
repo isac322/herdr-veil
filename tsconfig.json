@@ -1,0 +1,21 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "types": ["bun"],
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "allowImportingTsExtensions": true,
+    "isolatedModules": true,
+    "noUncheckedIndexedAccess": true
+  },
+  "include": [
+    "ui/**/*.ts",
+    "ui/**/*.d.ts",
+    "tests/**/*.ts",
+    "mods/herdr-veil/custom_skins.d.ts",
+    "mods/herdr-veil/main.d.ts"
+  ]
+}

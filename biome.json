@@ -1,0 +1,34 @@
+{
+  "$schema": "https://biomejs.dev/schemas/2.6.9/schema.json",
+  "files": {
+    "includes": [
+      "ui/**/*.ts",
+      "ui/**/*.d.ts",
+      "tests/**/*.ts",
+      "mods/herdr-veil/custom_skins.js",
+      "mods/herdr-veil/custom_skins.d.ts",
+      "mods/herdr-veil/main.d.ts",
+      "mods/herdr-veil/mod.json",
+      "package.json",
+      "tsconfig.json",
+      "biome.json"
+    ]
+  },
+  "formatter": {
+    "enabled": true,
+    "indentStyle": "space",
+    "indentWidth": 2,
+    "lineWidth": 100
+  },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "preset": "recommended"
+    }
+  },
+  "javascript": {
+    "formatter": {
+      "quoteStyle": "double"
+    }
+  }
+}

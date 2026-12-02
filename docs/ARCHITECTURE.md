@@ -109,7 +109,7 @@ Entrypoint for `SUDO_ASKPASS` (Unix), `SSH_ASKPASS`, and `GIT_ASKPASS` (Linux/ma
 3. **Phase 3 — UI Watcher (`watch`), `service`, On-Demand Loopback Bridge & `mods/herdr-veil`**
    - Implement `herdr-veil watch` (`hc events --json` listener + on-demand `127.0.0.1` HTTP server with 256-bit Bearer auth + `herdr-app do mod.open --name herdr-veil`) and `herdr-veil service` (`systemd --user` / `launchd` / Windows Task Scheduler).
    - Complete `mods/herdr-veil/main.js` (multi-field form, `bind_command` preview, Show/Hide toggle, Tab/Enter/Esc handling, countdown timer, full handle release).
-   - **Tests**: HTTP bridge auth/nonce/on-demand close tests, `node --check`, and `herdr-app check mods/herdr-veil`.
+   - **Tests**: HTTP bridge auth/nonce/on-demand close tests, `bun run check`, and `herdr-app check mods/herdr-veil`.
 4. **Phase 4 — `mcp` Server, Prompt-Based Installer (`RECIPE.md`) & Packaging**
    - Implement `herdr-veil mcp` (`request_secret` MCP stdio JSON-RPC + session-scoped IPC server), `agents/SKILL.md`, and `RECIPE.md` for prompt-driven agent installation across Linux/macOS/Windows (including non-destructive UI-host service registration and remote agent-host binary setup), plus release / Nix packaging.
    - **Tests**: MCP protocol round-trip tests + cross-machine real E2E tests (`herdr-app` <-> remote `herdr-core`).
