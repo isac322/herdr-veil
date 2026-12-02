@@ -33,19 +33,43 @@ struct Terminal {
 }
 
 impl Terminal {
+    /// Spawns a session leader whose controlling terminal is the PTY slave, like the root
+    /// process of a `herdr-core` terminal, and waits until it has acquired it.
     fn spawn() -> Self {
+        Self::spawn_with(true)
+    }
+
+    /// Like [`Self::spawn`], but the child only holds the slave as stdin, without making it
+    /// its controlling terminal.
+    fn spawn_without_ctty() -> Self {
+        Self::spawn_with(false)
+    }
+
+    fn spawn_with(ctty: bool) -> Self {
+        use std::io::BufRead as _;
+
         let serial = SERIAL
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (master, slave) = open_pty_pair().expect("pty pair");
         set_nonblocking(master.as_fd()).unwrap();
-        let child = Command::new("sleep")
-            .arg("60")
+        let script = if ctty {
+            "import fcntl, os, termios, time\nos.setsid()\nfcntl.ioctl(0, termios.TIOCSCTTY, 0)\nprint('ready', flush=True)\ntime.sleep(60)\n"
+        } else {
+            "import time\nprint('ready', flush=True)\ntime.sleep(60)\n"
+        };
+        let mut child = Command::new("python3")
+            .args(["-c", script])
             .stdin(Stdio::from(slave))
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
+            .expect("python3");
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
             .unwrap();
+        assert_eq!(line.trim(), "ready");
         Self {
             master: File::from(master),
             child,
@@ -162,7 +186,7 @@ impl Drop for MockHc {
 
 fn blocked_report(app: &str) -> String {
     format!(
-        "\x1b]7501;state=blocked:kind=auth:app={app}:msg={}\x1b\\",
+        "\x1b]7501;kind=auth:app={app}:msg={}:state=blocked\x07",
         STANDARD.encode(BLOCKED_MSG)
     )
 }
@@ -175,8 +199,8 @@ fn blocked_status(app: &str) -> String {
 fn opens_the_terminal_of_a_process_this_process_does_not_share() {
     let mut term = Terminal::spawn();
     let mut pty = open_terminal_pty(term.pid()).expect("pty of child");
-    pty.write_all(b"\x1b]7501;state=working\x1b\\").unwrap();
-    assert_eq!(term.drain(), b"\x1b]7501;state=working\x1b\\");
+    pty.write_all(b"\x1b]7501;state=working\x07").unwrap();
+    assert_eq!(term.drain(), b"\x1b]7501;state=working\x07");
 }
 
 #[test]
@@ -218,7 +242,7 @@ async fn marks_working_agent_blocked_then_restores_its_exact_record() {
     assert_eq!(
         String::from_utf8(term.drain()).unwrap(),
         format!(
-            "\x1b]7501;state=working:app=claude-code:msg={}\x1b\\",
+            "\x1b]7501;app=claude-code:msg={}:state=working\x07",
             STANDARD.encode("1 shell still running")
         )
     );
@@ -261,7 +285,7 @@ async fn restores_even_when_the_core_has_not_parsed_the_takeover_yet() {
     takeover.restore(&hc.client).await;
     assert_eq!(
         String::from_utf8(term.drain()).unwrap(),
-        "\x1b]7501;state=working:app=codex\x1b\\"
+        "\x1b]7501;app=codex:state=working\x07"
     );
 }
 
@@ -349,7 +373,7 @@ async fn a_superseding_request_adopts_the_takeover_and_restores_last() {
     b.restore(&hc.client).await;
     assert_eq!(
         String::from_utf8(term.drain()).unwrap(),
-        "\x1b]7501;state=working:app=codex\x1b\\"
+        "\x1b]7501;app=codex:state=working\x07"
     );
 }
 
@@ -408,6 +432,48 @@ async fn aborted_cleanup_still_restores_from_drop() {
     }
     assert_eq!(
         String::from_utf8(out).unwrap(),
-        "\x1b]7501;state=working:app=codex\x1b\\"
+        "\x1b]7501;app=codex:state=working\x07"
     );
+}
+
+#[test]
+fn rejects_a_terminal_that_is_not_the_roots_controlling_terminal() {
+    let term = Terminal::spawn_without_ctty();
+    assert!(
+        open_terminal_pty(term.pid()).is_none(),
+        "a tty the root merely holds is not proven to be its terminal"
+    );
+}
+
+#[tokio::test]
+async fn an_interrupted_request_heals_a_takeover_left_for_it() {
+    let mut term = Terminal::spawn();
+    let hc = MockHc::new();
+    hc.set_owned(
+        term.pid(),
+        r#"{"app":"codex","state":"working"}"#,
+        Some(REQ_A),
+    );
+    let a = StatusTakeover::begin(&hc.client, "t7", REQ_A)
+        .await
+        .expect("takeover A");
+    term.drain();
+
+    // B published its label, so A skips its restore; B is then cancelled before its lookup.
+    hc.set_owned(term.pid(), &blocked_status("codex"), Some(REQ_B));
+    a.restore(&hc.client).await;
+    assert!(term.drain().is_empty());
+
+    // B's cleanup cleared its label and heals the takeover nobody owns anymore.
+    hc.set_owned(term.pid(), &blocked_status("codex"), None);
+    StatusTakeover::heal(&hc.client, "t7", REQ_B).await;
+    assert_eq!(
+        String::from_utf8(term.drain()).unwrap(),
+        "\x1b]7501;app=codex:state=working\x07"
+    );
+
+    // Healing never touches a root that shows anything else.
+    hc.set_owned(term.pid(), r#"{"app":"codex","state":"idle"}"#, None);
+    StatusTakeover::heal(&hc.client, "t7", REQ_B).await;
+    assert!(term.drain().is_empty());
 }

@@ -32,9 +32,8 @@ use crate::remote::{HcClient, parse_terminal_address};
 pub const BLOCKED_MSG: &str = "Waiting for secret input in Herdr (herdr-veil)";
 
 const OSC_PREFIX: &str = "\x1b]7501;";
-const OSC_SUFFIX: &str = "\x1b\\";
-/// CAN aborts an unfinished control string, so a torn report is discarded instead of applied.
-const OSC_CANCEL: &[u8] = b"\x18";
+/// BEL: a one-byte OSC terminator, so a short write can never split it.
+const OSC_TERMINATOR: &str = "\x07";
 const MAX_APP_LEN: usize = 32;
 const MAX_KIND_LEN: usize = 16;
 const MAX_MSG_LEN: usize = 2048;
@@ -115,6 +114,10 @@ fn is_display_text(value: &str, max: usize) -> bool {
 
 /// Encodes `status` as one OSC 7501 root report, or `None` when it cannot be represented
 /// exactly (so a restore never writes a different record than the one it replaces).
+///
+/// `state` is the last pair and BEL the one-byte terminator: any truncated prefix of the
+/// report lacks a valid `state` (no state word is a prefix of another), so a terminal ignores
+/// it whole, and a terminator can never be split.
 pub fn encode_report(status: &ProgramStatus) -> Option<String> {
     if !matches!(
         status.state.as_str(),
@@ -122,26 +125,24 @@ pub fn encode_report(status: &ProgramStatus) -> Option<String> {
     ) {
         return None;
     }
-    let mut out = format!("{OSC_PREFIX}state={}", status.state);
+    let mut pairs: Vec<String> = Vec::new();
     if let Some(kind) = &status.kind {
         if !is_word(kind, MAX_KIND_LEN) {
             return None;
         }
-        out.push_str(":kind=");
-        out.push_str(kind);
+        pairs.push(format!("kind={kind}"));
     }
     if let Some(progress) = status.progress {
         if progress > 100 {
             return None;
         }
-        out.push_str(&format!(":progress={progress}"));
+        pairs.push(format!("progress={progress}"));
     }
     if let Some(app) = &status.app {
         if !is_word(app, MAX_APP_LEN) {
             return None;
         }
-        out.push_str(":app=");
-        out.push_str(app);
+        pairs.push(format!("app={app}"));
     }
     for (key, text, max) in [
         ("msg", &status.msg, MAX_MSG_LEN),
@@ -151,14 +152,11 @@ pub fn encode_report(status: &ProgramStatus) -> Option<String> {
             if !is_display_text(text, max) {
                 return None;
             }
-            out.push(':');
-            out.push_str(key);
-            out.push('=');
-            out.push_str(&STANDARD.encode(text.as_bytes()));
+            pairs.push(format!("{key}={}", STANDARD.encode(text.as_bytes())));
         }
     }
-    out.push_str(OSC_SUFFIX);
-    Some(out)
+    pairs.push(format!("state={}", status.state));
+    Some(format!("{OSC_PREFIX}{}{OSC_TERMINATOR}", pairs.join(":")))
 }
 
 /// The record written while the dialog is open: the agent's own `app`, `blocked` on `auth`.
@@ -324,42 +322,98 @@ impl StatusTakeover {
         let out = hc_get_blocking(hc, &self.terminal);
         self.finish(out);
     }
+
+    /// For a request interrupted before it could own a takeover: if the root still shows a
+    /// `herdr-veil` takeover and no other request owns the terminal, restore `working`. This
+    /// closes the handoff where an earlier request skipped its restore because this request's
+    /// label was set at the time.
+    pub async fn heal(hc: &HcClient, terminal: &str, req_id: &str) {
+        if let Some(observed) = hc_get(hc, terminal).await {
+            Self::heal_from(terminal, req_id, observed);
+        }
+    }
+
+    /// Synchronous [`Self::heal`] for `Drop` cleanup paths.
+    pub fn heal_blocking(hc: &HcClient, terminal: &str, req_id: &str) {
+        if let Some(observed) = hc_get_blocking(hc, terminal) {
+            Self::heal_from(terminal, req_id, observed);
+        }
+    }
+
+    fn heal_from(terminal: &str, req_id: &str, observed: Vec<u8>) {
+        if !cfg!(any(target_os = "linux", target_os = "macos")) {
+            return;
+        }
+        let Some(snapshot) = parse_terminal_status(&observed) else {
+            return;
+        };
+        if !snapshot.status.as_ref().is_some_and(is_takeover_record) {
+            return;
+        }
+        let Some(plan) = plan_takeover(&snapshot) else {
+            return;
+        };
+        let Some(pty) = snapshot.pid.and_then(open_terminal_pty) else {
+            return;
+        };
+        Self {
+            terminal: terminal.to_owned(),
+            req_id: req_id.to_owned(),
+            pty,
+            previous: plan.previous,
+            blocked: plan.blocked,
+            restore_report: plan.restore_report,
+        }
+        .finish(Some(observed));
+    }
 }
 
-/// Writes one report in a single `write`. The PTY is non-blocking so a stalled reader never
-/// hangs the request; if only part of the report fits, the unfinished OSC is cancelled so the
-/// terminal discards it (never applies a truncated record), and it counts as not written.
+/// Writes one report in a single non-blocking `write`, so a stalled reader never hangs the
+/// request. A write that could stop this process with `SIGTTOU` is skipped. If only part of
+/// the report fits, the BEL terminator is appended so the relay and the terminal both end the
+/// sequence: an incomplete report lacks a valid `state` and is ignored whole. Returns whether
+/// the complete report reached the terminal.
 fn write_report(pty: &mut File, report: &str) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd as _;
+
+        if crate::os_priv::tty_write_may_stop(pty.as_fd()) {
+            return false;
+        }
+    }
     match pty.write(report.as_bytes()) {
         Ok(n) if n == report.len() => true,
-        Ok(n) if n > 0 => {
-            cancel_osc(pty);
-            false
-        }
+        // Everything but the terminator landed: terminating completes the same report.
+        Ok(n) if n > 0 => terminate_osc(pty) && n + OSC_TERMINATOR.len() == report.len(),
         _ => false,
     }
 }
 
-/// Writes CAN after a torn report, retrying while the PTY buffer is full for up to one second.
-fn cancel_osc(pty: &mut File) {
+/// Writes BEL after a torn report, retrying while the PTY buffer is full for up to one second.
+fn terminate_osc(pty: &mut File) -> bool {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
     while std::time::Instant::now() < deadline {
-        match pty.write(OSC_CANCEL) {
-            Ok(n) if n > 0 => return,
+        match pty.write(OSC_TERMINATOR.as_bytes()) {
+            Ok(n) if n > 0 => return true,
             Ok(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return,
+            Err(_) => return false,
         }
     }
+    false
 }
 
 /// `hc get <terminal> --json` from synchronous code. One deadline covers reading the output
-/// and the process exit; on expiry the child is killed and reaped.
+/// (non-blocking, no helper thread) and the process exit; on expiry the child is killed and
+/// reaped, and the read end is closed even if a descendant still holds the pipe.
+#[cfg(unix)]
 fn hc_get_blocking(hc: &HcClient, terminal: &str) -> Option<Vec<u8>> {
     use std::io::Read as _;
+    use std::os::fd::AsFd as _;
 
     let deadline = std::time::Instant::now() + HC_GET_TIMEOUT;
     let mut child = std::process::Command::new(hc.bin())
@@ -369,22 +423,28 @@ fn hc_get_blocking(hc: &HcClient, terminal: &str) -> Option<Vec<u8>> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let mut stdout = child.stdout.take()?;
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    let read = child.stdout.take().and_then(|mut stdout| {
+        crate::os_priv::set_nonblocking(stdout.as_fd()).ok()?;
         let mut buf = Vec::new();
-        let ok = stdout.read_to_end(&mut buf).is_ok();
-        let _ = tx.send(ok.then_some(buf));
+        let mut chunk = [0u8; 4096];
+        while std::time::Instant::now() < deadline {
+            match stdout.read(&mut chunk) {
+                Ok(0) => return Some(buf),
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return None,
+            }
+        }
+        None
     });
-    let read = rx
-        .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
-        .ok()
-        .flatten();
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
+            Ok(None) if read.is_some() && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
             _ => {
                 let _ = child.kill();
@@ -396,17 +456,24 @@ fn hc_get_blocking(hc: &HcClient, terminal: &str) -> Option<Vec<u8>> {
     status?.success().then_some(read?)
 }
 
-/// Opens the PTY of process `pid` for writing. Every terminal among its stdin, stdout, and
-/// stderr must be the same device (otherwise the terminal's own PTY is ambiguous), a TTY
-/// character device owned by the current user, and writable without job-control stops.
-/// Opened `O_NOCTTY`, so it never becomes the controlling terminal.
+/// Synchronous `hc get` is only used for the Linux/macOS PTY takeover.
+#[cfg(not(unix))]
+fn hc_get_blocking(_hc: &HcClient, _terminal: &str) -> Option<Vec<u8>> {
+    None
+}
+
+/// Opens the PTY of process `pid` for writing. The device must be `pid`'s controlling
+/// terminal (for a `herdr-core` terminal's root process, that terminal's own PTY), and every
+/// terminal among `pid`'s stdin, stdout, and stderr must be that same device; otherwise the
+/// identity is ambiguous and nothing is opened. It must also be a TTY character device owned
+/// by the current user. Opened `O_NOCTTY`, so it never becomes our controlling terminal.
 #[cfg(unix)]
 pub fn open_terminal_pty(pid: u32) -> Option<File> {
     use std::io::IsTerminal as _;
-    use std::os::fd::AsFd as _;
     use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
 
-    let mut chosen: Option<(u64, File)> = None;
+    let ctty = crate::os_priv::process_controlling_tty(pid)?;
+    let mut chosen: Option<File> = None;
     for fd in 0..=2 {
         let Some(path) = crate::os_priv::process_fd_path(pid, fd) else {
             continue;
@@ -427,20 +494,14 @@ pub fn open_terminal_pty(pid: u32) -> Option<File> {
         if !(meta.file_type().is_char_device() && file.is_terminal()) {
             continue;
         }
-        match &chosen {
-            Some((rdev, _)) if *rdev != meta.rdev() => return None,
-            Some(_) => {}
-            None => {
-                if meta.uid() != crate::os_priv::effective_uid()
-                    || crate::os_priv::tty_write_may_stop(file.as_fd())
-                {
-                    return None;
-                }
-                chosen = Some((meta.rdev(), file));
-            }
+        if meta.rdev() != ctty || meta.uid() != crate::os_priv::effective_uid() {
+            return None;
+        }
+        if chosen.is_none() {
+            chosen = Some(file);
         }
     }
-    chosen.map(|(_, file)| file)
+    chosen
 }
 
 /// PTY lookup is not available on this platform.
@@ -516,7 +577,7 @@ mod tests {
             plan.blocked_report.as_deref(),
             Some(
                 format!(
-                    "\x1b]7501;state=blocked:kind=auth:app=antigravity:msg={}\x1b\\",
+                    "\x1b]7501;kind=auth:app=antigravity:msg={}:state=blocked\x07",
                     STANDARD.encode(BLOCKED_MSG)
                 )
                 .as_str()
@@ -530,7 +591,7 @@ mod tests {
         let plan = plan_takeover(&live(Some(theirs.clone()))).unwrap();
         assert_eq!(plan.blocked_report, None);
         assert_eq!(plan.blocked, theirs);
-        assert_eq!(plan.restore_report, "\x1b]7501;state=working:app=omp\x1b\\");
+        assert_eq!(plan.restore_report, "\x1b]7501;app=omp:state=working\x07");
 
         let agent_own_auth = ProgramStatus {
             msg: Some("Sign in to continue".into()),
@@ -556,11 +617,45 @@ mod tests {
         assert_eq!(
             plan.restore_report,
             format!(
-                "\x1b]7501;state=working:progress=7:app=claude-code:msg={}:title={}\x1b\\",
+                "\x1b]7501;progress=7:app=claude-code:msg={}:title={}:state=working\x07",
                 STANDARD.encode("1 shell still running"),
                 STANDARD.encode("Fix: auth")
             )
         );
+    }
+
+    #[test]
+    fn every_truncated_report_lacks_a_valid_state() {
+        let reports = [
+            encode_report(&blocked_record(&working("claude-code"))).unwrap(),
+            encode_report(&ProgramStatus {
+                progress: Some(7),
+                msg: Some("1 shell still running".into()),
+                title: Some("Fix".into()),
+                ..working("codex")
+            })
+            .unwrap(),
+        ];
+        for report in reports {
+            let body = report
+                .strip_prefix(OSC_PREFIX)
+                .and_then(|r| r.strip_suffix(OSC_TERMINATOR))
+                .unwrap();
+            for cut in 0..body.len() {
+                let state = body[..cut]
+                    .split(':')
+                    .rev()
+                    .find_map(|pair| pair.strip_prefix("state="));
+                assert!(
+                    !matches!(
+                        state,
+                        Some("idle" | "working" | "blocked" | "done" | "error")
+                    ),
+                    "prefix {:?} would apply",
+                    &body[..cut]
+                );
+            }
+        }
     }
 
     #[test]

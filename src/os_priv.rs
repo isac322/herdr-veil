@@ -197,6 +197,60 @@ pub fn parent_pid() -> i32 {
     unsafe { libc::getppid() }
 }
 
+/// Returns the device number (`st_rdev`) of process `pid`'s controlling terminal, or `None`
+/// when it has none or the OS does not expose it (Linux `/proc/<pid>/stat` `tty_nr`, macOS
+/// `proc_pidinfo(PROC_PIDTBSDINFO).e_tdev`).
+pub fn process_controlling_tty(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // Fields after the parenthesized command: state, ppid, pgrp, session, tty_nr, ...
+        let tty_nr: u32 = stat
+            .rsplit_once(')')?
+            .1
+            .split_whitespace()
+            .nth(4)?
+            .parse()
+            .ok()?;
+        if tty_nr == 0 {
+            return None;
+        }
+        // Kernel `new_encode_dev` layout.
+        let major = (tty_nr >> 8) & 0xfff;
+        let minor = (tty_nr & 0xff) | ((tty_nr >> 12) & 0xfff00);
+        Some(libc::makedev(major, minor))
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let pid = libc::c_int::try_from(pid).ok()?;
+        // SAFETY: `proc_bsdinfo` is a plain C struct; zeroed is a valid initial value.
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
+        // SAFETY: `info` is a writable buffer of exactly `size` bytes for this flavor.
+        let written = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                std::ptr::addr_of_mut!(info).cast(),
+                size,
+            )
+        };
+        // `NODEV` (all bits set) means no controlling terminal.
+        if written != size || info.e_tdev == u32::MAX {
+            return None;
+        }
+        Some(u64::from(info.e_tdev))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 /// Returns true when writing to terminal `fd` could stop this process with `SIGTTOU`: the
 /// terminal is this process's controlling terminal, this process group is in the background,
 /// and `TOSTOP` is set. Writes to any other terminal never raise job-control signals.
