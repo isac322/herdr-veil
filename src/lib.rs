@@ -19,6 +19,8 @@ pub mod remote;
 #[forbid(unsafe_code)]
 pub mod service;
 #[forbid(unsafe_code)]
+pub mod status;
+#[forbid(unsafe_code)]
 pub mod vault_mem;
 #[forbid(unsafe_code)]
 pub mod watch;

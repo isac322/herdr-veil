@@ -54,6 +54,11 @@
   - From `herdr-veil watch` to Agent Host: `stdin` pipe of `hc exec [--on <machine>] -i -- herdr-veil deliver <req_id>`.
   - From `herdr-veil deliver` to waiting `askpass` or `mcp`: local restricted IPC (mode `0600` UDS on Unix, current-user ACL Named Pipe on Windows).
 - **Label cleanup**: Both `deliver` and request `Drop`/timeout handlers clear `hc label <terminal> veil.req=`.
+- **"Needs you" status while a dialog is open**: Coding agents report their own OSC 7501 root status to `herdr-core`, and `herdr-app` raises "Needs you" (badge + toast) only from that root record; child `id=` records are ignored. While a request is open, the waiting `askpass` / `ask` / `mcp` process therefore briefly takes over the requesting terminal's root record (`src/status.rs`):
+  - Only when the root currently reports `working` (shells and idle/blocked/done agents are untouched) and only for local terminals (a remote agent host runs its own `askpass` / `mcp`, which does this there).
+  - Writes `state=blocked:kind=auth` with the agent's own `app` and a fixed, non-secret message to the terminal's PTY, located through the terminal root process from `hc get` (Linux `/proc/<pid>/fd`, macOS `proc_pidfdinfo`), opened `O_NOCTTY` and accepted only if it is a TTY owned by the current user. Request purpose, fields, and secrets are never written.
+  - On every exit path (submit, cancel, timeout, error, signal, `Drop`), restores the exact previous record, but only while the root still shows the takeover (or the unparsed previous record). Any report the agent made meanwhile wins. Every failure is silent and never affects the request.
+  - This is a real `blocked` transition, the same one an agent's own permission/question dialog produces: `herdr-core` bumps the terminal `turn`, a parent agent's `hc wait` / notes report the terminal as blocked, and `hc send` refuses (without `--force`) until the dialog ends. Requests stay one-per-terminal, as with the `veil.req` label.
 
 ## 3. Scenario A: `askpass` Subcommand
 

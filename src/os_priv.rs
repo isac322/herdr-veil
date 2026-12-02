@@ -197,6 +197,68 @@ pub fn parent_pid() -> i32 {
     unsafe { libc::getppid() }
 }
 
+/// Returns the filesystem path behind file descriptor `fd` of process `pid`, when the OS
+/// exposes it to the current user (Linux `/proc/<pid>/fd/<fd>`, macOS `proc_pidfdinfo`).
+///
+/// Used only to locate the PTY of a `herdr-core` terminal; returns `None` elsewhere.
+pub fn process_fd_path(pid: u32, fd: i32) -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        fs::read_link(format!("/proc/{pid}/fd/{fd}")).ok()
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        /// `PROC_PIDFDVNODEPATHINFO` flavor of `proc_pidfdinfo` (`<sys/proc_info.h>`).
+        const PROC_PIDFDVNODEPATHINFO: libc::c_int = 2;
+
+        /// Layout of `struct vnode_fdinfowithpath`: `proc_fileinfo` (24 bytes),
+        /// `vnode_info` (152 bytes), then `vip_path[MAXPATHLEN]`.
+        #[repr(C)]
+        struct VnodeFdInfoWithPath {
+            pfi: [u8; 24],
+            vip: [u8; 152],
+            path: [u8; libc::PATH_MAX as usize],
+        }
+
+        let pid = libc::c_int::try_from(pid).ok()?;
+        let mut info = VnodeFdInfoWithPath {
+            pfi: [0; 24],
+            vip: [0; 152],
+            path: [0; libc::PATH_MAX as usize],
+        };
+        let size = libc::c_int::try_from(std::mem::size_of::<VnodeFdInfoWithPath>()).ok()?;
+        // SAFETY: `info` is a writable, properly sized buffer for this flavor and lives for the call.
+        let written = unsafe {
+            libc::proc_pidfdinfo(
+                pid,
+                fd,
+                PROC_PIDFDVNODEPATHINFO,
+                std::ptr::addr_of_mut!(info).cast(),
+                size,
+            )
+        };
+        if written != size {
+            return None;
+        }
+        let len = info.path.iter().position(|&b| b == 0)?;
+        if len == 0 {
+            return None;
+        }
+        Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(
+            &info.path[..len],
+        )))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (pid, fd);
+        None
+    }
+}
+
 #[cfg(unix)]
 fn ensure_fd_ge_3(fd: std::os::fd::OwnedFd) -> io::Result<std::os::fd::OwnedFd> {
     use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
