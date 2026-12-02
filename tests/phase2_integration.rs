@@ -84,8 +84,22 @@ esac
             log_path = log_file.display()
         );
 
-        fs::write(&hc_bin, script).unwrap();
-        fs::set_permissions(&hc_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        // Write executable script in an isolated child process so parallel test
+        // forks never inherit a writable FD to `hc_bin` (prevents Linux ETXTBSY).
+        let mut writer = StdCommand::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 0755 \"$1\"", "sh"])
+            .arg(&hc_bin)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writer
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        let status = writer.wait().unwrap();
+        assert!(status.success(), "failed to write mock hc script: {status}");
         fs::write(&log_file, "").unwrap();
 
         Self {

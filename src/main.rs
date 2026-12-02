@@ -384,20 +384,32 @@ mod tests {
             "--batch",
         ])
         .unwrap();
-        let spec = build_exec_spec(&args.target).unwrap();
-        assert_eq!(
-            spec.injections,
-            vec![
-                InjectionTarget::Stdin {
-                    field: Some("passphrase".into()),
-                },
-                InjectionTarget::Fd {
-                    field: Some("key".into()),
-                    fd: 3,
-                },
-                InjectionTarget::Fd { field: None, fd: 4 },
-            ]
-        );
+        #[cfg(unix)]
+        {
+            let spec = build_exec_spec(&args.target).unwrap();
+            assert_eq!(
+                spec.injections,
+                vec![
+                    InjectionTarget::Stdin {
+                        field: Some("passphrase".into()),
+                    },
+                    InjectionTarget::Fd {
+                        field: Some("key".into()),
+                        fd: 3,
+                    },
+                    InjectionTarget::Fd { field: None, fd: 4 },
+                ]
+            );
+        }
+        #[cfg(not(unix))]
+        {
+            assert_eq!(args.target.stdin.as_deref(), Some("passphrase"));
+            assert_eq!(args.target.fd, vec!["3:key", "4"]);
+            assert!(matches!(
+                build_exec_spec(&args.target),
+                Err(ExecError::UnsupportedPlatform(_))
+            ));
+        }
     }
 
     #[test]
