@@ -382,15 +382,50 @@ where
         if n == 0 {
             break;
         }
-        if out.len().saturating_add(n) > max_bytes {
+        let slice = &chunk[..n];
+        let (payload_part, saw_newline) = match slice.iter().position(|&b| b == b'\n') {
+            Some(pos) => (&slice[..pos], true),
+            None => (slice, false),
+        };
+        if out.len().saturating_add(payload_part.len()) > max_bytes {
             out.zeroize();
             chunk.zeroize();
             return Err(IpcError::PayloadTooLarge);
         }
-        out.extend_from_slice(&chunk[..n]);
+        out.extend_from_slice(payload_part);
+        if saw_newline {
+            break;
+        }
     }
     chunk.zeroize();
     Ok(out)
+}
+
+async fn write_framed_message<S>(stream: &mut S, bytes: &[u8]) -> io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    stream.write_all(bytes).await?;
+    stream.write_all(b"\n").await?;
+    stream.flush().await
+}
+
+async fn shutdown_ignoring_disconnect<S>(stream: &mut S) -> io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    match stream.shutdown().await {
+        Ok(()) => Ok(()),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::BrokenPipe | io::ErrorKind::NotConnected
+            ) =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
 }
 
 async fn handle_accepted_stream<S>(
@@ -412,8 +447,8 @@ where
                 message: "invalid delivery payload".into(),
             };
             if let Ok(bytes) = serde_json::to_vec(&outcome) {
-                let _ = stream.write_all(&bytes).await;
-                let _ = stream.shutdown().await;
+                let _ = write_framed_message(&mut stream, &bytes).await;
+                let _ = shutdown_ignoring_disconnect(&mut stream).await;
             }
             return Err(err.into());
         }
@@ -425,20 +460,18 @@ where
             message: "request id mismatch".into(),
         };
         if let Ok(bytes) = serde_json::to_vec(&outcome) {
-            let _ = stream.write_all(&bytes).await;
-            let _ = stream.shutdown().await;
+            let _ = write_framed_message(&mut stream, &bytes).await;
+            let _ = shutdown_ignoring_disconnect(&mut stream).await;
         }
         return Err(IpcError::RequestIdMismatch);
     }
 
     let ack = serde_json::to_vec(&DeliveryOutcome::Ok).map_err(ProtocolError::from)?;
-    if let Err(err) = stream.write_all(&ack).await {
+    if let Err(err) = write_framed_message(&mut stream, &ack).await {
         msg.zeroize_secrets();
         return Err(err.into());
     }
-    if let Err(err) = stream.shutdown().await
-        && err.kind() != io::ErrorKind::BrokenPipe
-    {
+    if let Err(err) = shutdown_ignoring_disconnect(&mut stream).await {
         msg.zeroize_secrets();
         return Err(err.into());
     }
@@ -562,11 +595,11 @@ mod platform {
         }
 
         let mut payload = Zeroizing::new(serde_json::to_vec(msg).map_err(ProtocolError::from)?);
-        let write_res = stream.write_all(&payload).await;
+        let write_res = write_framed_message(&mut stream, &payload).await;
         payload.zeroize();
         drop(payload);
         write_res?;
-        stream.shutdown().await?;
+        shutdown_ignoring_disconnect(&mut stream).await?;
 
         let ack_bytes = read_bounded_zeroizing(&mut stream, MAX_OUTCOME_BYTES).await?;
         let outcome: DeliveryOutcome =
@@ -758,7 +791,24 @@ mod platform {
 #[cfg(windows)]
 mod platform {
     use super::*;
-    use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
+    use tokio::net::windows::named_pipe::{
+        ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
+    };
+
+    async fn open_named_pipe(pipe: &str) -> io::Result<NamedPipeClient> {
+        const ERROR_PIPE_BUSY: i32 = 231;
+        let mut attempts = 0usize;
+        loop {
+            match ClientOptions::new().open(pipe) {
+                Ok(client) => return Ok(client),
+                Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts < 20 => {
+                    attempts += 1;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
 
     fn pipe_name(req_id: &str) -> Result<String, IpcError> {
         validate_req_id(req_id)?;
@@ -817,14 +867,13 @@ mod platform {
             return Err(IpcError::RequestIdMismatch);
         }
         let name = pipe_name(req_id)?;
-        let mut client = ClientOptions::new().open(&name)?;
+        let mut client = open_named_pipe(&name).await?;
 
         let mut payload = Zeroizing::new(serde_json::to_vec(msg).map_err(ProtocolError::from)?);
-        let write_res = client.write_all(&payload).await;
+        let write_res = write_framed_message(&mut client, &payload).await;
         payload.zeroize();
         drop(payload);
         write_res?;
-        client.flush().await?;
 
         let ack_bytes = read_bounded_zeroizing(&mut client, MAX_OUTCOME_BYTES).await?;
         let outcome: DeliveryOutcome =
@@ -901,7 +950,7 @@ mod platform {
     ) -> Result<SecretBundle, IpcError> {
         let instance_id = parse_ref_id_instance(ref_id).ok_or(IpcError::InvalidRefId)?;
         let pipe = mcp_pipe_name(instance_id)?;
-        let mut client = ClientOptions::new().open(&pipe)?;
+        let mut client = open_named_pipe(&pipe).await?;
         send_vault_take_request(&mut client, ref_id, invoked_argv).await
     }
 
@@ -922,7 +971,7 @@ mod platform {
             let instance_id = parse_ref_id_instance(ref_id).ok_or(IpcError::InvalidRefId)?;
             mcp_pipe_name(instance_id)?
         };
-        let mut client = ClientOptions::new().open(&pipe)?;
+        let mut client = open_named_pipe(&pipe).await?;
         send_vault_take_request(&mut client, ref_id, invoked_argv).await
     }
 }
@@ -968,15 +1017,11 @@ where
 
     let mut out = Zeroizing::new(serde_json::to_vec(&resp).map_err(ProtocolError::from)?);
     drop(resp);
-    let write_res = stream.write_all(&out).await;
+    let write_res = write_framed_message(&mut stream, &out).await;
     out.zeroize();
     drop(out);
     write_res?;
-    if let Err(err) = stream.shutdown().await
-        && err.kind() != io::ErrorKind::BrokenPipe
-    {
-        return Err(err.into());
-    }
+    shutdown_ignoring_disconnect(&mut stream).await?;
     Ok(())
 }
 
@@ -993,8 +1038,8 @@ where
         invoked_argv: invoked_argv.to_vec(),
     };
     let req_bytes = serde_json::to_vec(&req).map_err(ProtocolError::from)?;
-    stream.write_all(&req_bytes).await?;
-    stream.shutdown().await?;
+    write_framed_message(stream, &req_bytes).await?;
+    shutdown_ignoring_disconnect(stream).await?;
 
     let mut raw_resp = read_bounded_zeroizing(stream, MAX_IPC_MESSAGE_BYTES).await?;
     let parsed = serde_json::from_slice::<VaultIpcResponse>(&raw_resp).map_err(ProtocolError::from);
@@ -1032,7 +1077,11 @@ mod tests {
             let pid = std::process::id();
             let req = generate_req_id().unwrap();
             let short = &req[..12];
-            let path = PathBuf::from(format!("/tmp/hv-ipc-{tag}-{pid}-{short}"));
+            let path = if cfg!(unix) {
+                PathBuf::from(format!("/tmp/hv-ipc-{tag}-{pid}-{short}"))
+            } else {
+                std::env::temp_dir().join(format!("hv-ipc-{tag}-{pid}-{short}"))
+            };
             Self { path }
         }
     }
