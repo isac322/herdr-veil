@@ -48,10 +48,17 @@ jobs:
           local_dts="$(find . -path ./node_modules -prune -o -path ./target -prune -o -name '*.d.ts' -print)"
           test -z "$local_dts"
 
-      - name: Run Python installer checks
+      - name: Run Python & MSRV parity checks
         run: |
           python3 -m py_compile scripts/install.py scripts/uninstall.py scripts/package_release.py
           python3 -m unittest -v tests/test_install_py.py
+          python3 -c '
+          import pathlib, tomllib
+          msrv = tomllib.loads(pathlib.Path("Cargo.toml").read_text())["package"]["rust-version"]
+          for doc in ("README.md", "RECIPE.md"):
+              text = pathlib.Path(doc).read_text()
+              assert f"Rust {msrv}+" in text or f"Rust `{msrv}+`" in text, f"{doc} missing Rust {msrv}+"
+          '
 
   check-macos:
     name: Test (macOS)

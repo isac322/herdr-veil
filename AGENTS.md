@@ -2,56 +2,52 @@
 
 Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) before implementing or modifying modules.
 
-## Project Identity & Non-Goals
+## 1. Project Identity & Core Goals
 
-`herdr-veil` is a cross-platform (**Linux, macOS, Windows**), **ephemeral, zero-storage blind secret handoff** tool for Herdr (`herdr-app` + `herdr-core`).
+`herdr-veil` is a cross-platform (**Linux, macOS, Windows**) **ephemeral, zero-storage blind secret handoff** plugin and CLI wrapper for Herdr (`herdr-app` + `herdr-core`).
 
-- **Do NOT add persistent vault or storage features.** Never write secrets to disk, SQLite, `.env`, macOS Keychain, Linux Secret Service, or Windows Credential Manager.
-- **Do NOT add a persistent agent-host daemon.** Agent hosts run zero background daemons: keep `MemoryVault` bound to the `herdr-veil mcp` session lifecycle (or short-lived `ask` process) and `askpass` per-invocation. Only the UI host (`herdr-app`) runs the lightweight `herdr-veil watch` user service via `herdr-veil service`.
-- **Do NOT couple with `herdr-keep`.** The UI mod (`mods/herdr-veil`) must remain layout-agnostic (`"place": "none"`, `"overlay": { "kind": "dialog" }`).
+- **Model blindness first**: Credentials (`sudo`, `ssh`, `git`, API tokens) are entered only through a dedicated `herdr-app` dialog and never enter prompts, chats, session transcripts, CLI `argv`, disk files, or terminal PTY scrollback.
+- **Standalone & `herdr-keep`-independent**: Must work symmetrically across Linux, macOS, and Windows (both local standalone and remote UI host <-> agent host over `hc label` / `hc events` / `hc exec --on -i`) without coupling to or requiring `herdr-keep`.
+- **Zero persistent agent-host daemon & zero storage**: Never persist secrets on disk, SQLite, `.env`, macOS Keychain, Linux Secret Service, or Windows Credential Manager. Keep `MemoryVault` scoped to the `herdr-veil mcp` session (or single-invocation `ask`) and `askpass` per invocation; only the UI host runs `herdr-veil watch` via `herdr-veil service`.
+- **Minimal harness intrusion**: Coding agents (`agy`, `claude`, `codex`, `omp`, `pi`) vary widely across environments; keep required harness wrappers and config changes minimal.
+- **Minimal attack surface without custom rewrites**: Strip defaults (`default-features = false`), enforce `#[forbid(unsafe_code)]` everywhere except `src/os_priv.rs`, and apply nightly binary hardening (`release.yml`), **without** ripping out trusted core crates (`clap`, `tokio`, `aho-corasick`) in favor of ad-hoc hand-rolled parsers or runtimes.
 
-## Security Invariants (Mandatory)
+## 2. Owner-Settled Baseline Contracts (Do Not Undo or Re-Flag)
 
-1. **No plaintext secrets in `argv`, disk, logs, or terminal PTYs**:
-   - Never pass secrets as CLI arguments (not even XOR-obfuscated hex in `argv`).
-   - On the UI host (`herdr-app`), the JS mod submits form values over an on-demand local loopback HTTP endpoint (`127.0.0.1` + per-request 256-bit Bearer token) to `herdr-veil watch`, which closes the HTTP listener immediately after handoff.
-   - Across machines (UI host -> Agent host), secrets travel strictly via **stdin pipe** (`hc exec [--on <machine>] -i -- herdr-veil deliver <req_id>`).
-   - Local IPC between `deliver` and waiting `askpass` / `mcp` must use OS-restricted endpoints: mode `0700` directory + mode `0600` Unix domain socket on Unix (Linux/macOS), and current-user ACL Named Pipe (or per-request token loopback) on Windows. Metadata files must contain zero secret values.
-2. **In-memory lifetime & `zeroize`**:
-   - Store secrets in `zeroize::Zeroizing<Vec<u8>>` / `Zeroizing<String>`.
-   - Zeroize and drop secrets immediately on consumption, expiration, cancellation, or error.
-   - `ref_id` handles are strictly **single-use** and atomically removed on `take`.
-3. **Output redaction in `herdr-veil exec`**:
-   - Stream both `stdout` and `stderr` of the wrapped child process through a chunk-boundary-safe redactor before writing to the parent's output.
-   - Redact the raw secret as well as common derived encodings (standard/URL-safe base64, URL-encoded) with `[REDACTED]`.
-4. **Command binding (`bind_command`)**:
-   - When a request specifies `bind_command`, display the exact approved command in the dialog UI and reject `exec` (while immediately invalidating the `ref_id`) if the invoked command does not match.
-5. **Model blindness**:
-   - MCP tools (`request_secret`) and CLI `ask` must return only status, `ref_id`, field names, and TTL metadata—never secret values.
-6. **Prompt-based installation compatibility (`RECIPE.md`)**:
-   - Design `herdr-veil service install|uninstall` and Phase 4 `RECIPE.md` so an agent installing the plugin from a user prompt discloses security behavior, gets confirmation, and sets up the UI-host service and mod non-destructively across Linux, macOS, and Windows.
+1. **Same-UID Vault IPC boundary**: MCP/ask-to-`exec` communication uses single-use `ref_id` + `invoked_argv` binding + Base64 over `0700`/`0600` UDS (Unix) or `O:<SID>D:P(A;;GA;;;<SID>)` Named Pipe + `EqualSid` owner verification (Windows). No persistent agent-host daemon.
+2. **`min_secret_len = 4`**: Intentionally ignores sub-4-byte values during output redaction so short everyday CLI output tokens are not masked.
+3. **`preflight_command_exists` before `take_with_requirements`**: A nonexistent typo command preserves the `ref_id` for immediate retry, whereas an existing mismatched command consumes and invalidates `ref_id`.
+4. **`--tty auto` uniform TTY policy**: Attaches a PTY only when all stdio FDs share one TTY (`stdin == stdout == stderr`). Mixed TTY + pipe setups use separate pipes so `stderr` cannot bypass redaction.
 
-## `herdr-app` Mod Rules (`mods/herdr-veil/`)
+## 3. Distribution, Nix & Anti-Drift Quality Loop
 
-- **No global `setTimeout`**: Use `cx.timer.after` or `cx.sleep` bound to the view context.
-- **Zero handle leaks**: Release every `InputState`, `FocusHandle`, and active timer inside `close()`.
-- **Input masking & cleanup**: Call `InputState.set_masked(true)` by default for secret fields, and clear every input via `s.set_value("")` immediately on submit, cancel, or close.
-- **Keep `checking()` side-effect-free**: Render a static sample state when `checking()` is `true`.
+- **Zero-toolchain prompt installation**: Precompiled `mods/herdr-veil/main.js` and 5-target release binaries let users install via a single prompt (`RECIPE.md`) with zero `cargo`, `bun`, or `node` prerequisites.
+- **README positioning**: Keep [README.md](README.md) concise and anchored on safely entering `sudo`/secrets inside coding agents without model exposure—never frame it as a mere CLI wrapper demo.
+- **Nix packaging**: Prefer consuming verified GitHub Release prebuilt archives over building from source in downstream Nix definitions.
+- **MSRV synchronization**: Keep `package.rust-version` in [Cargo.toml](Cargo.toml) (`1.88`) synchronized with [README.md](README.md) and [RECIPE.md](RECIPE.md); CI enforces parity.
+- **Zero-defect release discipline**: Never cut a release with open security/reliability issues. For non-trivial fixes or regressions, solve root causes structurally (never patch specific test/benchmark inputs) and iterate **`implement -> augmented probes -> multi-agent review -> fix`** until P0–P2 findings reach zero and every invariant here stays intact.
 
-## Verification Gate
+## 4. Scoped Rules (Read Before Editing Matching Files)
 
-Run all applicable checks before committing any change:
+| Rule file | Applies to | Scope |
+|---|---|---|
+| [.agents/rules/exec-and-os-priv.md](.agents/rules/exec-and-os-priv.md) | `src/exec_wrap.rs`, `src/os_priv.rs`, `src/ipc.rs`, `Cargo.toml` | `unsafe` isolation, single kernel pipe `2>&1`, signals, FD/ACL hardening, perf baselines |
+| [.agents/rules/watch-mcp-protocol.md](.agents/rules/watch-mcp-protocol.md) | `src/watch.rs`, `src/mcp.rs`, `src/remote.rs`, `src/protocol.rs`, `src/vault_mem.rs`, `src/askpass.rs` | Zero-daemon lifecycle, CAS label cleanup, deferred `/submit` ACK, `vault.revoke` |
+| [.agents/rules/ui-mod-and-tooling.md](.agents/rules/ui-mod-and-tooling.md) | `ui/**`, `mods/**`, `tests/mod_dialog.test.ts`, `package.json`, `tsconfig.json`, `biome.json` | Minimal UX, 5-path `submitting` guard, `custom_skins.js` isolation, Bun+TS parity |
+
+## 5. Verification Gate
+
+Run before committing or tagging any release:
 
 ```bash
-cargo fmt --check
+cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
-cargo test
+cargo test --locked
 bun run check
-python3 -m unittest tests/test_install_py.py
+git diff --exit-code -- mods/herdr-veil/main.js
+test -z "$(find . -path ./node_modules -prune -o -path ./target -prune -o -name '*.d.ts' -print)"
+python3 -m py_compile scripts/install.py scripts/uninstall.py scripts/package_release.py
+python3 -m unittest -v tests/test_install_py.py
 ```
 
-When running on a host with `herdr-app` installed, also run:
-
-```bash
-herdr-app check mods/herdr-veil
-```
+Also verify MSRV documentation parity (`Cargo.toml` `rust-version` == `README.md` / `RECIPE.md` `Rust <ver>+`), and run `herdr-app check mods/herdr-veil` on hosts with `herdr-app` installed.
