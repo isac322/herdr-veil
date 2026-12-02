@@ -139,7 +139,6 @@ pub struct RequestCleanupGuard {
     hc: HcClient,
     label_set: bool,
     status: Option<StatusTakeover>,
-    status_pending: bool,
     cleaned: bool,
 }
 
@@ -153,7 +152,6 @@ impl RequestCleanupGuard {
             hc,
             label_set: false,
             status: None,
-            status_pending: false,
             cleaned: false,
         }
     }
@@ -163,16 +161,9 @@ impl RequestCleanupGuard {
         self.label_set = true;
     }
 
-    /// Marks that a takeover lookup is starting, so an interruption before it completes still
-    /// heals a takeover another request left behind.
-    pub fn mark_status_pending(&mut self) {
-        self.status_pending = true;
-    }
-
     /// Records an OSC 7501 takeover that must be restored on cleanup.
     pub fn set_status_takeover(&mut self, takeover: Option<StatusTakeover>) {
         self.status = takeover;
-        self.status_pending = false;
     }
 
     /// Performs async compare-and-clear cleanup of metadata and `veil.req=` label (idempotent).
@@ -193,12 +184,16 @@ impl RequestCleanupGuard {
         // to `Drop`; only the final, synchronous write moves it out.
         if let Some(takeover) = &self.status {
             let observed = takeover.observe(&self.hc).await;
-            if let Some(takeover) = self.status.take() {
-                takeover.finish(observed);
+            let saved = self.status.take().and_then(|t| t.finish(observed));
+            self.cleaned = true;
+            if let Some(saved) = saved {
+                saved.clear(&self.hc).await;
             }
-        } else if self.status_pending {
+            return;
+        }
+        if self.label_set {
+            // Without a takeover of its own, heal one an earlier request left for this one.
             StatusTakeover::heal(&self.hc, &self.terminal, &self.req_id).await;
-            self.status_pending = false;
         }
         self.cleaned = true;
     }
@@ -216,11 +211,11 @@ impl Drop for RequestCleanupGuard {
                 self.hc
                     .clear_label_nonblocking(&self.terminal, VEIL_REQUEST_LABEL, &self.req_id);
         }
+        // Synchronous and bounded (one `hc get`), so the restore lands before the process
+        // exits even when the MCP supervisor aborts the request.
         if let Some(takeover) = self.status.take() {
-            // Synchronous and bounded (one `hc get`), so the restore lands before the process
-            // exits even when the MCP supervisor aborts the request.
             takeover.restore_blocking(&self.hc);
-        } else if self.status_pending {
+        } else if self.label_set {
             StatusTakeover::heal_blocking(&self.hc, &self.terminal, &self.req_id);
         }
     }
@@ -399,10 +394,9 @@ where
     }
 
     ipc::write_metadata(runtime_dir, &meta)?;
-    // Arm label cleanup before `set_label` so an early cancellation/drop mid-RPC still clears it,
-    // and status healing so a takeover left for this request is not stranded.
+    // Arm label cleanup before `set_label` so an early cancellation/drop mid-RPC still clears it
+    // (and heals a takeover left for this request when it ends without one of its own).
     guard.mark_label_set();
-    guard.mark_status_pending();
     hc.set_label(terminal, VEIL_REQUEST_LABEL, &req_id).await?;
     let interrupted = tokio::select! {
         biased;

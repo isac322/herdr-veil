@@ -15,7 +15,9 @@ use base64::engine::general_purpose::STANDARD;
 use herdr_veil::askpass::RequestCleanupGuard;
 use herdr_veil::os_priv::{open_pty_pair, set_nonblocking};
 use herdr_veil::remote::HcClient;
-use herdr_veil::status::{BLOCKED_MSG, StatusTakeover, open_terminal_pty};
+use herdr_veil::status::{
+    BLOCKED_MSG, ProgramStatus, STATUS_LABEL, StatusTakeover, encode_saved, open_terminal_pty,
+};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 const REQ_A: &str = "req_0000000000000000000000000000000a";
@@ -476,4 +478,32 @@ async fn an_interrupted_request_heals_a_takeover_left_for_it() {
     hc.set_owned(term.pid(), r#"{"app":"codex","state":"idle"}"#, None);
     StatusTakeover::heal(&hc.client, "t7", REQ_B).await;
     assert!(term.drain().is_empty());
+}
+
+#[tokio::test]
+async fn a_takeover_saves_the_replaced_record_for_adopters() {
+    let mut term = Terminal::spawn();
+    let hc = MockHc::new();
+    hc.set(
+        term.pid(),
+        r#"{"app":"claude-code","msg":"1 shell still running","state":"working"}"#,
+    );
+    let _a = StatusTakeover::begin(&hc.client, "t7", REQ_A)
+        .await
+        .expect("takeover");
+    term.drain();
+    let saved = encode_saved(&ProgramStatus {
+        state: "working".into(),
+        app: Some("claude-code".into()),
+        msg: Some("1 shell still running".into()),
+        ..ProgramStatus::default()
+    })
+    .unwrap();
+    assert!(
+        hc.calls()
+            .lines()
+            .any(|l| l == format!("label t7 {STATUS_LABEL}={saved}")),
+        "calls: {}",
+        hc.calls()
+    );
 }

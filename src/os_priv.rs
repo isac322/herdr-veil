@@ -251,31 +251,40 @@ pub fn process_controlling_tty(pid: u32) -> Option<u64> {
     }
 }
 
-/// Returns true when writing to terminal `fd` could stop this process with `SIGTTOU`: the
-/// terminal is this process's controlling terminal, this process group is in the background,
-/// and `TOSTOP` is set. Writes to any other terminal never raise job-control signals.
+/// Writes `bytes` to terminal `fd` in one `write` with `SIGTTOU` blocked for the calling
+/// thread only, so a background process group with `TOSTOP` is never stopped by it (Linux and
+/// XNU allow the write when the signal is blocked). The previous signal mask is restored
+/// before returning; other threads and child processes are unaffected.
 #[cfg(unix)]
-pub fn tty_write_may_stop(fd: std::os::fd::BorrowedFd<'_>) -> bool {
+pub fn write_tty_without_stop(fd: std::os::fd::BorrowedFd<'_>, bytes: &[u8]) -> io::Result<usize> {
     use std::os::fd::AsRawFd as _;
 
-    let raw = fd.as_raw_fd();
-    // SAFETY: `raw` is a valid open descriptor borrowed for this call; scalar result only.
-    let foreground = unsafe { libc::tcgetpgrp(raw) };
-    if foreground < 0 {
-        // Not our controlling terminal (ENOTTY): no job control applies.
-        return false;
+    // SAFETY: `sigset_t` is a plain C type; `sigemptyset`/`sigaddset` initialize it in place.
+    let mut block: libc::sigset_t = unsafe { std::mem::zeroed() };
+    // SAFETY: As above.
+    let mut previous: libc::sigset_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `block` is a valid, writable `sigset_t`.
+    unsafe {
+        libc::sigemptyset(&mut block);
+        libc::sigaddset(&mut block, libc::SIGTTOU);
     }
-    // SAFETY: `getpgrp()` takes no arguments and never fails.
-    if foreground == unsafe { libc::getpgrp() } {
-        return false;
+    // SAFETY: Both sets are valid for the call; only this thread's mask changes.
+    let rc = unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &block, &mut previous) };
+    if rc != 0 {
+        return Err(io::Error::from_raw_os_error(rc));
     }
-    // SAFETY: `termios` is a plain C struct; zeroed is a valid initial value for `tcgetattr`.
-    let mut termios: libc::termios = unsafe { std::mem::zeroed() };
-    // SAFETY: `raw` is valid and `termios` is a writable `termios` for the call.
-    if unsafe { libc::tcgetattr(raw, &mut termios) } != 0 {
-        return true;
+    // SAFETY: `fd` is a valid open descriptor and `bytes` is readable for `bytes.len()` bytes.
+    let written = unsafe { libc::write(fd.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
+    let result = if written < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(written.unsigned_abs())
+    };
+    // SAFETY: Restores the mask saved above for this thread.
+    unsafe {
+        libc::pthread_sigmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut());
     }
-    termios.c_lflag & libc::TOSTOP != 0
+    result
 }
 
 /// Sets `O_NONBLOCK` on `fd`.
@@ -296,14 +305,18 @@ pub fn set_nonblocking(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<()> {
     Ok(())
 }
 
-/// Returns the filesystem path behind file descriptor `fd` of process `pid`, when the OS
-/// exposes it to the current user (Linux `/proc/<pid>/fd/<fd>`, macOS `proc_pidfdinfo`).
-///
-/// Used only to locate the PTY of a `herdr-core` terminal; returns `None` elsewhere.
-pub fn process_fd_path(pid: u32, fd: i32) -> Option<std::path::PathBuf> {
+/// Returns a path that opens the terminal behind descriptor `fd` of process `pid`, when it is a
+/// device under `/dev/` the OS exposes to the current user: on Linux the process's own file
+/// (`/proc/<pid>/fd/<fd>`, immune to other devpts mounts), on macOS the device path from
+/// `proc_pidfdinfo`. Used only to locate the PTY of a `herdr-core` terminal; `None` elsewhere.
+pub fn process_tty_open_path(pid: u32, fd: i32) -> Option<std::path::PathBuf> {
     #[cfg(target_os = "linux")]
     {
-        fs::read_link(format!("/proc/{pid}/fd/{fd}")).ok()
+        let link = std::path::PathBuf::from(format!("/proc/{pid}/fd/{fd}"));
+        fs::read_link(&link)
+            .ok()?
+            .starts_with("/dev/")
+            .then_some(link)
     }
 
     #[cfg(target_os = "macos")]
@@ -346,9 +359,8 @@ pub fn process_fd_path(pid: u32, fd: i32) -> Option<std::path::PathBuf> {
         if len == 0 {
             return None;
         }
-        Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(
-            &info.path[..len],
-        )))
+        let path = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&info.path[..len]));
+        path.starts_with("/dev/").then_some(path)
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]

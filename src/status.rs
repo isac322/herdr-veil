@@ -5,31 +5,36 @@
 //! open, the agent is blocked on a tool call but still reports `working`. This module briefly
 //! takes over the root record of the requesting terminal:
 //!
-//! 1. Only when the root currently reports `working`, write `state=blocked:kind=auth` with the
-//!    agent's own `app` and a fixed, non-secret message to the terminal's PTY.
-//! 2. When the request ends, restore the previous record, but only if the root still holds
-//!    the record written here and no other `herdr-veil` request owns the terminal (`veil.req`).
-//!    Any report the agent made in between wins.
+//! 1. Only when the root currently reports `working`, save that record in the terminal's
+//!    `veil.status` label and write `blocked` (`kind=auth`, the agent's own `app`, a fixed
+//!    non-secret message) to the terminal's PTY.
+//! 2. When the request ends, write the saved record back if, at that check, the root still
+//!    shows the takeover and no other `herdr-veil` request owns the terminal (`veil.req`).
+//!    `herdr-core` offers no compare-and-set, so a report the agent makes between that check and
+//!    the write is overwritten (see `docs/ARCHITECTURE.md`).
 //!
-//! A request that finds another request's takeover adopts it, so "Needs you" stays up until
-//! the last request on the terminal ends.
+//! A request that finds another request's takeover adopts it, and a request that ends without
+//! owning a takeover heals one nobody owns anymore, so "Needs you" ends with the last request.
 //!
 //! The PTY is located through the terminal's root process (`hc get <terminal>` → `pid` → its
-//! stdin/stdout/stderr), because `mcp`, `ask`, and `askpass` often run without a controlling
+//! controlling terminal), because `mcp`, `ask`, and `askpass` often run without a controlling
 //! terminal. Linux and macOS only. Every failure is silent and never affects the request.
 
 use std::fs::File;
-use std::io::Write as _;
 use std::process::Stdio;
 
 use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::remote::{HcClient, parse_terminal_address};
 
 /// Fixed, non-secret message carried by the `blocked` record.
 pub const BLOCKED_MSG: &str = "Waiting for secret input in Herdr (herdr-veil)";
+
+/// Terminal label holding the record a takeover replaced (base64 JSON; agent status words only).
+pub const STATUS_LABEL: &str = "veil.status";
 
 const OSC_PREFIX: &str = "\x1b]7501;";
 /// BEL: a one-byte OSC terminator, so a short write can never split it.
@@ -44,7 +49,7 @@ const HC_GET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 const VEIL_REQUEST_LABEL: &str = crate::remote::VEIL_REQUEST_LABEL;
 
 /// One OSC 7501 record as `hc get <terminal> --json` reports it (`msg`/`title` decoded).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgramStatus {
     pub state: String,
     pub kind: Option<String>,
@@ -62,6 +67,8 @@ pub struct TerminalStatusSnapshot {
     pub status: Option<ProgramStatus>,
     /// The terminal's `veil.req` label (the request currently owning the dialog).
     pub veil_req: Option<String>,
+    /// The raw `veil.status` label (the record an earlier takeover replaced).
+    pub saved: Option<String>,
 }
 
 fn opt_str(obj: &serde_json::Map<String, Value>, key: &str) -> Option<String> {
@@ -85,6 +92,12 @@ pub fn parse_terminal_status(bytes: &[u8]) -> Option<TerminalStatusSnapshot> {
                 .and_then(|p| u8::try_from(p).ok()),
         })
     });
+    let labels = obj.get("labels").and_then(Value::as_object);
+    let label = |key: &str| {
+        labels
+            .and_then(|l| opt_str(l, key))
+            .filter(|v| !v.is_empty())
+    };
     Some(TerminalStatusSnapshot {
         live: obj.get("state").and_then(Value::as_str) == Some("live"),
         pid: obj
@@ -92,12 +105,19 @@ pub fn parse_terminal_status(bytes: &[u8]) -> Option<TerminalStatusSnapshot> {
             .and_then(Value::as_u64)
             .and_then(|p| u32::try_from(p).ok()),
         status,
-        veil_req: obj
-            .get("labels")
-            .and_then(Value::as_object)
-            .and_then(|labels| opt_str(labels, VEIL_REQUEST_LABEL))
-            .filter(|v| !v.is_empty()),
+        veil_req: label(VEIL_REQUEST_LABEL),
+        saved: label(STATUS_LABEL),
     })
+}
+
+/// Encodes a record for the `veil.status` label.
+pub fn encode_saved(status: &ProgramStatus) -> Option<String> {
+    Some(URL_SAFE_NO_PAD.encode(serde_json::to_vec(status).ok()?))
+}
+
+/// Decodes a `veil.status` label written by [`encode_saved`].
+pub fn decode_saved(value: &str) -> Option<ProgramStatus> {
+    serde_json::from_slice(&URL_SAFE_NO_PAD.decode(value).ok()?).ok()
 }
 
 fn is_word(value: &str, max: usize) -> bool {
@@ -192,20 +212,27 @@ fn is_takeover_record(status: &ProgramStatus) -> bool {
 }
 
 /// Plans a takeover when `snapshot` is a live terminal whose agent reports `working`, or
-/// adopts the takeover of another `herdr-veil` request on it; `None` otherwise (shells and
-/// agents that are idle, done, or blocked on their own dialog).
+/// adopts the takeover of another `herdr-veil` request on it (restoring the record saved in
+/// `veil.status`, else `working` with the agent's `app`); `None` otherwise (shells and agents
+/// that are idle, done, or blocked on their own dialog).
 pub fn plan_takeover(snapshot: &TerminalStatusSnapshot) -> Option<TakeoverPlan> {
     if !snapshot.live {
         return None;
     }
     let current = snapshot.status.as_ref()?;
     if is_takeover_record(current) {
-        // The original record belongs to the earlier request; it was `working` with this app.
-        let previous = ProgramStatus {
+        let fallback = ProgramStatus {
             state: "working".to_owned(),
             app: current.app.clone(),
             ..ProgramStatus::default()
         };
+        let previous = snapshot
+            .saved
+            .as_deref()
+            .and_then(decode_saved)
+            .filter(|saved| saved.state == "working" && saved.app == current.app)
+            .filter(|saved| encode_report(saved).is_some())
+            .unwrap_or(fallback);
         return Some(TakeoverPlan {
             restore_report: encode_report(&previous)?,
             blocked: current.clone(),
@@ -223,6 +250,33 @@ pub fn plan_takeover(snapshot: &TerminalStatusSnapshot) -> Option<TakeoverPlan> 
         blocked,
         previous: current.clone(),
     })
+}
+
+/// Whether `terminal` can carry a takeover from this host: a local terminal on Linux or macOS.
+fn eligible(terminal: &str) -> bool {
+    cfg!(any(target_os = "linux", target_os = "macos"))
+        && parse_terminal_address(terminal).is_ok_and(|addr| addr.machine.is_none())
+}
+
+/// A `veil.status` label value to clear (compare-and-clear) after a successful restore.
+#[derive(Debug)]
+pub struct SavedLabel {
+    terminal: String,
+    value: String,
+}
+
+impl SavedLabel {
+    /// Clears the label if it still holds this value.
+    pub async fn clear(self, hc: &HcClient) {
+        let _ = hc
+            .clear_label_if_matching(&self.terminal, STATUS_LABEL, &self.value)
+            .await;
+    }
+
+    /// Non-blocking [`Self::clear`] for `Drop` cleanup paths.
+    pub fn clear_nonblocking(self, hc: &HcClient) {
+        let _ = hc.clear_label_nonblocking(&self.terminal, STATUS_LABEL, &self.value);
+    }
 }
 
 /// An active takeover of a terminal's OSC 7501 root record.
@@ -255,107 +309,7 @@ async fn hc_get(hc: &HcClient, terminal: &str) -> Option<Vec<u8>> {
 }
 
 impl StatusTakeover {
-    /// Marks `terminal` as needing the user for request `req_id` when its agent reports
-    /// `working`. Best-effort; local terminals on Linux and macOS only.
-    pub async fn begin(hc: &HcClient, terminal: &str, req_id: &str) -> Option<Self> {
-        if !cfg!(any(target_os = "linux", target_os = "macos")) {
-            return None;
-        }
-        let addr = parse_terminal_address(terminal).ok()?;
-        if addr.machine.is_some() {
-            return None;
-        }
-        let snapshot = parse_terminal_status(&hc_get(hc, terminal).await?)?;
-        let plan = plan_takeover(&snapshot)?;
-        let mut pty = open_terminal_pty(snapshot.pid?)?;
-        if let Some(report) = &plan.blocked_report
-            && !write_report(&mut pty, report)
-        {
-            return None;
-        }
-        Some(Self {
-            terminal: terminal.to_owned(),
-            req_id: req_id.to_owned(),
-            pty,
-            previous: plan.previous,
-            blocked: plan.blocked,
-            restore_report: plan.restore_report,
-        })
-    }
-
-    /// Writes the previous record back when the root still shows the record written by
-    /// [`Self::begin`] or the previous record itself (`herdr-core` may not have parsed the
-    /// takeover yet; rewriting an identical record changes nothing), and no other request owns
-    /// the terminal. Any other report wins; an unknown state is left alone.
-    ///
-    /// `observed` is the output of [`Self::observe`]; this step never awaits, so an owner can
-    /// keep the takeover until the observation finished and a cancelled cleanup still has it.
-    pub fn finish(mut self, observed: Option<Vec<u8>>) {
-        let current = observed.as_deref().and_then(parse_terminal_status);
-        let unchanged = current.is_some_and(|s| {
-            s.live
-                && s.veil_req
-                    .as_ref()
-                    .is_none_or(|owner| *owner == self.req_id)
-                && s.status
-                    .as_ref()
-                    .is_some_and(|st| *st == self.blocked || *st == self.previous)
-        });
-        if unchanged {
-            let _ = write_report(&mut self.pty, &self.restore_report);
-        }
-    }
-
-    /// Reads the terminal's current status for [`Self::finish`] (bounded `hc get`).
-    pub async fn observe(&self, hc: &HcClient) -> Option<Vec<u8>> {
-        hc_get(hc, &self.terminal).await
-    }
-
-    /// Restores the previous record unless the agent reported anything since [`Self::begin`].
-    pub async fn restore(self, hc: &HcClient) {
-        let observed = self.observe(hc).await;
-        self.finish(observed);
-    }
-
-    /// Synchronous [`Self::restore`] for `Drop` cleanup paths, bounded like the async one.
-    pub fn restore_blocking(self, hc: &HcClient) {
-        let out = hc_get_blocking(hc, &self.terminal);
-        self.finish(out);
-    }
-
-    /// For a request interrupted before it could own a takeover: if the root still shows a
-    /// `herdr-veil` takeover and no other request owns the terminal, restore `working`. This
-    /// closes the handoff where an earlier request skipped its restore because this request's
-    /// label was set at the time.
-    pub async fn heal(hc: &HcClient, terminal: &str, req_id: &str) {
-        if let Some(observed) = hc_get(hc, terminal).await {
-            Self::heal_from(terminal, req_id, observed);
-        }
-    }
-
-    /// Synchronous [`Self::heal`] for `Drop` cleanup paths.
-    pub fn heal_blocking(hc: &HcClient, terminal: &str, req_id: &str) {
-        if let Some(observed) = hc_get_blocking(hc, terminal) {
-            Self::heal_from(terminal, req_id, observed);
-        }
-    }
-
-    fn heal_from(terminal: &str, req_id: &str, observed: Vec<u8>) {
-        if !cfg!(any(target_os = "linux", target_os = "macos")) {
-            return;
-        }
-        let Some(snapshot) = parse_terminal_status(&observed) else {
-            return;
-        };
-        if !snapshot.status.as_ref().is_some_and(is_takeover_record) {
-            return;
-        }
-        let Some(plan) = plan_takeover(&snapshot) else {
-            return;
-        };
-        let Some(pty) = snapshot.pid.and_then(open_terminal_pty) else {
-            return;
-        };
+    fn from_plan(terminal: &str, req_id: &str, pty: File, plan: TakeoverPlan) -> Self {
         Self {
             terminal: terminal.to_owned(),
             req_id: req_id.to_owned(),
@@ -364,55 +318,162 @@ impl StatusTakeover {
             blocked: plan.blocked,
             restore_report: plan.restore_report,
         }
-        .finish(Some(observed));
+    }
+
+    /// Marks `terminal` as needing the user for request `req_id` when its agent reports
+    /// `working`, or adopts another request's takeover. Best-effort; local terminals on Linux
+    /// and macOS only.
+    pub async fn begin(hc: &HcClient, terminal: &str, req_id: &str) -> Option<Self> {
+        if !eligible(terminal) {
+            return None;
+        }
+        let snapshot = parse_terminal_status(&hc_get(hc, terminal).await?)?;
+        let plan = plan_takeover(&snapshot)?;
+        let mut pty = open_terminal_pty(snapshot.pid?)?;
+        if let Some(report) = &plan.blocked_report {
+            // Save the replaced record first, so an adopter or healer can restore it exactly.
+            if let Some(saved) = encode_saved(&plan.previous) {
+                let _ = hc.set_label(terminal, STATUS_LABEL, &saved).await;
+            }
+            if !write_report(&mut pty, report) {
+                return None;
+            }
+        }
+        Some(Self::from_plan(terminal, req_id, pty, plan))
+    }
+
+    /// Writes the previous record back when, at this check, the root shows the record written
+    /// by [`Self::begin`] or the previous record itself (`herdr-core` may not have parsed the
+    /// takeover yet; rewriting an identical record changes nothing), and no other request owns
+    /// the terminal. Anything else is left alone. Returns the `veil.status` label to clear when
+    /// the record was written back.
+    ///
+    /// `observed` is the output of [`Self::observe`]; this step never awaits, so an owner can
+    /// keep the takeover until the observation finished and a cancelled cleanup still has it.
+    pub fn finish(mut self, observed: Option<Vec<u8>>) -> Option<SavedLabel> {
+        let current = observed.as_deref().and_then(parse_terminal_status)?;
+        let unchanged = current.live
+            && current
+                .veil_req
+                .as_ref()
+                .is_none_or(|owner| *owner == self.req_id)
+            && current
+                .status
+                .as_ref()
+                .is_some_and(|st| *st == self.blocked || *st == self.previous);
+        if !(unchanged && write_report(&mut self.pty, &self.restore_report)) {
+            return None;
+        }
+        current.saved.map(|value| SavedLabel {
+            terminal: self.terminal,
+            value,
+        })
+    }
+
+    /// Reads the terminal's current status for [`Self::finish`] (bounded `hc get`).
+    pub async fn observe(&self, hc: &HcClient) -> Option<Vec<u8>> {
+        hc_get(hc, &self.terminal).await
+    }
+
+    /// Restores the previous record unless the root shows anything else (see [`Self::finish`]).
+    pub async fn restore(self, hc: &HcClient) {
+        let observed = self.observe(hc).await;
+        if let Some(label) = self.finish(observed) {
+            label.clear(hc).await;
+        }
+    }
+
+    /// Synchronous [`Self::restore`] for `Drop` cleanup paths, bounded like the async one.
+    pub fn restore_blocking(self, hc: &HcClient) {
+        let observed = hc_get_blocking(hc, &self.terminal);
+        if let Some(label) = self.finish(observed) {
+            label.clear_nonblocking(hc);
+        }
+    }
+
+    /// For a request that ended without owning a takeover: if the root still shows a
+    /// `herdr-veil` takeover and no other request owns the terminal, restore the saved record.
+    /// This closes the handoff where an earlier request skipped its restore because this
+    /// request's label was set at the time.
+    pub async fn heal(hc: &HcClient, terminal: &str, req_id: &str) {
+        if !eligible(terminal) {
+            return;
+        }
+        if let Some(observed) = hc_get(hc, terminal).await
+            && let Some(label) = Self::heal_from(terminal, req_id, observed)
+        {
+            label.clear(hc).await;
+        }
+    }
+
+    /// Synchronous [`Self::heal`] for `Drop` cleanup paths.
+    pub fn heal_blocking(hc: &HcClient, terminal: &str, req_id: &str) {
+        if !eligible(terminal) {
+            return;
+        }
+        if let Some(observed) = hc_get_blocking(hc, terminal)
+            && let Some(label) = Self::heal_from(terminal, req_id, observed)
+        {
+            label.clear_nonblocking(hc);
+        }
+    }
+
+    fn heal_from(terminal: &str, req_id: &str, observed: Vec<u8>) -> Option<SavedLabel> {
+        let snapshot = parse_terminal_status(&observed)?;
+        if !snapshot.status.as_ref().is_some_and(is_takeover_record) {
+            return None;
+        }
+        let plan = plan_takeover(&snapshot)?;
+        let pty = open_terminal_pty(snapshot.pid?)?;
+        Self::from_plan(terminal, req_id, pty, plan).finish(Some(observed))
     }
 }
 
-/// Writes one report in a single non-blocking `write`, so a stalled reader never hangs the
-/// request. A write that could stop this process with `SIGTTOU` is skipped. If only part of
-/// the report fits, the BEL terminator is appended so the relay and the terminal both end the
-/// sequence: an incomplete report lacks a valid `state` and is ignored whole. Returns whether
-/// the complete report reached the terminal.
+/// Writes one report in a single non-blocking `write` (never stopped by `SIGTTOU`), so a
+/// stalled reader never hangs the request. If only part of the report fits, the BEL terminator
+/// is appended so the relay and the terminal end the sequence: a report missing more than its
+/// terminator lacks a valid `state` and is ignored whole. Returns whether every byte of the
+/// report except possibly the terminator landed, i.e. whether the record may apply.
 fn write_report(pty: &mut File, report: &str) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsFd as _;
-
-        if crate::os_priv::tty_write_may_stop(pty.as_fd()) {
-            return false;
+    let bytes = report.as_bytes();
+    match write_tty(pty, bytes) {
+        Ok(n) if n == bytes.len() => true,
+        Ok(n) if n > 0 => {
+            terminate_osc(pty);
+            n + OSC_TERMINATOR.len() == bytes.len()
         }
-    }
-    match pty.write(report.as_bytes()) {
-        Ok(n) if n == report.len() => true,
-        // Everything but the terminator landed: terminating completes the same report.
-        Ok(n) if n > 0 => terminate_osc(pty) && n + OSC_TERMINATOR.len() == report.len(),
         _ => false,
     }
 }
 
 /// Writes BEL after a torn report, retrying while the PTY buffer is full for up to one second.
-fn terminate_osc(pty: &mut File) -> bool {
+fn terminate_osc(pty: &mut File) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
     while std::time::Instant::now() < deadline {
-        #[cfg(unix)]
-        {
-            use std::os::fd::AsFd as _;
-
-            if crate::os_priv::tty_write_may_stop(pty.as_fd()) {
-                return false;
-            }
-        }
-        match pty.write(OSC_TERMINATOR.as_bytes()) {
-            Ok(n) if n > 0 => return true,
+        match write_tty(pty, OSC_TERMINATOR.as_bytes()) {
+            Ok(n) if n > 0 => return,
             Ok(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return false,
+            Err(_) => return,
         }
     }
-    false
+}
+
+#[cfg(unix)]
+fn write_tty(pty: &File, bytes: &[u8]) -> std::io::Result<usize> {
+    use std::os::fd::AsFd as _;
+
+    crate::os_priv::write_tty_without_stop(pty.as_fd(), bytes)
+}
+
+#[cfg(not(unix))]
+fn write_tty(mut pty: &File, bytes: &[u8]) -> std::io::Result<usize> {
+    use std::io::Write as _;
+
+    pty.write(bytes)
 }
 
 /// `hc get <terminal> --json` from synchronous code. One deadline covers reading the output
@@ -473,8 +534,10 @@ fn hc_get_blocking(_hc: &HcClient, _terminal: &str) -> Option<Vec<u8>> {
 /// Opens the PTY of process `pid` for writing. The device must be `pid`'s controlling
 /// terminal (for a `herdr-core` terminal's root process, that terminal's own PTY), and every
 /// terminal among `pid`'s stdin, stdout, and stderr must be that same device; otherwise the
-/// identity is ambiguous and nothing is opened. It must also be a TTY character device owned
-/// by the current user. Opened `O_NOCTTY`, so it never becomes our controlling terminal.
+/// identity is ambiguous and nothing is opened. Each descriptor is reopened through the
+/// process's own file (Linux `/proc/<pid>/fd/<n>`), so another devpts instance with the same
+/// device number can't be picked up. It must also be a TTY character device owned by the
+/// current user. Opened `O_NOCTTY`, so it never becomes our controlling terminal.
 #[cfg(unix)]
 pub fn open_terminal_pty(pid: u32) -> Option<File> {
     use std::io::IsTerminal as _;
@@ -483,12 +546,9 @@ pub fn open_terminal_pty(pid: u32) -> Option<File> {
     let ctty = crate::os_priv::process_controlling_tty(pid)?;
     let mut chosen: Option<File> = None;
     for fd in 0..=2 {
-        let Some(path) = crate::os_priv::process_fd_path(pid, fd) else {
+        let Some(path) = crate::os_priv::process_tty_open_path(pid, fd) else {
             continue;
         };
-        if !path.starts_with("/dev/") {
-            continue;
-        }
         let Ok(file) = std::fs::OpenOptions::new()
             .write(true)
             .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_CLOEXEC)
@@ -536,6 +596,7 @@ mod tests {
             pid: Some(1),
             status,
             veil_req: None,
+            saved: None,
         }
     }
 
@@ -608,6 +669,32 @@ mod tests {
         assert!(
             plan_takeover(&live(Some(agent_own_auth))).is_none(),
             "an agent's own auth dialog is not ours to adopt"
+        );
+    }
+
+    #[test]
+    fn adoption_restores_the_exact_record_saved_by_the_first_request() {
+        let original = ProgramStatus {
+            msg: Some("1 shell still running".into()),
+            progress: Some(40),
+            ..working("claude-code")
+        };
+        let snapshot = TerminalStatusSnapshot {
+            saved: encode_saved(&original),
+            ..live(Some(blocked_record(&original)))
+        };
+        let plan = plan_takeover(&snapshot).unwrap();
+        assert_eq!(plan.previous, original);
+        assert_eq!(plan.restore_report, encode_report(&original).unwrap());
+
+        let other_agent = TerminalStatusSnapshot {
+            saved: encode_saved(&working("codex")),
+            ..live(Some(blocked_record(&original)))
+        };
+        assert_eq!(
+            plan_takeover(&other_agent).unwrap().previous,
+            working("claude-code"),
+            "a saved record from another agent is not trusted"
         );
     }
 
