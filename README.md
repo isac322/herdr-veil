@@ -153,9 +153,48 @@ GIT_ASKPASS=herdr-veil-askpass GIT_TERMINAL_PROMPT=0 git fetch
 
 ## Manual installation
 
-Prerequisites: Rust 1.85+ (`cargo`), Python 3, and Herdr (`herdr-core`, plus `herdr-app` on the UI host). On macOS builds outside Nix, set `LIBRARY_PATH="$(xcrun --show-sdk-path)/usr/lib"` if the linker cannot locate system libraries.
+### Prebuilt release archive (recommended)
+
+GitHub Releases (`herdr-veil-<os>-<arch>.tar.gz` + `SHA256SUMS.txt`) include both the platform-native/static `herdr-veil` Rust binary and the precompiled `mods/herdr-veil/` UI bundle, so only Python 3 and Herdr (`herdr-core`, plus `herdr-app` on the UI host) are needed — no `cargo` or `bun` required.
+
+Supported release targets: `macos-aarch64`, `macos-x86_64`, `linux-x86_64` (static musl), `linux-aarch64` (static musl), and `windows-x86_64`.
 
 UI host (Linux / macOS):
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/isac322/herdr-veil/main/scripts/install.py
+python3 install.py --release --start-service
+rm -f install.py
+```
+
+Or verify and extract an archive manually:
+
+```bash
+sha256sum -c SHA256SUMS.txt --ignore-missing
+tar -xzf herdr-veil-<os>-<arch>.tar.gz
+cd herdr-veil
+python3 scripts/install.py --start-service
+```
+
+Windows PowerShell (UI host):
+
+```powershell
+Invoke-WebRequest -Uri https://raw.githubusercontent.com/isac322/herdr-veil/main/scripts/install.py -OutFile install.py
+python install.py --release --start-service
+Remove-Item install.py
+```
+
+Remote agent-only host (installs only `herdr-veil` and `herdr-veil-askpass`, no UI mod or background service):
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/isac322/herdr-veil/main/scripts/install.py
+python3 install.py --release --agent-only
+rm -f install.py
+```
+
+### Build from source (fallback)
+
+Prerequisites: Rust 1.85+ (`cargo`), Python 3, and Herdr (`mods/herdr-veil/main.js` is committed precompiled, so `bun` is only needed when editing `ui/*.ts`). On macOS builds outside Nix, set `LIBRARY_PATH="$(xcrun --show-sdk-path)/usr/lib"` if the linker cannot locate system libraries.
 
 ```bash
 git clone https://github.com/isac322/herdr-veil.git
@@ -163,15 +202,7 @@ cd herdr-veil
 python3 scripts/install.py --from-source --start-service
 ```
 
-Windows PowerShell (UI host):
-
-```powershell
-git clone https://github.com/isac322/herdr-veil.git
-cd herdr-veil
-python scripts\install.py --from-source --start-service
-```
-
-Remote agent-only host (installs only `herdr-veil` and `herdr-veil-askpass`, no UI mod or background service):
+Remote agent-only host from source:
 
 ```bash
 git clone https://github.com/isac322/herdr-veil.git

@@ -13,7 +13,31 @@ Tell the user what `herdr-veil` installs and how it handles credentials, then wa
 
 ## 2. UI Host Installation (`herdr-app` Machine)
 
-After user approval, clone the repository (or use an existing checkout) and run the installer:
+Release archives (`herdr-veil-<os>-<arch>.tar.gz`) bundle the native/static `herdr-veil` Rust binary alongside the precompiled `mods/herdr-veil/` UI bundle (`main.js`, `mod.json`, `custom_skins.js`). End users do **not** need `cargo`, `rustup`, or `bun` installed.
+
+After user approval, download and install the latest verified GitHub Release:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/isac322/herdr-veil/main/scripts/install.py
+python3 install.py --release --start-service --yes
+```
+
+Or manually download and extract the archive matching the host OS/architecture (`macos-aarch64`, `macos-x86_64`, `linux-x86_64`, `linux-aarch64`, `windows-x86_64`), verify against `SHA256SUMS.txt`, and run:
+
+```bash
+tar -xzf herdr-veil-<os>-<arch>.tar.gz
+cd herdr-veil
+python3 scripts/install.py --start-service --yes
+```
+
+On Windows PowerShell:
+
+```powershell
+Invoke-WebRequest -Uri https://raw.githubusercontent.com/isac322/herdr-veil/main/scripts/install.py -OutFile install.py
+python install.py --release --start-service --yes
+```
+
+Fallback when no release archive is published yet or on an unsupported OS/architecture (requires Rust `1.85+`; `mods/herdr-veil/main.js` is already precompiled in the repository so `bun` is still not needed):
 
 ```bash
 git clone https://github.com/isac322/herdr-veil.git
@@ -21,15 +45,7 @@ cd herdr-veil
 python3 scripts/install.py --from-source --start-service --yes
 ```
 
-On Windows PowerShell:
-
-```powershell
-git clone https://github.com/isac322/herdr-veil.git
-cd herdr-veil
-python scripts\install.py --from-source --start-service --yes
-```
-
-(Pass `--prebuilt-bin <path>` instead of `--from-source` when deploying a prebuilt release binary.)
+(Pass `--prebuilt-bin <path>` instead of `--release` or `--from-source` when deploying a standalone binary.)
 
 ## 3. Remote Agent Hosts (`hc machine ls --json`)
 
@@ -38,10 +54,11 @@ python scripts\install.py --from-source --start-service --yes
    hc machine ls --json
    ```
 2. If any reachable remote machines exist, list them for the user and ask approval before installing remotely.
-3. On each approved remote machine, clone or copy the source (or a prebuilt binary) and run `--agent-only` (no UI mod and no background service):
+3. On each approved remote machine, install from the verified release archive using `--agent-only` (installs only `herdr-veil` + `herdr-veil-askpass`, zero UI mods and zero background daemons, no `cargo` or `bun` required):
    ```bash
-   git clone https://github.com/isac322/herdr-veil.git && cd herdr-veil && python3 scripts/install.py --agent-only --from-source --yes
+   curl -fsSLO https://raw.githubusercontent.com/isac322/herdr-veil/main/scripts/install.py && python3 install.py --release --agent-only --yes && rm -f install.py
    ```
+   (If no release matches the remote host's OS/arch, fall back to `git clone https://github.com/isac322/herdr-veil.git && cd herdr-veil && python3 scripts/install.py --agent-only --from-source --yes`.)
    `herdr-veil watch` automatically probes standard user bin paths (`~/.local/bin`, `~/.nix-profile/bin`, `/etc/profiles/per-user/$USER/bin`, `/usr/local/bin`, `/opt/homebrew/bin`) when invoking `herdr-veil meta|deliver` over `hc exec`, so minimal-`PATH` `herdr-core` daemons work out of the box.
 
 ## 4. Verification

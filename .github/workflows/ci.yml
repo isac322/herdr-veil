@@ -1,0 +1,112 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check-linux:
+    name: Lint & Test (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-linux"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Run Rust formatting, clippy & tests
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test --locked
+
+      - name: Run Bun lint, typecheck, build & tests
+        run: |
+          bun install --frozen-lockfile
+          bun run check
+          git diff --exit-code -- mods/herdr-veil/main.js
+          local_dts="$(find . -path ./node_modules -prune -o -path ./target -prune -o -name '*.d.ts' -print)"
+          test -z "$local_dts"
+
+      - name: Run Python installer checks
+        run: |
+          python3 -m py_compile scripts/install.py scripts/uninstall.py
+          python3 -m unittest tests/test_install_py.py
+
+  check-macos:
+    name: Test (macOS)
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-macos"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Run Rust tests
+        run: cargo test --locked
+
+      - name: Run Bun checks
+        run: |
+          bun install --frozen-lockfile
+          bun run check
+          git diff --exit-code -- mods/herdr-veil/main.js
+
+      - name: Run Python installer tests
+        run: python3 -m unittest tests/test_install_py.py
+
+  check-windows:
+    name: Test (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-windows"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run Rust clippy & tests
+        shell: bash
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test --locked
+
+      - name: Run Python installer tests
+        shell: bash
+        run: python -m unittest tests/test_install_py.py

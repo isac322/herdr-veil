@@ -254,7 +254,7 @@ async fn run_ask_cli(args: AskArgs) -> ExitCode {
 }
 
 fn run_with_tokio<F: std::future::Future<Output = ExitCode>>(fut: F) -> ExitCode {
-    match tokio::runtime::Builder::new_multi_thread()
+    match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     {

@@ -1,8 +1,13 @@
+import hashlib
+import importlib.util
+import io
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,6 +18,14 @@ UNINSTALL_PY = REPO_ROOT / "scripts" / "uninstall.py"
 IS_WINDOWS = os.name == "nt"
 BIN_NAME = "herdr-veil.exe" if IS_WINDOWS else "herdr-veil"
 ASKPASS_NAME = "herdr-veil-askpass.cmd" if IS_WINDOWS else "herdr-veil-askpass"
+
+
+def _load_install_module():
+    spec = importlib.util.spec_from_file_location("herdr_veil_install", INSTALL_PY)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 class InstallerTests(unittest.TestCase):
@@ -179,6 +192,129 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(un_res.returncode, 0, un_res.stderr)
         self.assertFalse((self.bin_dir / BIN_NAME).exists())
         self.assertFalse((self.bin_dir / ".herdr-veil-install.json").exists())
+
+    def test_release_bundle_installs_without_cargo_or_bun(self) -> None:
+        bundle_root = self.root / "release-bundle"
+        (bundle_root / "mods" / "herdr-veil").mkdir(parents=True)
+        (bundle_root / "scripts").mkdir(parents=True)
+        (bundle_root / "agents").mkdir(parents=True)
+        shutil.copy2(self.fake_bin, bundle_root / BIN_NAME)
+        for fname in ("main.js", "mod.json", "custom_skins.js"):
+            shutil.copy2(
+                REPO_ROOT / "mods" / "herdr-veil" / fname,
+                bundle_root / "mods" / "herdr-veil" / fname,
+            )
+        shutil.copy2(INSTALL_PY, bundle_root / "scripts" / "install.py")
+        shutil.copy2(UNINSTALL_PY, bundle_root / "scripts" / "uninstall.py")
+        shutil.copy2(REPO_ROOT / "agents" / "SKILL.md", bundle_root / "agents" / "SKILL.md")
+
+        # Empty PATH guarantees neither `cargo` nor `bun` is discoverable.
+        clean_env = {k: v for k, v in os.environ.items() if k != "PATH"}
+        clean_env["PATH"] = ""
+
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(bundle_root / "scripts" / "install.py"),
+                "--bin-dir",
+                str(self.bin_dir),
+                "--app-home",
+                str(self.app_home),
+                "--yes",
+            ],
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue((self.bin_dir / BIN_NAME).is_file())
+        self.assertTrue((self.app_home / "mods" / "herdr-veil" / "main.js").is_file())
+        self.assertTrue((self.app_home / "mods" / "herdr-veil" / "mod.json").is_file())
+        self.assertTrue((self.app_home / "mods" / "herdr-veil" / "custom_skins.js").is_file())
+
+        un_res = subprocess.run(
+            [
+                sys.executable,
+                str(bundle_root / "scripts" / "uninstall.py"),
+                "--bin-dir",
+                str(self.bin_dir),
+                "--app-home",
+                str(self.app_home),
+                "--yes",
+            ],
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(un_res.returncode, 0, un_res.stderr)
+        self.assertFalse((self.bin_dir / BIN_NAME).exists())
+        self.assertFalse((self.app_home / "mods" / "herdr-veil").exists())
+
+    def test_detect_release_asset_mappings_and_rejection(self) -> None:
+        mod = _load_install_module()
+        self.assertEqual(mod.detect_release_asset("Darwin", "arm64"), "herdr-veil-macos-aarch64.tar.gz")
+        self.assertEqual(mod.detect_release_asset("Darwin", "x86_64"), "herdr-veil-macos-x86_64.tar.gz")
+        self.assertEqual(mod.detect_release_asset("Linux", "x86_64"), "herdr-veil-linux-x86_64.tar.gz")
+        self.assertEqual(mod.detect_release_asset("Linux", "aarch64"), "herdr-veil-linux-aarch64.tar.gz")
+        self.assertEqual(mod.detect_release_asset("Windows", "AMD64"), "herdr-veil-windows-x86_64.tar.gz")
+        with self.assertRaises(SystemExit):
+            mod.detect_release_asset("FreeBSD", "riscv64")
+
+    def test_sha256_parse_verify_and_tamper_detection(self) -> None:
+        mod = _load_install_module()
+        sample = self.root / "sample.tar.gz"
+        sample.write_bytes(b"herdr-veil-release-payload")
+        digest = hashlib.sha256(sample.read_bytes()).hexdigest()
+
+        parsed = mod.parse_sha256sums(f"{digest}  herdr-veil-linux-x86_64.tar.gz\n# comment\n")
+        self.assertEqual(parsed["herdr-veil-linux-x86_64.tar.gz"], digest)
+        mod.verify_sha256(sample, digest.upper())
+
+        with self.assertRaises(SystemExit):
+            mod.verify_sha256(sample, "0" * 64)
+
+        with self.assertRaises(SystemExit):
+            mod.parse_sha256sums("not-a-digest  bad.tar.gz\n")
+
+    def test_safe_extract_tar_gz_normal_and_traversal_rejection(self) -> None:
+        mod = _load_install_module()
+
+        good_tar = self.root / "good.tar.gz"
+        with tarfile.open(good_tar, "w:gz") as tf:
+            info = tarfile.TarInfo("herdr-veil/mod.json")
+            data = b'{"name":"herdr-veil"}'
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+        extract_ok = self.root / "extract-ok"
+        extract_ok.mkdir()
+        out_root = mod.safe_extract_tar_gz(good_tar, extract_ok)
+        self.assertEqual(out_root, (extract_ok / "herdr-veil").resolve())
+        self.assertTrue((out_root / "mod.json").is_file())
+
+        bad_tar = self.root / "bad-traversal.tar.gz"
+        with tarfile.open(bad_tar, "w:gz") as tf:
+            info = tarfile.TarInfo("../evil.txt")
+            data = b"pwned"
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+        extract_bad = self.root / "extract-bad"
+        extract_bad.mkdir()
+        with self.assertRaises(SystemExit):
+            mod.safe_extract_tar_gz(bad_tar, extract_bad)
+        self.assertFalse((self.root / "evil.txt").exists())
+
+        link_tar = self.root / "bad-symlink.tar.gz"
+        with tarfile.open(link_tar, "w:gz") as tf:
+            info = tarfile.TarInfo("herdr-veil/link")
+            info.type = tarfile.SYMTYPE
+            info.linkname = "/etc/passwd"
+            tf.addfile(info)
+        extract_link = self.root / "extract-link"
+        extract_link.mkdir()
+        with self.assertRaises(SystemExit):
+            mod.safe_extract_tar_gz(link_tar, extract_link)
 
 
 if __name__ == "__main__":

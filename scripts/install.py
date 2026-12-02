@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -11,12 +12,31 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
+import tempfile
+import urllib.error
+import urllib.request
+from contextlib import nullcontext
 from pathlib import Path
 
+DEFAULT_REPO = "isac322/herdr-veil"
 IS_WINDOWS = os.name == "nt" or platform.system().lower().startswith("win")
 BIN_NAME = "herdr-veil.exe" if IS_WINDOWS else "herdr-veil"
 ASKPASS_NAME = "herdr-veil-askpass.cmd" if IS_WINDOWS else "herdr-veil-askpass"
 MANIFEST_NAME = ".herdr-veil-install.json"
+
+RELEASE_ASSETS: dict[tuple[str, str], str] = {
+    ("darwin", "arm64"): "herdr-veil-macos-aarch64.tar.gz",
+    ("darwin", "aarch64"): "herdr-veil-macos-aarch64.tar.gz",
+    ("darwin", "x86_64"): "herdr-veil-macos-x86_64.tar.gz",
+    ("darwin", "amd64"): "herdr-veil-macos-x86_64.tar.gz",
+    ("linux", "x86_64"): "herdr-veil-linux-x86_64.tar.gz",
+    ("linux", "amd64"): "herdr-veil-linux-x86_64.tar.gz",
+    ("linux", "aarch64"): "herdr-veil-linux-aarch64.tar.gz",
+    ("linux", "arm64"): "herdr-veil-linux-aarch64.tar.gz",
+    ("windows", "amd64"): "herdr-veil-windows-x86_64.tar.gz",
+    ("windows", "x86_64"): "herdr-veil-windows-x86_64.tar.gz",
+}
 
 
 def repo_root() -> Path:
@@ -51,6 +71,123 @@ def cargo_env_with_sdk() -> dict[str, str]:
     return env
 
 
+def detect_release_asset(system: str | None = None, machine: str | None = None) -> str:
+    sys_name = (system or platform.system()).strip().lower()
+    if sys_name.startswith("win"):
+        sys_name = "windows"
+    arch = (machine or platform.machine()).strip().lower()
+    asset = RELEASE_ASSETS.get((sys_name, arch))
+    if not asset:
+        raise SystemExit(
+            f"Unsupported platform for prebuilt release assets: system={system or platform.system()}, "
+            f"machine={machine or platform.machine()}. Use --from-source instead."
+        )
+    return asset
+
+
+def parse_sha256sums(text: str) -> dict[str, str]:
+    sums: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            raise SystemExit(f"Malformed SHA256SUMS line: {raw_line!r}")
+        digest, name = parts[0].lower(), parts[1].strip()
+        if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            raise SystemExit(f"Invalid SHA-256 digest in SHA256SUMS: {parts[0]!r}")
+        if name.startswith("*"):
+            name = name[1:]
+        if name.startswith("./"):
+            name = name[2:]
+        sums[name] = digest
+    return sums
+
+
+def verify_sha256(path: Path, expected_hex: str) -> None:
+    expected = expected_hex.strip().lower()
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    actual = h.hexdigest().lower()
+    if actual != expected:
+        raise SystemExit(f"SHA-256 mismatch for {path.name}: expected {expected}, got {actual}")
+
+
+def safe_extract_tar_gz(archive: Path, dest: Path) -> Path:
+    dest_resolved = dest.resolve()
+    with tarfile.open(archive, "r:gz") as tf:
+        members = tf.getmembers()
+        for member in members:
+            if member.issym() or member.islnk():
+                raise SystemExit(f"Refusing archive link entry: {member.name}")
+            if not (member.isfile() or member.isdir()):
+                raise SystemExit(f"Refusing unsupported archive entry type: {member.name}")
+            norm_path = Path(member.name)
+            if norm_path.is_absolute() or ".." in norm_path.parts:
+                raise SystemExit(f"Refusing unsafe archive path: {member.name}")
+            target = (dest_resolved / norm_path).resolve()
+            if target != dest_resolved and not target.is_relative_to(dest_resolved):
+                raise SystemExit(f"Refusing archive entry outside destination: {member.name}")
+        for member in members:
+            if hasattr(tarfile, "data_filter"):
+                tf.extract(member, dest_resolved, filter="data")
+            else:
+                tf.extract(member, dest_resolved)
+
+    bundled_dir = dest_resolved / "herdr-veil"
+    if bundled_dir.is_dir():
+        return bundled_dir
+    return dest_resolved
+
+
+def download_url_bytes(url: str) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": "herdr-veil-installer"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return resp.read()
+    except urllib.error.HTTPError as exc:
+        raise SystemExit(
+            f"Failed to download {url}: HTTP {exc.code} {exc.reason}. "
+            "If no release binary is published for this version/platform yet, use --from-source."
+        ) from exc
+    except urllib.error.URLError as exc:
+        raise SystemExit(f"Failed to download {url}: {exc.reason}") from exc
+
+
+def download_and_verify_release(repo: str, version: str, dest: Path, dry_run: bool) -> Path:
+    asset = detect_release_asset()
+    if version == "latest":
+        base_url = f"https://github.com/{repo}/releases/latest/download"
+    else:
+        tag = version if version.startswith("v") else f"v{version}"
+        base_url = f"https://github.com/{repo}/releases/download/{tag}"
+    sums_url = f"{base_url}/SHA256SUMS.txt"
+    asset_url = f"{base_url}/{asset}"
+
+    if dry_run:
+        print(f"[dry-run] Would download checksums: {sums_url}")
+        print(f"[dry-run] Would download archive:   {asset_url}")
+        print(f"[dry-run] Would verify SHA-256 and extract to {dest / 'herdr-veil'}")
+        return dest / "herdr-veil"
+
+    print(f"Downloading release checksums from {sums_url}...")
+    sums_text = download_url_bytes(sums_url).decode("utf-8")
+    sums = parse_sha256sums(sums_text)
+    expected = sums.get(asset)
+    if not expected:
+        raise SystemExit(f"Asset {asset!r} not listed in SHA256SUMS.txt from {sums_url}")
+
+    archive_path = dest / asset
+    print(f"Downloading {asset_url}...")
+    archive_path.write_bytes(download_url_bytes(asset_url))
+    verify_sha256(archive_path, expected)
+    print(f"Verified SHA-256 checksum for {asset}.")
+    return safe_extract_tar_gz(archive_path, dest)
+
+
 def resolve_source_binary(root: Path, prebuilt: str | None, from_source: bool, dry_run: bool) -> Path:
     if prebuilt:
         p = Path(prebuilt).expanduser().resolve()
@@ -58,6 +195,7 @@ def resolve_source_binary(root: Path, prebuilt: str | None, from_source: bool, d
             raise SystemExit(f"Prebuilt binary not found: {p}")
         return p
 
+    bundled_bin = root / BIN_NAME
     release_bin = root / "target" / "release" / BIN_NAME
     debug_bin = root / "target" / "debug" / BIN_NAME
 
@@ -74,6 +212,8 @@ def resolve_source_binary(root: Path, prebuilt: str | None, from_source: bool, d
             raise SystemExit(f"Expected built binary at {release_bin}")
         return release_bin
 
+    if bundled_bin.is_file():
+        return bundled_bin
     if release_bin.is_file():
         return release_bin
     if debug_bin.is_file():
@@ -107,10 +247,15 @@ def install_askpass_alias(target_bin: Path, alias_path: Path, dry_run: bool) -> 
         os.symlink(target_bin, alias_path)
 
 
-def print_snippets(installed_bin: Path, askpass_path: Path, root: Path) -> None:
+def print_snippets(installed_bin: Path, askpass_path: Path, root: Path, repo: str, ephemeral_root: bool) -> None:
     bin_str = str(installed_bin)
     askpass_str = str(askpass_path)
     skill_path = root / "agents" / "SKILL.md"
+    skill_ref = (
+        f"https://raw.githubusercontent.com/{repo}/main/agents/SKILL.md"
+        if ephemeral_root or not skill_path.is_file()
+        else str(skill_path)
+    )
     print("\n--- Minimal Setup Snippets (Zero Custom Env Wrappers Needed) ---")
     print("MCP server (agy / claude / omp):")
     print(json.dumps({"mcpServers": {"herdr-veil": {"command": bin_str, "args": ["mcp"]}}}, indent=2))
@@ -122,7 +267,7 @@ def print_snippets(installed_bin: Path, askpass_path: Path, root: Path) -> None:
     print('  export SSH_ASKPASS_REQUIRE="force"')
     print(f'  export GIT_ASKPASS="{askpass_str}"')
     print('  export GIT_TERMINAL_PROMPT="0"')
-    print(f"\nOptional agent skill guide: {skill_path}")
+    print(f"\nOptional agent skill guide: {skill_ref}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -132,9 +277,11 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--agent-only", action="store_true", help="Install agent-host binary and askpass alias only (no UI mod or background service).")
 
     src = parser.add_mutually_exclusive_group()
+    src.add_argument("--release", nargs="?", const="latest", default=None, metavar="TAG", help="Download a verified GitHub Release tarball (defaults to latest).")
     src.add_argument("--prebuilt-bin", help="Path to a prebuilt herdr-veil binary.")
     src.add_argument("--from-source", action="store_true", help="Build herdr-veil from source via cargo build --release.")
 
+    parser.add_argument("--repo", default=DEFAULT_REPO, help=f"GitHub owner/repo used with --release (default: {DEFAULT_REPO}).")
     parser.add_argument("--start-service", action="store_true", help="Register and start `herdr-veil watch` user service on UI host.")
     parser.add_argument("--bin-dir", default=None, help="Binary install directory (default: ~/.local/bin).")
     parser.add_argument("--app-home", default=None, help="Herdr.app config directory (default: ~/.config/herdr-app).")
@@ -142,7 +289,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="Print planned changes without modifying files.")
 
     args = parser.parse_args(argv)
-    root = repo_root()
     bin_dir = Path(args.bin_dir).expanduser() if args.bin_dir else default_bin_dir()
     app_home = Path(args.app_home).expanduser() if args.app_home else default_app_home()
     install_ui = not args.agent_only
@@ -153,6 +299,8 @@ def main(argv: list[str] | None = None) -> int:
     if not args.yes and not args.dry_run:
         scope = "agent-only" if args.agent_only else ("ui-only" if args.ui_only else "full (UI + agent)")
         print(f"Installing herdr-veil ({scope}):")
+        if args.release:
+            print(f"  Release:    {args.repo} ({args.release})")
         print(f"  Binary dir: {bin_dir}")
         if install_ui:
             print(f"  Mod dir:    {app_home / 'mods' / 'herdr-veil'}")
@@ -162,90 +310,105 @@ def main(argv: list[str] | None = None) -> int:
             print("Aborted.")
             return 1
 
-    src_bin = resolve_source_binary(root, args.prebuilt_bin, args.from_source, args.dry_run)
-    dest_bin = bin_dir / BIN_NAME
-    askpass_alias = bin_dir / ASKPASS_NAME
-    manifest_path = bin_dir / MANIFEST_NAME
-    mod_dest = app_home / "mods" / "herdr-veil"
+    with (
+        tempfile.TemporaryDirectory(prefix="herdr-veil-release-")
+        if args.release
+        else nullcontext(None)
+    ) as tmp_dir:
+        if args.release:
+            assert tmp_dir is not None
+            root = download_and_verify_release(args.repo, args.release, Path(tmp_dir), args.dry_run)
+        else:
+            root = repo_root()
 
-    if args.dry_run:
-        print(f"[dry-run] Would copy {src_bin} -> {dest_bin}")
-    else:
-        bin_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src_bin, dest_bin)
-        if not IS_WINDOWS:
-            os.chmod(dest_bin, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
+        if args.release and args.dry_run:
+            src_bin = root / BIN_NAME
+        else:
+            src_bin = resolve_source_binary(root, args.prebuilt_bin, args.from_source, args.dry_run)
 
-    install_askpass_alias(dest_bin, askpass_alias, args.dry_run)
+        dest_bin = bin_dir / BIN_NAME
+        askpass_alias = bin_dir / ASKPASS_NAME
+        manifest_path = bin_dir / MANIFEST_NAME
+        mod_dest = app_home / "mods" / "herdr-veil"
 
-    mod_files_installed: list[str] = []
-    if install_ui:
-        mod_src = root / "mods" / "herdr-veil"
-        for fname in ("main.js", "mod.json"):
-            src_file = mod_src / fname
-            if not src_file.is_file():
-                raise SystemExit(f"Missing mod file: {src_file}")
-            dst_file = mod_dest / fname
-            if args.dry_run:
-                print(f"[dry-run] Would copy {src_file} -> {dst_file}")
-            else:
-                mod_dest.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src_file, dst_file)
-            mod_files_installed.append(str(dst_file))
+        if args.dry_run:
+            print(f"[dry-run] Would copy {src_bin} -> {dest_bin}")
+        else:
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_bin, dest_bin)
+            if not IS_WINDOWS:
+                os.chmod(dest_bin, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
 
-        skins_src = mod_src / "custom_skins.js"
-        skins_dst = mod_dest / "custom_skins.js"
-        if skins_src.is_file():
-            if skins_dst.exists():
+        install_askpass_alias(dest_bin, askpass_alias, args.dry_run)
+
+        mod_files_installed: list[str] = []
+        if install_ui:
+            mod_src = root / "mods" / "herdr-veil"
+            for fname in ("main.js", "mod.json"):
+                src_file = mod_src / fname
+                if not (args.release and args.dry_run) and not src_file.is_file():
+                    raise SystemExit(f"Missing mod file: {src_file}")
+                dst_file = mod_dest / fname
                 if args.dry_run:
-                    print(f"[dry-run] Would preserve existing {skins_dst}")
-                else:
-                    print(f"Preserved existing {skins_dst}")
-            else:
-                if args.dry_run:
-                    print(f"[dry-run] Would initialize {skins_src} -> {skins_dst}")
+                    print(f"[dry-run] Would copy {src_file} -> {dst_file}")
                 else:
                     mod_dest.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(skins_src, skins_dst)
-            mod_files_installed.append(str(skins_dst))
+                    shutil.copy2(src_file, dst_file)
+                mod_files_installed.append(str(dst_file))
 
-        herdr_app = shutil.which("herdr-app")
-        if herdr_app:
+            skins_src = mod_src / "custom_skins.js"
+            skins_dst = mod_dest / "custom_skins.js"
+            if (args.release and args.dry_run) or skins_src.is_file():
+                if skins_dst.exists():
+                    if args.dry_run:
+                        print(f"[dry-run] Would preserve existing {skins_dst}")
+                    else:
+                        print(f"Preserved existing {skins_dst}")
+                else:
+                    if args.dry_run:
+                        print(f"[dry-run] Would initialize {skins_src} -> {skins_dst}")
+                    else:
+                        mod_dest.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(skins_src, skins_dst)
+                mod_files_installed.append(str(skins_dst))
+
+            herdr_app = shutil.which("herdr-app")
+            if herdr_app:
+                if args.dry_run:
+                    print(f"[dry-run] Would run: {herdr_app} check {mod_dest}")
+                else:
+                    res = subprocess.run([herdr_app, "check", str(mod_dest)], check=False)
+                    if res.returncode != 0:
+                        raise SystemExit(f"`herdr-app check {mod_dest}` failed with exit {res.returncode}")
+
+        service_installed = False
+        if install_ui and args.start_service:
             if args.dry_run:
-                print(f"[dry-run] Would run: {herdr_app} check {mod_dest}")
+                print(f"[dry-run] Would run: {dest_bin} service install")
             else:
-                res = subprocess.run([herdr_app, "check", str(mod_dest)], check=False)
-                if res.returncode != 0:
-                    raise SystemExit(f"`herdr-app check {mod_dest}` failed with exit {res.returncode}")
+                subprocess.run([str(dest_bin), "service", "install"], check=True)
+                service_installed = True
 
-    service_installed = False
-    if install_ui and args.start_service:
+        manifest = {
+            "version": 1,
+            "mode": "agent-only" if args.agent_only else ("ui-only" if args.ui_only else "full"),
+            "bin_dir": str(bin_dir),
+            "binary": str(dest_bin),
+            "askpass_alias": str(askpass_alias),
+            "mod_dir": str(mod_dest) if install_ui else None,
+            "mod_files": mod_files_installed,
+            "service_installed": service_installed,
+        }
+
         if args.dry_run:
-            print(f"[dry-run] Would run: {dest_bin} service install")
+            print(f"[dry-run] Would write manifest: {manifest_path}")
         else:
-            subprocess.run([str(dest_bin), "service", "install"], check=True)
-            service_installed = True
+            manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+            print(f"Installed herdr-veil binary to {dest_bin}")
+            if install_ui:
+                print(f"Installed Herdr.app mod to {mod_dest}")
 
-    manifest = {
-        "version": 1,
-        "mode": "agent-only" if args.agent_only else ("ui-only" if args.ui_only else "full"),
-        "bin_dir": str(bin_dir),
-        "binary": str(dest_bin),
-        "askpass_alias": str(askpass_alias),
-        "mod_dir": str(mod_dest) if install_ui else None,
-        "mod_files": mod_files_installed,
-        "service_installed": service_installed,
-    }
-
-    if args.dry_run:
-        print(f"[dry-run] Would write manifest: {manifest_path}")
-    else:
-        manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-        print(f"Installed herdr-veil binary to {dest_bin}")
-        if install_ui:
-            print(f"Installed Herdr.app mod to {mod_dest}")
-
-    print_snippets(dest_bin, askpass_alias, root)
+        print_snippets(dest_bin, askpass_alias, root, args.repo, bool(args.release))
     return 0
 
 
