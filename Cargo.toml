@@ -1,6 +1,6 @@
 [package]
 name = "herdr-veil"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 rust-version = "1.88"
 description = "Ephemeral, zero-storage blind secret handoff for Herdr (herdr-app + herdr-core)"
