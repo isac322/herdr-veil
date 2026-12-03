@@ -3,13 +3,15 @@
 use std::fs;
 use std::io::Write as _;
 use std::net::SocketAddr;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use herdr_veil::ipc::ensure_runtime_dir;
+use herdr_veil::os_priv::effective_uid;
 use herdr_veil::protocol::is_valid_req_id;
 use herdr_veil::remote::VEIL_REQUEST_LABEL;
 use herdr_veil::watch::{
@@ -56,16 +58,16 @@ case "$cmd" in
         TERM_ADDR="${HV_MOCK_RECON_TERM:?}"
         LABEL_KEY="${HV_MOCK_RECON_LABEL:?}"
         DISCONNECT_FILE="${HV_MOCK_DISCONNECT_FILE:?}"
+        ACK_FILE="${HV_MOCK_DISCONNECT_ACK:?}"
         cur="$(cat "$COUNT_FILE" 2>/dev/null || echo 0)"
         next=$((cur + 1))
         printf '%s\n' "$next" > "$COUNT_FILE"
         if [ "$next" -eq 1 ]; then
           printf '{"seq":1,"terminals":[{"address":"%s","labels":{"%s":"%s"}}]}\n' "$TERM_ADDR" "$LABEL_KEY" "$REQ_ID"
-          i=0
-          while [ ! -f "$DISCONNECT_FILE" ] && [ "$i" -lt 250 ]; do
+          while [ ! -f "$DISCONNECT_FILE" ]; do
             sleep 0.02
-            i=$((i + 1))
           done
+          printf '1\n' > "$ACK_FILE"
           exit 0
         else
           printf '{"seq":1,"terminals":[{"address":"%s","labels":{}}]}\n' "$TERM_ADDR"
@@ -251,15 +253,52 @@ fn fnv1a_64_pair(a: &[u8], b: &[u8]) -> u64 {
     hash
 }
 
-fn install_executable_once(dst: &Path, content: &str) {
-    if !dst.exists() {
+fn verify_trusted_executable(dst: &Path, expected_content: &str, expected_uid: u32) -> bool {
+    let Ok(meta) = fs::symlink_metadata(dst) else {
+        return false;
+    };
+    if meta.file_type().is_symlink()
+        || !meta.is_file()
+        || meta.uid() != expected_uid
+        || (meta.permissions().mode() & 0o022) != 0
+    {
+        panic!(
+            "untrusted cached mock executable {}: uid={}, mode={:o}",
+            dst.display(),
+            meta.uid(),
+            meta.permissions().mode() & 0o777
+        );
+    }
+    fs::read(dst).ok().as_deref() == Some(expected_content.as_bytes())
+}
+
+fn install_executable_once(dst: &Path, content: &str, expected_uid: u32) {
+    if !verify_trusted_executable(dst, content, expected_uid) {
         let seq = P3_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp = dst.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-        fs::write(&tmp, content).unwrap();
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut writer = StdCommand::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 0755 \"$1\"", "sh"])
+            .arg(&tmp)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writer
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(content.as_bytes())
+            .unwrap();
+        let write_status = writer.wait().unwrap();
+        assert!(write_status.success(), "failed to write {}", tmp.display());
         match fs::hard_link(&tmp, dst) {
             Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                assert!(
+                    verify_trusted_executable(dst, content, expected_uid),
+                    "existing cached mock executable {} failed verification",
+                    dst.display()
+                );
+            }
             Err(err) => panic!("failed to install mock script {}: {err}", dst.display()),
         }
         let _ = fs::remove_file(&tmp);
@@ -277,16 +316,17 @@ fn install_executable_once(dst: &Path, content: &str) {
 fn shared_mock_scripts() -> &'static SharedMockScripts {
     static SCRIPTS: OnceLock<SharedMockScripts> = OnceLock::new();
     SCRIPTS.get_or_init(|| {
+        let euid = effective_uid();
         let base = option_env!("CARGO_TARGET_TMPDIR")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
         let tag = fnv1a_64_pair(SHARED_HC_SCRIPT.as_bytes(), SHARED_APP_SCRIPT.as_bytes());
-        let dir = base.join(format!("hv-p3-scripts-{tag:016x}"));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = base.join(format!("hv-p3-scripts-{euid}-{tag:016x}"));
+        ensure_runtime_dir(&dir).unwrap();
         let hc_bin = dir.join("hc");
         let herdr_app_bin = dir.join("herdr-app");
-        install_executable_once(&hc_bin, SHARED_HC_SCRIPT);
-        install_executable_once(&herdr_app_bin, SHARED_APP_SCRIPT);
+        install_executable_once(&hc_bin, SHARED_HC_SCRIPT, euid);
+        install_executable_once(&herdr_app_bin, SHARED_APP_SCRIPT, euid);
         SharedMockScripts {
             hc_bin,
             herdr_app_bin,
@@ -406,6 +446,15 @@ impl Drop for MockWatchHarness {
     }
 }
 
+fn send_signal(pid: u32, sig: &str) -> std::io::Result<std::process::ExitStatus> {
+    StdCommand::new("/bin/sh")
+        .args(["-c", "kill -\"$1\" \"$2\"", "sh", sig, &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+}
+
 struct ChildGuard(Option<std::process::Child>);
 
 impl ChildGuard {
@@ -413,36 +462,55 @@ impl ChildGuard {
         Self(Some(cmd.spawn().unwrap()))
     }
 
-    fn terminate_inner(&mut self) -> bool {
+    fn terminate_inner(&mut self) -> Result<(), String> {
         let Some(mut child) = self.0.take() else {
-            return true;
+            return Ok(());
         };
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            return true;
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!("watched child exited prematurely with {status}"));
         }
-        let _ = StdCommand::new("kill")
-            .args(["-TERM", &child.id().to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                return true;
+        let pid = child.id();
+        match send_signal(pid, "TERM") {
+            Ok(st) if st.success() => {}
+            Ok(st) => {
+                if let Ok(Some(child_st)) = child.try_wait() {
+                    return Err(format!("watched child exited prematurely with {child_st}"));
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("failed to send SIGTERM to pid {pid}: {st}"));
             }
-            std::thread::sleep(Duration::from_millis(10));
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("failed to invoke kill for pid {pid}: {err}"));
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => return Ok(()),
+                Ok(Some(status)) => {
+                    return Err(format!("watched child exited with {status} on SIGTERM"));
+                }
+                Ok(None) if Instant::now() >= deadline => break,
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("try_wait failed for pid {pid}: {err}"));
+                }
+            }
         }
         let _ = child.kill();
         let _ = child.wait();
-        false
+        Err("watched child did not exit cleanly on SIGTERM within 2s".to_owned())
     }
 
     fn terminate(&mut self) {
-        assert!(
-            self.terminate_inner(),
-            "watched child did not exit cleanly on SIGTERM within 2s"
-        );
+        if let Err(msg) = self.terminate_inner() {
+            panic!("{msg}");
+        }
     }
 }
 
@@ -861,20 +929,12 @@ fn standalone_ask_forwards_sigterm_without_orphan_and_preserves_signal_exit() {
         std::thread::sleep(Duration::from_millis(20));
     };
 
-    let _ = StdCommand::new("kill")
-        .args(["-TERM", &ask_child.id().to_string()])
-        .status();
+    assert!(send_signal(ask_child.id(), "TERM").unwrap().success());
     let status = ask_child.wait().unwrap();
     assert_eq!(status.signal(), Some(15));
 
     std::thread::sleep(Duration::from_millis(100));
-    let alive = StdCommand::new("kill")
-        .args(["-0", &target_pid.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .unwrap()
-        .success();
+    let alive = send_signal(target_pid as u32, "0").unwrap().success();
     assert!(
         !alive,
         "orphan child PID {target_pid} remained alive after ask SIGTERM!"
@@ -888,6 +948,7 @@ fn watch_reconnect_snapshot_cancels_disappeared_active_dialog() {
     let h = MockWatchHarness::new("reconnect_clear", "noop", "unused");
     let count_file = h.root.join("events_count.txt");
     let disconnect_file = h.root.join("disconnect.flag");
+    let ack_file = h.root.join("disconnect.ack");
     let fake_req = "req_fedcba9876543210fedcba9876543210";
 
     let listener = tokio::runtime::Builder::new_current_thread()
@@ -924,6 +985,7 @@ fn watch_reconnect_snapshot_cancels_disappeared_active_dialog() {
         .env("HV_MOCK_UNKNOWN_OK", "1")
         .env("HV_MOCK_COUNT_FILE", &count_file)
         .env("HV_MOCK_DISCONNECT_FILE", &disconnect_file)
+        .env("HV_MOCK_DISCONNECT_ACK", &ack_file)
         .env("HV_MOCK_RECON_REQ_ID", fake_req)
         .env("HV_MOCK_RECON_TERM", "t79")
         .env("HV_MOCK_RECON_LABEL", VEIL_REQUEST_LABEL)
@@ -943,6 +1005,10 @@ fn watch_reconnect_snapshot_cancels_disappeared_active_dialog() {
     // Trigger unexpected disconnect on stream #1 only after ui-request.json was observed.
     fs::write(&disconnect_file, "1").unwrap();
     h.wait_until_clean(Duration::from_secs(5));
+    assert!(
+        ack_file.exists(),
+        "mock hc stream #1 must disconnect only after observing marker"
+    );
     drop(listener);
     watch_child.terminate();
 }
