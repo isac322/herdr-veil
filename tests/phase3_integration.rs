@@ -258,7 +258,7 @@ fn fnv1a_64_pair(a: &[u8], b: &[u8]) -> u64 {
 }
 
 #[cfg(target_os = "macos")]
-fn has_allow_acl(path: &Path) -> Result<bool, String> {
+fn dir_has_allow_acl(path: &Path) -> Result<bool, String> {
     let out = StdCommand::new("/bin/ls")
         .args(["-lde", "--"])
         .arg(path)
@@ -276,6 +276,11 @@ fn has_allow_acl(path: &Path) -> Result<bool, String> {
         .any(|line| line.split_whitespace().any(|tok| tok == "allow")))
 }
 
+#[cfg(not(target_os = "macos"))]
+fn dir_has_allow_acl(_path: &Path) -> Result<bool, String> {
+    Ok(false)
+}
+
 fn check_trusted_dir_meta(path: &Path, euid: u32) -> Result<bool, String> {
     let meta =
         fs::symlink_metadata(path).map_err(|err| format!("metadata {}: {err}", path.display()))?;
@@ -286,14 +291,7 @@ fn check_trusted_dir_meta(path: &Path, euid: u32) -> Result<bool, String> {
     let mode = meta.permissions().mode();
     let owner_trusted = owner == euid || owner == 0;
     let writers_protected = (mode & 0o022) == 0 || (mode & 0o1000) != 0;
-    if !(owner_trusted && writers_protected) {
-        return Ok(false);
-    }
-    #[cfg(target_os = "macos")]
-    if has_allow_acl(path)? {
-        return Ok(false);
-    }
-    Ok(true)
+    Ok(owner_trusted && writers_protected && !dir_has_allow_acl(path)?)
 }
 
 fn verify_or_create_trusted_base(candidate: &Path, euid: u32) -> Option<PathBuf> {
