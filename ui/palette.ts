@@ -200,28 +200,57 @@ function tuneForContrast(
   targetBg: VeilColor,
   minRatio: number,
   preferDarker: boolean,
+  altBg?: VeilColor,
 ): VeilColor {
-  if (contrastRatio(seedHex, targetBg) >= minRatio) return seedHex;
+  const meets = (hex: VeilColor) =>
+    contrastRatio(hex, targetBg) >= minRatio && (!altBg || contrastRatio(hex, altBg) >= 4.5);
+  const meetsAaDual = (hex: VeilColor) =>
+    contrastRatio(hex, targetBg) >= 4.5 && (!altBg || contrastRatio(hex, altBg) >= 4.5);
+
+  if (meets(seedHex)) return seedHex;
   const hsl = rgbToHsl(hexToRgba(seedHex));
   const s = Math.min(0.82, Math.max(0.45, hsl.s));
 
-  const search = (darker: boolean): VeilColor | null => {
+  const search = (darker: boolean, requireAlt: boolean): VeilColor | null => {
     const step = darker ? -0.02 : 0.02;
     let l = hsl.l;
     for (let i = 0; i < 48; i++) {
       l = Math.max(0.02, Math.min(0.98, l + step));
       const cand = rgbToHex(hslToRgb({ h: hsl.h, s, l }));
-      if (contrastRatio(cand, targetBg) >= minRatio) return cand;
+      if (
+        contrastRatio(cand, targetBg) >= minRatio &&
+        (!requireAlt || !altBg || contrastRatio(cand, altBg) >= 4.5)
+      ) {
+        return cand;
+      }
     }
     return null;
   };
 
-  return (
-    search(preferDarker) ??
-    search(!preferDarker) ??
-    (contrastRatio("#051910", targetBg) >= contrastRatio("#ffffff", targetBg)
+  const dualMatch =
+    search(preferDarker, true) ??
+    search(!preferDarker, true) ??
+    (meets("#051910")
       ? "#051910"
-      : "#ffffff")
+      : meets("#000000")
+        ? "#000000"
+        : meets("#ffffff")
+          ? "#ffffff"
+          : meetsAaDual("#000000")
+            ? "#000000"
+            : meetsAaDual("#ffffff")
+              ? "#ffffff"
+              : null);
+  if (dualMatch) return dualMatch;
+
+  return (
+    search(preferDarker, false) ??
+    search(!preferDarker, false) ??
+    (contrastRatio("#051910", targetBg) >= minRatio
+      ? "#051910"
+      : contrastRatio("#000000", targetBg) >= contrastRatio("#ffffff", targetBg)
+        ? "#000000"
+        : "#ffffff")
   );
 }
 
@@ -322,7 +351,13 @@ export function resolvePalette(
     trustPrimary = tuneForContrast(trustPrimary, "#ffffff", 4.8, true);
   }
 
-  const trustSurface = mixHex(popover, seedHex, surfaceDark ? 0.14 : 0.09);
+  const midGrayNearPivot =
+    Math.abs(contrastRatio(popover, "#ffffff") - contrastRatio(popover, "#000000")) < 1.2;
+  const trustSurface = mixHex(
+    popover,
+    seedHex,
+    midGrayNearPivot ? 0.04 : surfaceDark ? 0.14 : 0.09,
+  );
   const trustBorder = mixHex(popover, seedHex, surfaceDark ? 0.34 : 0.28);
   const actualTrustSurfaceDark = isHexDark(trustSurface);
   const trustText = tuneForContrast(
@@ -332,6 +367,7 @@ export function resolvePalette(
     trustSurface,
     4.6,
     !actualTrustSurfaceDark,
+    chrome,
   );
 
   // Measure canvas composited directly over the popover card, so #00000000 triggers tinting.
@@ -350,14 +386,16 @@ export function resolvePalette(
     }
   }
 
-  const blockedSurface = mixHex(popover, blockedSeed, surfaceDark ? 0.14 : 0.11);
+  const blockedWeight = midGrayNearPivot ? 0.04 : surfaceDark ? 0.14 : 0.11;
+  const blockedSurface = mixHex(popover, blockedSeed, blockedWeight);
   const blockedBorder = mixHex(popover, blockedSeed, surfaceDark ? 0.38 : 0.34);
   const blockedSurfaceDark = isHexDark(blockedSurface);
-  const blocked = tuneForContrast(blockedSeed, blockedSurface, 4.6, !blockedSurfaceDark);
+  const blocked = tuneForContrast(blockedSeed, blockedSurface, 4.6, !blockedSurfaceDark, chrome);
   const blockedFg: VeilColor =
     contrastRatio(blocked, "#090b0f") > contrastRatio(blocked, "#ffffff") ? "#090b0f" : "#ffffff";
 
-  const dangerSurface = mixHex(popover, dangerSeed, surfaceDark ? 0.14 : 0.1);
+  const dangerWeight = midGrayNearPivot ? 0.04 : surfaceDark ? 0.14 : 0.1;
+  const dangerSurface = mixHex(popover, dangerSeed, dangerWeight);
   const dangerSurfaceDark = isHexDark(dangerSurface);
   const danger = tuneForContrast(dangerSeed, dangerSurface, 4.6, !dangerSurfaceDark);
 

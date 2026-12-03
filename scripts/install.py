@@ -442,17 +442,21 @@ def main(argv: list[str] | None = None) -> int:
         icons_src = mod_src / "icons"
         icons_dst = mod_dest / "icons"
 
+        prev_manifest: dict | None = None
         prev_owned_icons: set[Path] = set()
         prev_owned_icon_keys: set[Path] = set()
         if manifest_path.is_file():
             try:
-                prev_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                for raw_path in prev_manifest.get("mod_files", []):
-                    owned_path = Path(raw_path)
-                    if owned_path.parent == icons_dst or owned_path.parent.resolve() == icons_dst.resolve():
-                        prev_owned_icons.add(owned_path)
-                        prev_owned_icon_keys.add(owned_path.resolve())
+                loaded_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if isinstance(loaded_manifest, dict):
+                    prev_manifest = loaded_manifest
+                    for raw_path in loaded_manifest.get("mod_files", []):
+                        owned_path = Path(raw_path)
+                        if owned_path.parent == icons_dst or owned_path.parent.resolve() == icons_dst.resolve():
+                            prev_owned_icons.add(owned_path)
+                            prev_owned_icon_keys.add(owned_path.resolve())
             except (OSError, ValueError, TypeError):
+                prev_manifest = None
                 prev_owned_icons = set()
                 prev_owned_icon_keys = set()
 
@@ -467,11 +471,19 @@ def main(argv: list[str] | None = None) -> int:
                     raise SystemExit(f"Missing mod file: {src_file}")
             main_js_text = (mod_src / "main.js").read_text(encoding="utf-8", errors="replace")
             requires_icons = "mods/herdr-veil/icons/" in main_js_text
-            staged_icon_files = sorted(icons_src.glob("*.svg")) if icons_src.is_dir() else []
+            staged_icon_files = (
+                sorted(p for p in icons_src.glob("*.svg") if p.is_file() and p.stat().st_size > 0)
+                if icons_src.is_dir()
+                else []
+            )
             present_svgs = {p.name for p in staged_icon_files}
             missing_svgs = [name for name in REQUIRED_ICON_SVGS if name not in present_svgs]
             license_candidate = icons_src / "LICENSE"
-            staged_icons_license = license_candidate if license_candidate.is_file() else None
+            staged_icons_license = (
+                license_candidate
+                if license_candidate.is_file() and license_candidate.stat().st_size > 0
+                else None
+            )
             if requires_icons and (not staged_icon_files or missing_svgs or staged_icons_license is None):
                 detail = f" (missing: {', '.join(missing_svgs)})" if missing_svgs else ""
                 raise SystemExit(f"Missing mod icons or license: {icons_src}{detail}")
@@ -568,13 +580,26 @@ def main(argv: list[str] | None = None) -> int:
                 subprocess.run([str(dest_bin), "service", "install"], check=True)
                 service_installed = True
 
+        preserved_mod_dir: str | None = None
+        if not install_ui and prev_manifest:
+            prev_files = [
+                p
+                for p in prev_manifest.get("mod_files", [])
+                if Path(p).exists() or Path(p).is_symlink()
+            ]
+            if prev_files or prev_manifest.get("mod_dir"):
+                preserved_mod_dir = prev_manifest.get("mod_dir")
+                mod_files_installed = prev_files
+                if not service_installed:
+                    service_installed = bool(prev_manifest.get("service_installed"))
+
         manifest = {
             "version": 1,
             "mode": "agent-only" if args.agent_only else ("ui-only" if args.ui_only else "full"),
             "bin_dir": str(bin_dir),
             "binary": str(dest_bin),
             "askpass_alias": str(askpass_alias),
-            "mod_dir": str(mod_dest) if install_ui else None,
+            "mod_dir": str(mod_dest) if install_ui else preserved_mod_dir,
             "mod_files": mod_files_installed,
             "service_installed": service_installed,
         }

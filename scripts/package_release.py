@@ -69,14 +69,14 @@ def collect_entries(
         entries.append((f"herdr-veil/mods/herdr-veil/{fname}", candidate, 0o644))
 
     icons_dir = ui_dir / "icons"
-    icon_files = sorted(icons_dir.glob("*.svg")) if icons_dir.is_dir() else []
+    icon_files = sorted(p for p in icons_dir.glob("*.svg") if p.is_file() and p.stat().st_size > 0) if icons_dir.is_dir() else []
     present_svgs = {p.name for p in icon_files}
     missing_svgs = [name for name in REQUIRED_ICON_SVGS if name not in present_svgs]
     icons_license = icons_dir / "LICENSE"
     if not icon_files or missing_svgs:
         detail = f" ({', '.join(missing_svgs)})" if missing_svgs and icon_files else ""
         raise SystemExit(f"Required UI icons missing: {icons_dir}{detail}")
-    if not icons_license.is_file():
+    if not icons_license.is_file() or icons_license.stat().st_size == 0:
         raise SystemExit(f"Required UI icons license missing: {icons_license}")
     for icon_file in icon_files:
         entries.append((f"herdr-veil/mods/herdr-veil/icons/{icon_file.name}", icon_file, 0o644))

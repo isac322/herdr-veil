@@ -323,23 +323,29 @@ function isGreenHue(hex) {
   const { h, s } = rgbToHsl(hexToRgba(hex));
   return s >= 0.16 && h >= 92 && h <= 176;
 }
-function tuneForContrast(seedHex, targetBg, minRatio, preferDarker) {
-  if (contrastRatio(seedHex, targetBg) >= minRatio)
+function tuneForContrast(seedHex, targetBg, minRatio, preferDarker, altBg) {
+  const meets = (hex) => contrastRatio(hex, targetBg) >= minRatio && (!altBg || contrastRatio(hex, altBg) >= 4.5);
+  const meetsAaDual = (hex) => contrastRatio(hex, targetBg) >= 4.5 && (!altBg || contrastRatio(hex, altBg) >= 4.5);
+  if (meets(seedHex))
     return seedHex;
   const hsl = rgbToHsl(hexToRgba(seedHex));
   const s = Math.min(0.82, Math.max(0.45, hsl.s));
-  const search = (darker) => {
+  const search = (darker, requireAlt) => {
     const step = darker ? -0.02 : 0.02;
     let l = hsl.l;
     for (let i = 0;i < 48; i++) {
       l = Math.max(0.02, Math.min(0.98, l + step));
       const cand = rgbToHex(hslToRgb({ h: hsl.h, s, l }));
-      if (contrastRatio(cand, targetBg) >= minRatio)
+      if (contrastRatio(cand, targetBg) >= minRatio && (!requireAlt || !altBg || contrastRatio(cand, altBg) >= 4.5)) {
         return cand;
+      }
     }
     return null;
   };
-  return search(preferDarker) ?? search(!preferDarker) ?? (contrastRatio("#051910", targetBg) >= contrastRatio("#ffffff", targetBg) ? "#051910" : "#ffffff");
+  const dualMatch = search(preferDarker, true) ?? search(!preferDarker, true) ?? (meets("#051910") ? "#051910" : meets("#000000") ? "#000000" : meets("#ffffff") ? "#ffffff" : meetsAaDual("#000000") ? "#000000" : meetsAaDual("#ffffff") ? "#ffffff" : null);
+  if (dualMatch)
+    return dualMatch;
+  return search(preferDarker, false) ?? search(!preferDarker, false) ?? (contrastRatio("#051910", targetBg) >= minRatio ? "#051910" : contrastRatio("#000000", targetBg) >= contrastRatio("#ffffff", targetBg) ? "#000000" : "#ffffff");
 }
 function resolvePalette(tTok, hs) {
   const tok = tTok ?? {};
@@ -392,10 +398,11 @@ function resolvePalette(tTok, hs) {
   } else {
     trustPrimary = tuneForContrast(trustPrimary, "#ffffff", 4.8, true);
   }
-  const trustSurface = mixHex(popover, seedHex, surfaceDark ? 0.14 : 0.09);
+  const midGrayNearPivot = Math.abs(contrastRatio(popover, "#ffffff") - contrastRatio(popover, "#000000")) < 1.2;
+  const trustSurface = mixHex(popover, seedHex, midGrayNearPivot ? 0.04 : surfaceDark ? 0.14 : 0.09);
   const trustBorder = mixHex(popover, seedHex, surfaceDark ? 0.34 : 0.28);
   const actualTrustSurfaceDark = isHexDark(trustSurface);
-  const trustText = tuneForContrast(rgbToHex(hslToRgb({ h: baseH, s: Math.max(0.5, baseS), l: actualTrustSurfaceDark ? 0.68 : 0.28 })), trustSurface, 4.6, !actualTrustSurfaceDark);
+  const trustText = tuneForContrast(rgbToHex(hslToRgb({ h: baseH, s: Math.max(0.5, baseS), l: actualTrustSurfaceDark ? 0.68 : 0.28 })), trustSurface, 4.6, !actualTrustSurfaceDark, chrome);
   let codeBg = tok.canvas ? compositeOver(asHexColor(tok.canvas, popover), popover) : appBg;
   if (contrastRatio(codeBg, popover) < 1.08) {
     codeBg = isHexDark(popover) ? mixHex(popover, "#000000", 0.32) : mixHex(popover, chrome, 0.9);
@@ -407,12 +414,14 @@ function resolvePalette(tTok, hs) {
       codeBg = mixHex(popover, "#0f172a", 0.055);
     }
   }
-  const blockedSurface = mixHex(popover, blockedSeed, surfaceDark ? 0.14 : 0.11);
+  const blockedWeight = midGrayNearPivot ? 0.04 : surfaceDark ? 0.14 : 0.11;
+  const blockedSurface = mixHex(popover, blockedSeed, blockedWeight);
   const blockedBorder = mixHex(popover, blockedSeed, surfaceDark ? 0.38 : 0.34);
   const blockedSurfaceDark = isHexDark(blockedSurface);
-  const blocked = tuneForContrast(blockedSeed, blockedSurface, 4.6, !blockedSurfaceDark);
+  const blocked = tuneForContrast(blockedSeed, blockedSurface, 4.6, !blockedSurfaceDark, chrome);
   const blockedFg = contrastRatio(blocked, "#090b0f") > contrastRatio(blocked, "#ffffff") ? "#090b0f" : "#ffffff";
-  const dangerSurface = mixHex(popover, dangerSeed, surfaceDark ? 0.14 : 0.1);
+  const dangerWeight = midGrayNearPivot ? 0.04 : surfaceDark ? 0.14 : 0.1;
+  const dangerSurface = mixHex(popover, dangerSeed, dangerWeight);
   const dangerSurfaceDark = isHexDark(dangerSurface);
   const danger = tuneForContrast(dangerSeed, dangerSurface, 4.6, !dangerSurfaceDark);
   return {
@@ -706,6 +715,10 @@ function buildActionButton(c, sz, {
   }
   return el;
 }
+function renderInputWithPlaceholder(c, sz, inputState, idx, field, locale) {
+  const placeholderText = field?.masked === false ? field.label || field.name : t(locale, "placeholderMasked");
+  return div().relative().flex_1().min_w(0).when(!inputState.value() && Boolean(placeholderText), (el) => el.child(div().id(`veil-placeholder-${idx}`).absolute().inset_0().px(4).flex().items_center().text_size(sz.control).text_color(c.dim).truncate().child(placeholderText))).child(Input.new(inputState).w_full().min_w(0));
+}
 function buildFloatingCard(c, {
   id,
   width,
@@ -731,22 +744,27 @@ class HerdrVeilDialog extends View {
   req = null;
   inputs = [];
   revealed = [];
+  hasValues = [];
   focusedIdx = 0;
   remainingSecs = null;
-  error = "";
+  errorKey = null;
   finished = false;
   _closed = false;
   _timerGen = 0;
   _activeTimers = [];
   handle = null;
+  get error() {
+    return this.errorKey ? t(detectLocale(), this.errorKey) : "";
+  }
   init(_props, cx) {
     this.state = "loading";
     this.req = null;
     this.inputs = [];
     this.revealed = [];
+    this.hasValues = [];
     this.focusedIdx = 0;
     this.remainingSecs = null;
-    this.error = "";
+    this.errorKey = null;
     this.finished = false;
     this._closed = false;
     this._timerGen = 0;
@@ -838,12 +856,12 @@ class HerdrVeilDialog extends View {
     this.remainingSecs = rem;
     return rem;
   }
-  loadRequest(req, locale = detectLocale()) {
+  loadRequest(req, _locale = detectLocale()) {
     this.req = req;
     this.focusedIdx = 0;
+    this.hasValues = req.fields.map(() => false);
     this.inputs = req.fields.map((field, idx) => {
-      const placeholder = field.masked === false ? field.label || field.name : t(locale, "placeholderMasked");
-      const state = InputState.new({ placeholder });
+      const state = InputState.new({ placeholder: "" });
       state.set_masked(field.masked !== false);
       state.on("focus", (_ev, c) => {
         if (this.focusedIdx !== idx) {
@@ -861,8 +879,12 @@ class HerdrVeilDialog extends View {
         }
       });
       state.on("change", (_ev, c) => {
-        if (this.error) {
-          this.error = "";
+        const nowNonEmpty = Boolean(state.value());
+        const emptyChanged = Boolean(this.hasValues[idx]) !== nowNonEmpty;
+        const hadErr = Boolean(this.errorKey);
+        if (emptyChanged || hadErr) {
+          this.hasValues[idx] = nowNonEmpty;
+          this.errorKey = null;
           c.notify();
         }
       });
@@ -888,6 +910,7 @@ class HerdrVeilDialog extends View {
     cx?.notify();
   }
   clearInputs() {
+    this.hasValues = this.inputs.map(() => false);
     for (const s of this.inputs) {
       try {
         s.set_value("");
@@ -922,7 +945,7 @@ class HerdrVeilDialog extends View {
         continue;
       const val = input.value();
       if (!val) {
-        this.error = t(locale, "requiredError");
+        this.errorKey = "requiredError";
         this.focusField(i, cx);
         return;
       }
@@ -1049,12 +1072,12 @@ class HerdrVeilDialog extends View {
     const headIcon = isElevatedAction ? "alert-triangle" : "shield-check";
     let head = h_flex().flex_none().w_full().min_w(0).bg(c.chrome).justify_between();
     head = isKeep ? head.h(36).pl(12).pr(0).items_stretch().gap(6) : head.px(14).py(10).items_center().gap(8).border_b(1).border_color(c.border);
-    const left = h_flex().flex_1().min_w(0).overflow_hidden().items_center().gap(7).child(icon(headIcon, 14, statusColor)).child(div().flex_initial().min_w(0).max_w(140).truncate().text_size(sz.title).font_semibold().text_color(c.fg).child(who)).child(div().flex_1().min_w(0).overflow_hidden().text_size(sz.sub).text_color(c.muted).truncate().child(where));
-    let right = h_flex().flex_none().gap(0).items_stretch();
+    const left = h_flex().flex_1().min_w(96).overflow_hidden().items_center().gap(7).child(icon(headIcon, 14, statusColor)).child(div().flex_initial().min_w(0).max_w(130).truncate().text_size(sz.title).font_semibold().text_color(c.fg).child(who)).child(div().flex_1().min_w(0).overflow_hidden().text_size(sz.sub).text_color(c.muted).truncate().child(where));
+    let right = h_flex().flex_initial().min_w(0).gap(0).items_stretch();
     right = isKeep ? right.h_full() : right.items_center().gap(6);
     if (isRemote) {
       const hostLabel = machine ? `@${machine}` : t(locale, "remoteFallback");
-      const hostTag = h_flex().id("veil-remote-host").flex_none().max_w(140).overflow_hidden().items_center().gap(5).px(isKeep ? 10 : 6).when(isKeep, (el) => el.h_full()).child(icon("server", 12, c.muted)).child(div().flex_1().min_w(0).truncate().text_size(sz.sub).font_medium().text_color(c.muted).child(hostLabel)).child(div().flex_none().w(5).h(5).rounded_full().bg(c.done));
+      const hostTag = h_flex().id("veil-remote-host").flex_initial().min_w(0).max_w(120).overflow_hidden().items_center().gap(5).px(isKeep ? 10 : 6).when(isKeep, (el) => el.h_full()).child(icon("server", 12, c.muted)).child(div().flex_1().min_w(0).truncate().text_size(sz.sub).font_medium().text_color(c.muted).child(hostLabel)).child(div().flex_none().w(5).h(5).rounded_full().bg(c.done));
       right = right.child(hostTag);
     }
     if (urgentText) {
@@ -1096,15 +1119,16 @@ class HerdrVeilDialog extends View {
         const field = req.fields[idx];
         const focused = this.focusedIdx === idx;
         const labelText = field?.label || field?.name || t(locale, "fieldFallback", { index: idx + 1 });
-        const rowWrap = h_flex().w_full().bg(c.input).rounded(6).overflow_hidden().border_1().border_color(focused ? statusColor : c.borderStrong).pl(10).pr(6).py(4).gap(6).items_center().child(Input.new(inputState).flex_1().min_w(0)).child(h_flex().id(`veil-toggle-${idx}`).flex_none().px(8).py(3).gap(5).rounded(4).bg(c.raised).items_center().justify_center().cursor_pointer().hover((sh) => sh.bg(c.hover)).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_ev, c2) => {
+        const rowWrap = h_flex().w_full().bg(c.input).rounded(6).overflow_hidden().border_1().border_color(focused ? statusColor : c.borderStrong).pl(10).pr(6).py(4).gap(6).items_center().child(renderInputWithPlaceholder(c, sz, inputState, idx, field, locale)).child(h_flex().id(`veil-toggle-${idx}`).flex_none().px(8).py(3).gap(5).rounded(4).bg(c.raised).items_center().justify_center().cursor_pointer().hover((sh) => sh.bg(c.hover)).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_ev, c2) => {
           c2.stop_propagation();
           this.toggleMask(idx, c2);
         }).child(icon(this.revealed[idx] ? "eye-off" : "eye", 13, c.muted)).child(div().text_size(sz.meta).font_medium().text_color(c.fg).child(this.revealed[idx] ? t(locale, "hide") : t(locale, "show"))));
         return v_flex().gap(4).child(div().text_size(sz.sub).font_semibold().text_color(c.muted).child(labelText)).child(rowWrap);
       }));
     }
-    if (!isKeep && this.error) {
-      body = body.child(h_flex().w_full().px(10).py(7).gap(6).rounded(6).bg(c.dangerSurface).border_1().border_color(c.danger).items_center().child(icon("alert-triangle", 12, c.danger)).child(div().flex_1().min_w(0).text_size(sz.sub).text_color(c.danger).child(this.error)));
+    const errorText = this.error;
+    if (!isKeep && errorText) {
+      body = body.child(h_flex().w_full().px(10).py(7).gap(6).rounded(6).bg(c.dangerSurface).border_1().border_color(c.danger).items_center().child(icon("alert-triangle", 12, c.danger)).child(div().flex_1().min_w(0).text_size(sz.sub).text_color(c.danger).child(errorText)));
     }
     return body;
   }
@@ -1130,15 +1154,16 @@ class HerdrVeilDialog extends View {
         if (fieldLabel) {
           band = band.child(h_flex().flex_initial().min_w(0).max_w(180).h_full().overflow_hidden().items_center().pr(6).child(div().max_w_full().truncate().px(6).py(2).bg(c.chrome).text_size(sz.meta).font_semibold().text_color(c.muted).child(fieldLabel)));
         }
-        band = band.child(h_flex().flex_1().min_w(0).items_center().child(Input.new(inputState).flex_1().min_w(0))).child(h_flex().id(`veil-toggle-${idx}`).flex_none().h_full().px(12).gap(5).bg(c.raised).items_center().justify_center().cursor_pointer().hover((sh) => sh.bg(c.hover)).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_ev, c2) => {
+        band = band.child(h_flex().flex_1().min_w(0).items_center().child(renderInputWithPlaceholder(c, sz, inputState, idx, field, locale))).child(h_flex().id(`veil-toggle-${idx}`).flex_none().h_full().px(12).gap(5).bg(c.raised).items_center().justify_center().cursor_pointer().hover((sh) => sh.bg(c.hover)).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_ev, c2) => {
           c2.stop_propagation();
           this.toggleMask(idx, c2);
         }).child(icon(this.revealed[idx] ? "eye-off" : "eye", 14, c.muted)).child(div().text_size(sz.sub).font_medium().text_color(c.fg).child(this.revealed[idx] ? t(locale, "hide") : t(locale, "show"))));
         return band;
       }));
     }
-    if (this.error) {
-      stack = stack.child(h_flex().w_full().px(12).py(7).gap(6).bg(c.dangerSurface).items_center().child(icon("alert-triangle", 12, c.danger)).child(div().flex_1().min_w(0).text_size(sz.sub).text_color(c.danger).child(this.error)));
+    const keepErrorText = this.errorKey ? t(locale, this.errorKey) : "";
+    if (keepErrorText) {
+      stack = stack.child(h_flex().w_full().px(12).py(7).gap(6).bg(c.dangerSurface).items_center().child(icon("alert-triangle", 12, c.danger)).child(div().flex_1().min_w(0).text_size(sz.sub).text_color(c.danger).child(keepErrorText)));
     }
     return stack;
   }
@@ -1228,7 +1253,7 @@ class HerdrVeilDialog extends View {
       isElevatedAction: opts.isElevatedAction,
       remainingSecs: this.remainingSecs,
       urgentText: opts.urgentText,
-      error: this.error || "",
+      error: this.errorKey ? t(locale, this.errorKey) : "",
       fields: this.inputs.map((_, idx) => ({
         name: req.fields[idx]?.name || `field_${idx}`,
         label: req.fields[idx]?.label || req.fields[idx]?.name || t(locale, "fieldFallback", { index: idx + 1 }),

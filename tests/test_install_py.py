@@ -522,6 +522,32 @@ class InstallerTests(unittest.TestCase):
         shutil.copy2(REPO_ROOT / "mods" / "herdr-veil" / "icons" / "shield-check.svg", partial_bundle / "mods" / "herdr-veil" / "icons" / "shield-check.svg")
         shutil.copy2(REPO_ROOT / "mods" / "herdr-veil" / "icons" / "LICENSE", partial_bundle / "mods" / "herdr-veil" / "icons" / "LICENSE")
         shutil.copy2(INSTALL_PY, partial_bundle / "scripts" / "install.py")
+        # Even if `x.svg` exists as a directory, preflight must fail before touching binary.
+        dir_icon_bundle = self.root / "dir-icon-bundle"
+        shutil.copytree(REPO_ROOT / "mods" / "herdr-veil", dir_icon_bundle / "mods" / "herdr-veil")
+        (dir_icon_bundle / "scripts").mkdir(parents=True)
+        shutil.copy2(self.fake_bin, dir_icon_bundle / BIN_NAME)
+        shutil.copy2(INSTALL_PY, dir_icon_bundle / "scripts" / "install.py")
+        (dir_icon_bundle / "mods" / "herdr-veil" / "icons" / "x.svg").unlink()
+        (dir_icon_bundle / "mods" / "herdr-veil" / "icons" / "x.svg").mkdir()
+        dir_icon_res = subprocess.run(
+            [
+                sys.executable,
+                str(dir_icon_bundle / "scripts" / "install.py"),
+                "--bin-dir",
+                str(self.bin_dir),
+                "--app-home",
+                str(self.app_home),
+                "--yes",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(dir_icon_res.returncode, 0)
+        self.assertIn("Missing mod icons or license", dir_icon_res.stderr)
+        self.assertIn("keep-intact", sentinel_bin.read_text(encoding="utf-8"))
+
         partial_res = subprocess.run(
             [
                 sys.executable,
@@ -607,6 +633,44 @@ class InstallerTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(upgrade_res.returncode, 0, upgrade_res.stderr)
+        self.assertTrue(custom_svg.is_file())
+
+        # Full -> --agent-only -> Full transition must preserve UI asset ownership across mode switches.
+        agent_switch_res = subprocess.run(
+            [
+                sys.executable,
+                str(INSTALL_PY),
+                "--agent-only",
+                "--prebuilt-bin",
+                str(self.fake_bin),
+                "--bin-dir",
+                str(self.bin_dir),
+                "--app-home",
+                str(self.app_home),
+                "--yes",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(agent_switch_res.returncode, 0, agent_switch_res.stderr)
+        full_again_res = subprocess.run(
+            [
+                sys.executable,
+                str(INSTALL_PY),
+                "--prebuilt-bin",
+                str(self.fake_bin),
+                "--bin-dir",
+                str(self.bin_dir),
+                "--app-home",
+                str(self.app_home),
+                "--yes",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(full_again_res.returncode, 0, full_again_res.stderr)
         self.assertTrue(custom_svg.is_file())
 
         (self.bin_dir / ".herdr-veil-install.json").unlink()

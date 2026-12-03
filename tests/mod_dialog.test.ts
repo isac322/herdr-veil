@@ -42,6 +42,7 @@ const env = {
   handoffRaw: null as string | null,
   hostSettingsRaw: null as string | null,
   hostSettingsPending: false,
+  hostSettingsGate: null as Promise<void> | null,
   stats: {
     inputCreated: 0,
     inputReleased: 0,
@@ -188,6 +189,7 @@ mock.module("herdr", () => ({
   readTextFile: async (p: string) => {
     if (String(p).endsWith("/settings.json")) {
       if (env.hostSettingsPending) return await new Promise<null>(() => {});
+      if (env.hostSettingsGate) await env.hostSettingsGate;
       return env.hostSettingsRaw;
     }
     return env.handoffRaw;
@@ -822,6 +824,38 @@ describe("herdr-veil dialog mod", () => {
       4.5,
     );
 
+    for (const flatHex of [
+      "#000000",
+      "#707070",
+      "#737373",
+      "#747474",
+      "#767676",
+      "#808080",
+      "#ffffff",
+      "#008080",
+    ]) {
+      for (const darkFlag of [false, true]) {
+        const flat = resolvePalette(
+          {
+            background: flatHex,
+            canvas: flatHex,
+            chrome: flatHex,
+            popover: flatHex,
+            done: "#00aa00",
+            blocked: "#f59e0b",
+            ansi1: "#f59e0b",
+          },
+          { dark: darkFlag },
+        );
+        expect(contrastRatio(flat.trustText, flat.trustSurface)).toBeGreaterThanOrEqual(4.5);
+        expect(contrastRatio(flat.trustText, flat.chrome)).toBeGreaterThanOrEqual(4.5);
+        expect(contrastRatio(flat.blocked, flat.blockedSurface)).toBeGreaterThanOrEqual(4.5);
+        expect(contrastRatio(flat.blocked, flat.chrome)).toBeGreaterThanOrEqual(4.5);
+        expect(contrastRatio(flat.blocked, flat.blockedFg)).toBeGreaterThanOrEqual(4.5);
+        expect(contrastRatio(flat.danger, flat.dangerSurface)).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+
     const oledFlat = resolvePalette(
       { canvas: "#000000", chrome: "#000000", popover: "#000000" },
       undefined,
@@ -852,9 +886,7 @@ describe("herdr-veil dialog mod", () => {
     const origLayout = env.layoutTree;
     const origHandoff = env.handoffRaw;
     const origHostSettingsRaw = env.hostSettingsRaw;
-    const hostSettingsRawPendingPromise = false;
     try {
-      void hostSettingsRawPendingPromise;
       resetCachedHostLocale();
       env.sharedMap = {};
       env.hostSettingsRaw = JSON.stringify({ language: "ko" });
@@ -897,6 +929,52 @@ describe("herdr-veil dialog mod", () => {
       expect(dlgNonBlock.state).toBe("form");
       dlgNonBlock.close(makeCx());
       env.hostSettingsPending = false;
+
+      // Late-arriving settings.json updates button, placeholder, and validation error consistently without losing typed input.
+      resetCachedHostLocale();
+      let resolveGate!: () => void;
+      env.hostSettingsGate = new Promise((r) => {
+        resolveGate = r;
+      });
+      env.hostSettingsRaw = JSON.stringify({ language: "ko" });
+      env.sharedMap = {};
+      env.handoffRaw = JSON.stringify({
+        req_id: "req_bbbb1111222233334444555566667777",
+        agent: "codex",
+        cwd: "~/proj",
+        trigger_kind: "mcp",
+        purpose: "Late locale consistency test",
+        bind_command: ["echo", "ok"],
+        fields: [
+          { name: "f1", label: "First", masked: true },
+          { name: "f2", label: "Second", masked: true },
+        ],
+        bridge_url: "http://127.0.0.1:49997",
+        token: "tok-late-locale",
+        deadline_ms: Date.now() + 30_000,
+      });
+      const dlgLate = new HerdrVeilDialog();
+      dlgLate.init(undefined, makeCx());
+      await new Promise((r) => setTimeout(r, 15));
+      expect(dlgLate.state).toBe("form");
+      (dlgLate.inputs[0] as unknown as MockInputState).set_value("typed-secret");
+      dlgLate.submit(makeCx());
+      const enText = collectText(dlgLate.render(makeCx())).join(" | ");
+      expect(enText).toContain(I18N_MESSAGES.en.submit);
+      expect(enText).toContain(I18N_MESSAGES.en.placeholderMasked);
+      expect(enText).toContain(I18N_MESSAGES.en.requiredError);
+
+      resolveGate();
+      await new Promise((r) => setTimeout(r, 15));
+      expect(dlgLate.inputs[0]?.value()).toBe("typed-secret");
+      const koLateText = collectText(dlgLate.render(makeCx())).join(" | ");
+      expect(koLateText).toContain(I18N_MESSAGES.ko.submit);
+      expect(koLateText).toContain(I18N_MESSAGES.ko.placeholderMasked);
+      expect(koLateText).toContain(I18N_MESSAGES.ko.requiredError);
+      dlgLate.close(makeCx());
+      env.hostSettingsGate = null;
+      env.hostSettingsRaw = null;
+      resetCachedHostLocale();
 
       // Preserve remote host prefix in vm.where for custom skins even when Keep splits @machine in built-in header.
       let capturedSkinWhere = "";
@@ -950,23 +1028,21 @@ describe("herdr-veil dialog mod", () => {
       expect(renderedText).toContain(I18N_MESSAGES.ko.show);
       expect(renderedText).toContain(I18N_MESSAGES.ko.kbdHintNext);
 
-      // Remote host tag must be bounded (max_w 140 + overflow_hidden) inside a flex_none right container.
+      // Remote host tag must be shrinkable (max_w 120 + min_w 0 + overflow_hidden) so narrow cards keep origin + close button.
       const hostTag = findById(tree, "veil-remote-host");
       expect(hostTag).not.toBeNull();
       if (hostTag) {
-        expect(getOp(hostTag, "max_w")?.[0]).toBe(140);
+        expect(getOp(hostTag, "max_w")?.[0]).toBe(120);
+        expect(getOp(hostTag, "min_w")?.[0]).toBe(0);
         expect(getOp(hostTag, "overflow_hidden")).toBeDefined();
         const hostTrunc = findNodes(hostTag, (n) => Boolean(getOp(n, "truncate")))[0];
         expect(hostTrunc).toBeDefined();
       }
-      const rightContainer = findNodes(
-        tree,
-        (n) =>
-          Boolean(findById(n, "veil-remote-host")) &&
-          Boolean(findById(n, "veil-close")) &&
-          Boolean(getOp(n, "flex_none")),
-      )[0];
-      expect(rightContainer).toBeDefined();
+      const closeBtn = findById(tree, "veil-close");
+      expect(closeBtn).not.toBeNull();
+      if (closeBtn) {
+        expect(getOp(closeBtn, "flex_none")).toBeDefined();
+      }
 
       // #veil-submit label and key glyph must remain opaque (zero opacity reduction on kbd child).
       const submitBtn = findById(tree, "veil-submit");

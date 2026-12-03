@@ -25,7 +25,13 @@ import {
   shared,
 } from "herdr";
 import { customSkins } from "./custom_skins.js";
-import { detectLocale, loadHostSettingsLocale, type SupportedLocale, t } from "./i18n.ts";
+import {
+  detectLocale,
+  type I18nKey,
+  loadHostSettingsLocale,
+  type SupportedLocale,
+  t,
+} from "./i18n.ts";
 import { derivePalette, opaqueHoverBg } from "./palette.ts";
 import type {
   HerdrLayoutNode,
@@ -371,6 +377,38 @@ function buildActionButton(
   return el;
 }
 
+function renderInputWithPlaceholder(
+  c: VeilPalette,
+  sz: VeilUiSizes,
+  inputState: InputState,
+  idx: number,
+  field: FieldSpec | undefined,
+  locale: SupportedLocale,
+): NativeElement {
+  const placeholderText =
+    field?.masked === false ? field.label || field.name : t(locale, "placeholderMasked");
+  return div()
+    .relative()
+    .flex_1()
+    .min_w(0)
+    .when(!inputState.value() && Boolean(placeholderText), (el) =>
+      el.child(
+        div()
+          .id(`veil-placeholder-${idx}`)
+          .absolute()
+          .inset_0()
+          .px(4)
+          .flex()
+          .items_center()
+          .text_size(sz.control)
+          .text_color(c.dim)
+          .truncate()
+          .child(placeholderText),
+      ),
+    )
+    .child(Input.new(inputState).w_full().min_w(0));
+}
+
 function buildFloatingCard(
   c: VeilPalette,
   {
@@ -417,23 +455,29 @@ export default class HerdrVeilDialog extends View {
   req: UiHandoffDescriptor | null = null;
   inputs: InputState[] = [];
   revealed: boolean[] = [];
+  hasValues: boolean[] = [];
   focusedIdx = 0;
   remainingSecs: number | null = null;
-  error = "";
+  errorKey: I18nKey | null = null;
   finished = false;
   private _closed = false;
   private _timerGen = 0;
   private _activeTimers: ActiveTimerToken[] = [];
   handle: FocusHandle | null = null;
 
+  get error(): string {
+    return this.errorKey ? t(detectLocale(), this.errorKey) : "";
+  }
+
   override init(_props: unknown, cx: AsyncContext): void {
     this.state = "loading";
     this.req = null;
     this.inputs = [];
     this.revealed = [];
+    this.hasValues = [];
     this.focusedIdx = 0;
     this.remainingSecs = null;
-    this.error = "";
+    this.errorKey = null;
     this.finished = false;
     this._closed = false;
     this._timerGen = 0;
@@ -532,13 +576,12 @@ export default class HerdrVeilDialog extends View {
     return rem;
   }
 
-  loadRequest(req: UiHandoffDescriptor, locale: SupportedLocale = detectLocale()): void {
+  loadRequest(req: UiHandoffDescriptor, _locale: SupportedLocale = detectLocale()): void {
     this.req = req;
     this.focusedIdx = 0;
+    this.hasValues = req.fields.map(() => false);
     this.inputs = req.fields.map((field, idx) => {
-      const placeholder =
-        field.masked === false ? field.label || field.name : t(locale, "placeholderMasked");
-      const state = InputState.new({ placeholder });
+      const state = InputState.new({ placeholder: "" });
       state.set_masked(field.masked !== false);
       state.on("focus", (_ev, c) => {
         if (this.focusedIdx !== idx) {
@@ -555,8 +598,12 @@ export default class HerdrVeilDialog extends View {
         }
       });
       state.on("change", (_ev, c) => {
-        if (this.error) {
-          this.error = "";
+        const nowNonEmpty = Boolean(state.value());
+        const emptyChanged = Boolean(this.hasValues[idx]) !== nowNonEmpty;
+        const hadErr = Boolean(this.errorKey);
+        if (emptyChanged || hadErr) {
+          this.hasValues[idx] = nowNonEmpty;
+          this.errorKey = null;
           c.notify();
         }
       });
@@ -583,6 +630,7 @@ export default class HerdrVeilDialog extends View {
   }
 
   clearInputs(): void {
+    this.hasValues = this.inputs.map(() => false);
     for (const s of this.inputs) {
       try {
         s.set_value("");
@@ -615,7 +663,7 @@ export default class HerdrVeilDialog extends View {
       if (!field || !input) continue;
       const val = input.value();
       if (!val) {
-        this.error = t(locale, "requiredError");
+        this.errorKey = "requiredError";
         this.focusField(i, cx);
         return;
       }
@@ -770,7 +818,7 @@ export default class HerdrVeilDialog extends View {
 
     const left = h_flex()
       .flex_1()
-      .min_w(0)
+      .min_w(96)
       .overflow_hidden()
       .items_center()
       .gap(7)
@@ -779,7 +827,7 @@ export default class HerdrVeilDialog extends View {
         div()
           .flex_initial()
           .min_w(0)
-          .max_w(140)
+          .max_w(130)
           .truncate()
           .text_size(sz.title)
           .font_semibold()
@@ -797,15 +845,16 @@ export default class HerdrVeilDialog extends View {
           .child(where),
       );
 
-    let right = h_flex().flex_none().gap(0).items_stretch();
+    let right = h_flex().flex_initial().min_w(0).gap(0).items_stretch();
     right = isKeep ? right.h_full() : right.items_center().gap(6);
 
     if (isRemote) {
       const hostLabel = machine ? `@${machine}` : t(locale, "remoteFallback");
       const hostTag = h_flex()
         .id("veil-remote-host")
-        .flex_none()
-        .max_w(140)
+        .flex_initial()
+        .min_w(0)
+        .max_w(120)
         .overflow_hidden()
         .items_center()
         .gap(5)
@@ -994,7 +1043,7 @@ export default class HerdrVeilDialog extends View {
             .py(4)
             .gap(6)
             .items_center()
-            .child(Input.new(inputState).flex_1().min_w(0))
+            .child(renderInputWithPlaceholder(c, sz, inputState, idx, field, locale))
             .child(
               h_flex()
                 .id(`veil-toggle-${idx}`)
@@ -1031,7 +1080,8 @@ export default class HerdrVeilDialog extends View {
       );
     }
 
-    if (!isKeep && this.error) {
+    const errorText = this.error;
+    if (!isKeep && errorText) {
       body = body.child(
         h_flex()
           .w_full()
@@ -1044,7 +1094,7 @@ export default class HerdrVeilDialog extends View {
           .border_color(c.danger)
           .items_center()
           .child(icon("alert-triangle", 12, c.danger))
-          .child(div().flex_1().min_w(0).text_size(sz.sub).text_color(c.danger).child(this.error)),
+          .child(div().flex_1().min_w(0).text_size(sz.sub).text_color(c.danger).child(errorText)),
       );
     }
 
@@ -1120,7 +1170,7 @@ export default class HerdrVeilDialog extends View {
                 .flex_1()
                 .min_w(0)
                 .items_center()
-                .child(Input.new(inputState).flex_1().min_w(0)),
+                .child(renderInputWithPlaceholder(c, sz, inputState, idx, field, locale)),
             )
             .child(
               h_flex()
@@ -1154,7 +1204,8 @@ export default class HerdrVeilDialog extends View {
       );
     }
 
-    if (this.error) {
+    const keepErrorText = this.errorKey ? t(locale, this.errorKey) : "";
+    if (keepErrorText) {
       stack = stack.child(
         h_flex()
           .w_full()
@@ -1164,7 +1215,9 @@ export default class HerdrVeilDialog extends View {
           .bg(c.dangerSurface)
           .items_center()
           .child(icon("alert-triangle", 12, c.danger))
-          .child(div().flex_1().min_w(0).text_size(sz.sub).text_color(c.danger).child(this.error)),
+          .child(
+            div().flex_1().min_w(0).text_size(sz.sub).text_color(c.danger).child(keepErrorText),
+          ),
       );
     }
 
@@ -1322,7 +1375,7 @@ export default class HerdrVeilDialog extends View {
       isElevatedAction: opts.isElevatedAction,
       remainingSecs: this.remainingSecs,
       urgentText: opts.urgentText,
-      error: this.error || "",
+      error: this.errorKey ? t(locale, this.errorKey) : "",
       fields: this.inputs.map((_, idx) => ({
         name: req.fields[idx]?.name || `field_${idx}`,
         label:

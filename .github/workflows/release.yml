@@ -268,8 +268,9 @@ jobs:
           test -f "$SMOKE_DIR/app/mods/herdr-veil/main.js"
           test -f "$SMOKE_DIR/app/mods/herdr-veil/mod.json"
           test -f "$SMOKE_DIR/app/mods/herdr-veil/custom_skins.js"
-          test -f "$SMOKE_DIR/app/mods/herdr-veil/icons/shield-check.svg"
-          test -f "$SMOKE_DIR/app/mods/herdr-veil/icons/LICENSE"
+          for icon in alert-triangle.svg eye-off.svg eye.svg key.svg lock.svg server.svg shield-check.svg x.svg LICENSE; do
+            test -s "$SMOKE_DIR/app/mods/herdr-veil/icons/$icon"
+          done
           "$PYTHON" "$SMOKE_DIR/herdr-veil/scripts/uninstall.py" \
             --bin-dir "$SMOKE_DIR/bin" \
             --app-home "$SMOKE_DIR/app" \
