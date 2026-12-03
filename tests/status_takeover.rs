@@ -732,3 +732,67 @@ async fn an_overlapping_request_never_touches_the_active_takeover() {
     );
     assert_eq!(hc.label(&status_label(REQ_A)), None);
 }
+
+#[tokio::test]
+async fn a_takeover_settled_by_a_healer_never_restores_again() {
+    let mut term = Terminal::spawn();
+    let hc = MockHc::new();
+    let old = r#"{"app":"codex","msg":"old","state":"working"}"#;
+    hc.set_owned(term.pid(), old, Some(REQ_A));
+    let a = StatusTakeover::begin(&hc.client, "t7", REQ_A)
+        .await
+        .expect("takeover A");
+    term.drain();
+
+    // B replaced and then cleared `veil.req`; its healer settled A's takeover.
+    hc.set_owned(term.pid(), &blocked_status("codex"), None);
+    heal(&hc, REQ_B).await;
+    term.drain();
+    assert_eq!(hc.label(&status_label(REQ_A)), None);
+
+    // C took over a newer record; A must not write its stale one over C's marker.
+    let new = r#"{"app":"codex","msg":"new","state":"working"}"#;
+    hc.set_owned(term.pid(), new, Some("req_c"));
+    let c = StatusTakeover::begin(&hc.client, "t7", "req_c")
+        .await
+        .expect("takeover C");
+    term.drain();
+    hc.set_owned(term.pid(), &blocked_status("codex"), Some("req_c"));
+    a.restore(&hc.client).await;
+    assert!(term.drain().is_empty(), "A writes nothing once healed");
+
+    c.restore(&hc.client).await;
+    assert_eq!(
+        String::from_utf8(term.drain()).unwrap(),
+        format!(
+            "\x1b]7501;app=codex:msg={}:state=working\x07",
+            STANDARD.encode("new")
+        )
+    );
+}
+
+#[tokio::test]
+async fn healing_reasserts_a_pending_record_among_several_backups() {
+    let mut term = Terminal::spawn();
+    let hc = MockHc::new();
+    let working = r#"{"app":"codex","msg":"cur","state":"working"}"#;
+    hc.set_owned(term.pid(), working, None);
+    let cur = serde_json::from_str::<ProgramStatus>(working).unwrap();
+    let other =
+        serde_json::from_str::<ProgramStatus>(r#"{"app":"codex","msg":"late","state":"working"}"#)
+            .unwrap();
+    hc.put_label(&status_label(REQ_A), &encode_saved(&cur).unwrap());
+    hc.put_label(&status_label(REQ_B), &encode_saved(&other).unwrap());
+
+    heal(&hc, "req_c").await;
+    assert_eq!(
+        String::from_utf8(term.drain()).unwrap(),
+        format!(
+            "\x18\x1b]7501;app=codex:msg={}:state=working\x07",
+            STANDARD.encode("cur")
+        ),
+        "CAN discards a takeover that may still be pending"
+    );
+    assert_eq!(hc.label(&status_label(REQ_A)), None);
+    assert_eq!(hc.label(&status_label(REQ_B)), None);
+}

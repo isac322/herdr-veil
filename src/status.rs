@@ -396,13 +396,22 @@ impl StatusTakeover {
         })
     }
 
-    /// Settles the takeover from `observed` (the output of [`Self::observe`]): writes the
-    /// previous record back if, at this check, the root shows this takeover or the previous
-    /// record (see [`settle`]), and returns the backup to retire unless that restore is
-    /// uncertain. This step never awaits, so an owner can keep the takeover until the
-    /// observation finished and a cancelled cleanup still has it.
+    /// Settles the takeover from `observed` (the output of [`Self::observe`]). While this
+    /// takeover's backup is still on the terminal: writes the previous record back if, at this
+    /// check, the root shows this takeover or the previous record (see [`settle`]), and returns
+    /// the backup to retire unless that restore is uncertain. Once the backup is gone, a healer
+    /// has settled this takeover and a later one may own the root, so nothing is written.
+    /// This step never awaits, so an owner can keep the takeover until the observation
+    /// finished and a cancelled cleanup still has it.
     pub fn finish(mut self, observed: Option<Vec<u8>>) -> Option<Retire> {
         let current = observed.as_deref().and_then(parse_terminal_status)?;
+        if !current
+            .saved
+            .iter()
+            .any(|(key, _)| self.saved.keys.contains(key))
+        {
+            return None;
+        }
         settle(
             &mut self.pty,
             &current,
@@ -474,23 +483,23 @@ impl StatusTakeover {
         let Some(current) = snapshot.status.as_ref() else {
             return Some(retire);
         };
-        let mut saved = snapshot
+        let saved: Vec<ProgramStatus> = snapshot
             .saved
             .iter()
-            .filter_map(|(_, value)| decode_saved(value));
-        let single = match (saved.next(), saved.next()) {
-            (Some(only), None) if only.state == "working" && only.app == current.app => Some(only),
-            _ => None,
-        };
+            .filter_map(|(_, value)| decode_saved(value))
+            .collect();
         let (blocked, previous) = if is_takeover_record(current) {
-            let fallback = ProgramStatus {
-                state: "working".to_owned(),
-                app: current.app.clone(),
-                ..ProgramStatus::default()
+            let single = match saved.as_slice() {
+                [only] if only.state == "working" && only.app == current.app => only.clone(),
+                _ => ProgramStatus {
+                    state: "working".to_owned(),
+                    app: current.app.clone(),
+                    ..ProgramStatus::default()
+                },
             };
-            (current.clone(), single.unwrap_or(fallback))
-        } else if single.as_ref() == Some(current) {
-            // The takeover may still sit unterminated in the relay.
+            (current.clone(), single)
+        } else if current.state == "working" && saved.contains(current) {
+            // A takeover of this record may still sit unterminated in the relay.
             (blocked_record(current), current.clone())
         } else {
             return Some(retire);
