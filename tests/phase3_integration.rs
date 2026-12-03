@@ -1705,8 +1705,8 @@ fn watch_e2e_unacknowledged_overlay_close_aborts_without_opening_dialog() {
         print(json.dumps({{"error": "the window did not answer"}}))
         sys.exit(1)
     if cmode == "path_collision":
-        sys.stderr.write("no Herdr window at /tmp/unknown command overlay.close archive/herdr-app.sock: Connection refused\n")
-        sys.exit(1)
+        sys.stderr.write("herdr-app: no Herdr window at /tmp/unknown command overlay.close archive/herdr-app.sock: Connection refused\n")
+        sys.exit(2)
     if cmode == "unknown_other_arg":
         print(json.dumps({{"error": "overlay.close: unknown argument(s): bogus; valid arguments: id"}}))
         sys.exit(1)
@@ -1874,8 +1874,13 @@ fn watch_e2e_unacknowledged_overlay_close_aborts_without_opening_dialog() {
 fn watch_e2e_pre_close_race_orders_handoff_aborts_replacement_and_carries_deadline() {
     let h = MockWatchHarness::new("preclose_lifecycle", "rules", "lifecycle-secret");
     h.set_rules(
-        r#"{"Prompt A":"submit","Prompt B":"submit","Prompt C":"submit","Prompt D":"submit","Prompt E":"submit","Prompt F":"submit","Prompt G":"submit"}"#,
+        r#"{"Prompt A":"submit","Prompt B":"submit","Prompt C":"submit","Prompt D":"submit","Prompt E":"submit","Prompt F":"submit","Prompt G":"submit","Prompt H":"submit","Prompt I":"stall","Prompt J":"submit","Prompt K":"submit"}"#,
     );
+
+    let app_home = h.root.join("herdr-app-home");
+    fs::create_dir_all(&app_home).unwrap();
+    let sock_path = app_home.join("herdr-app.sock");
+    let mut host_listener = Some(std::os::unix::net::UnixListener::bind(&sock_path).unwrap());
 
     let close_started = h.root.join("close-started");
     let close_release = h.root.join("close-release");
@@ -1955,14 +1960,42 @@ open(done, "w").close()
     fs::write(&mock_app, gated_app).unwrap();
     fs::set_permissions(&mock_app, fs::Permissions::from_mode(0o755)).unwrap();
 
-    // Override Prompt C's metadata timeout to 1s while requester stays alive for 10s.
-    let remote_c = h.write_meta_timeout_override_bin("remote-c-timeout", "Prompt C", 1);
+    // Override metadata timeout to 1s for Prompt C (slow close) and Prompt I (post-dialog timeout).
+    let remote_override = h.root.join("remote-timeout-ci");
+    let override_script = format!(
+        r#"#!/usr/bin/env python3
+import json, subprocess, sys, time
+
+REAL = {real:?}
+TARGETS = {{"Prompt C", "Prompt I"}}
+
+proc = subprocess.run([REAL] + sys.argv[1:], stdout=subprocess.PIPE)
+stdout = proc.stdout
+if proc.returncode == 0 and len(sys.argv) >= 2 and sys.argv[1] == "meta":
+    try:
+        doc = json.loads(stdout.decode("utf-8"))
+    except Exception:
+        doc = None
+    if isinstance(doc, dict) and doc.get("purpose") in TARGETS:
+        doc["timeout_secs"] = 1
+        doc["expires_at_ms"] = int(time.time() * 1000) + 1000
+        stdout = json.dumps(doc).encode("utf-8")
+
+sys.stdout.buffer.write(stdout)
+sys.stdout.buffer.flush()
+sys.exit(proc.returncode)
+"#,
+        real = herdr_veil_bin().to_string_lossy(),
+    );
+    fs::write(&remote_override, override_script).unwrap();
+    fs::set_permissions(&remote_override, fs::Permissions::from_mode(0o755)).unwrap();
 
     let mut watch_cmd = StdCommand::new(herdr_veil_bin());
     h.apply_env(&mut watch_cmd);
     watch_cmd
+        .env("HERDR_APP_HOME", &app_home)
         .env(HERDR_APP_BIN_ENV, &mock_app)
-        .env(REMOTE_VEIL_BIN_ENV, &remote_c)
+        .env(REMOTE_VEIL_BIN_ENV, &remote_override)
         .arg("watch")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -2052,8 +2085,8 @@ open(done, "w").close()
     assert_eq!(String::from_utf8(out_d.stdout).unwrap(), "d=[REDACTED]\n");
 
     // 3. Ambiguous failure ("the window hung up" with detached host close surviving CLI exit)
-    //    stays sticky across subsequent requests F and G so neither opens mod.open while order
-    //    is unknown.
+    //    stays sticky across successors F and G while the old host socket stays alive, then H
+    //    recovers once the old host exits and a new host socket replaces it.
     fs::write(&close_ambiguous_flag, "1").unwrap();
     let child_e = spawn_prompt("Prompt E", &["true"]);
     let feed_e = h.wait_for_feed_req_count("t98", 5, Duration::from_secs(10));
@@ -2074,13 +2107,63 @@ open(done, "w").close()
     let out_g = child_g.wait_with_output().unwrap();
     assert_eq!(out_g.status.code(), Some(1));
 
-    // Allow the detached host close spawned during E to finish and clean up.
+    // Allow the detached host close spawned during E to finish, stop old host, and restart socket.
     fs::write(&host_hung_release, "1").unwrap();
     let d_hung = Instant::now() + Duration::from_secs(5);
     while !host_hung_finished.exists() && Instant::now() < d_hung {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(host_hung_finished.exists());
+    drop(host_listener.take());
+    let _ = fs::remove_file(&sock_path);
+    host_listener = Some(std::os::unix::net::UnixListener::bind(&sock_path).unwrap());
+
+    let child_h = spawn_prompt("Prompt H", &["sh", "-c", "printf 'h=%s\\n' \"$PW\""]);
+    let out_h = child_h.wait_with_output().unwrap();
+    assert!(
+        out_h.status.success(),
+        "Prompt H should recover after old host socket exits: stderr={}",
+        String::from_utf8_lossy(&out_h.stderr)
+    );
+    assert_eq!(String::from_utf8(out_h.stdout).unwrap(), "h=[REDACTED]\n");
+
+    // 4. Post-dialog timeout cleanup returning an ambiguous close also blocks successor J while the
+    //    current host socket stays alive, then K recovers after the host restarts cleanly.
+    let child_i = spawn_prompt("Prompt I", &["true"]);
+    h.wait_for_action(r#""purpose": "Prompt I""#, Duration::from_secs(10));
+    let _ = fs::remove_file(&host_hung_finished);
+    let _ = fs::remove_file(&host_hung_release);
+    fs::write(&close_ambiguous_flag, "1").unwrap();
+    let feed_i = h.wait_for_feed_req_count("t98", 9, Duration::from_secs(10));
+    let req_i = &feed_i[8];
+    let out_i = child_i.wait_with_output().unwrap();
+    assert_eq!(out_i.status.code(), Some(1));
+
+    let _ = fs::remove_file(&close_ambiguous_flag);
+    let child_j = spawn_prompt("Prompt J", &["true"]);
+    let feed_j = h.wait_for_feed_req_count("t98", 10, Duration::from_secs(10));
+    let req_j = &feed_j[9];
+    let out_j = child_j.wait_with_output().unwrap();
+    assert_eq!(out_j.status.code(), Some(1));
+
+    fs::write(&host_hung_release, "1").unwrap();
+    let d_hung2 = Instant::now() + Duration::from_secs(5);
+    while !host_hung_finished.exists() && Instant::now() < d_hung2 {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(host_hung_finished.exists());
+    drop(host_listener.take());
+    let _ = fs::remove_file(&sock_path);
+    let _restarted_host = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+
+    let child_k = spawn_prompt("Prompt K", &["sh", "-c", "printf 'k=%s\\n' \"$PW\""]);
+    let out_k = child_k.wait_with_output().unwrap();
+    assert!(
+        out_k.status.success(),
+        "Prompt K should recover after post-dialog host exits: stderr={}",
+        String::from_utf8_lossy(&out_k.stderr)
+    );
+    assert_eq!(String::from_utf8(out_k.stdout).unwrap(), "k=[REDACTED]\n");
 
     h.wait_until_clean(Duration::from_secs(5));
     assert!(
@@ -2104,6 +2187,12 @@ open(done, "w").close()
         !actions.contains(r#""purpose": "Prompt G""#),
         "Prompt G must not open after ambiguous close E:\n{actions}"
     );
+    assert!(actions.contains(r#""purpose": "Prompt H""#), "{actions}");
+    assert!(
+        !actions.contains(r#""purpose": "Prompt J""#),
+        "Prompt J must not open after ambiguous post-dialog cleanup I:\n{actions}"
+    );
+    assert!(actions.contains(r#""purpose": "Prompt K""#), "{actions}");
     let log = h.read_log();
     assert!(log.contains(&format!(
         "[deliver] [{req_a}] [--cancel] [--reason] [superseded]"
@@ -2120,6 +2209,10 @@ open(done, "w").close()
     )));
     assert!(log.contains(&format!(
         "[deliver] [{req_g}] [--cancel] [--reason] [herdr_app_unavailable]"
+    )));
+    assert!(log.contains(&format!("[deliver] [{req_i}] [--timeout]")));
+    assert!(log.contains(&format!(
+        "[deliver] [{req_j}] [--cancel] [--reason] [herdr_app_unavailable]"
     )));
 
     watch_child.terminate();
