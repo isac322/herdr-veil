@@ -519,6 +519,13 @@ def main(argv: list[str] | None = None) -> int:
 
         # Pre-validate the UI bundle (all referenced SVGs, LICENSE, and unowned destination collisions)
         # using a single staged snapshot before replacing binaries or existing mod files.
+        if install_ui:
+            live_skins_dst = mod_dest / "custom_skins.js"
+            if (live_skins_dst.exists() or live_skins_dst.is_symlink()) and not live_skins_dst.is_file():
+                raise SystemExit(
+                    f"Invalid or broken custom_skins.js at {live_skins_dst}; fix or remove it before installing."
+                )
+
         staged_mod: Path | None = None
         staged_default_skins: Path | None = None
         staged_icon_files: list[Path] = []
@@ -671,8 +678,8 @@ def main(argv: list[str] | None = None) -> int:
         def copy_ui_file(src: Path, dst: Path) -> None:
             if dst.is_symlink():
                 link_target = os.readlink(dst)
-                dst.unlink()
                 backed_up_files.append((dst, None, link_target))
+                dst.unlink()
             elif dst.exists():
                 assert backup_dir is not None
                 backup_dir.mkdir(parents=True, exist_ok=True)
@@ -769,15 +776,15 @@ def main(argv: list[str] | None = None) -> int:
                 for stale_icon in stale_icons_to_unlink:
                     if stale_icon.is_symlink():
                         link_target = os.readlink(stale_icon)
-                        stale_icon.unlink()
                         backed_up_files.append((stale_icon, None, link_target))
+                        stale_icon.unlink()
                     elif stale_icon.is_file():
                         assert backup_dir is not None
                         backup_dir.mkdir(parents=True, exist_ok=True)
                         backup_path = backup_dir / f"{len(backed_up_files)}-{stale_icon.name}"
                         shutil.copy2(stale_icon, backup_path)
-                        stale_icon.unlink()
                         backed_up_files.append((stale_icon, backup_path, None))
+                        stale_icon.unlink()
                 atomic_write_text(manifest_path, json.dumps(manifest, indent=2) + "\n")
         except BaseException:
             for created_file in reversed(created_ui_files):
@@ -789,10 +796,18 @@ def main(argv: list[str] | None = None) -> int:
             for orig_dst, backup_path, link_target in reversed(backed_up_files):
                 try:
                     if link_target is not None:
+                        if orig_dst.is_symlink() and os.readlink(orig_dst) == link_target:
+                            continue
                         if orig_dst.is_symlink() or orig_dst.is_file():
                             orig_dst.unlink(missing_ok=True)
                         os.symlink(link_target, orig_dst)
                     elif backup_path is not None:
+                        if (
+                            orig_dst.is_file()
+                            and not orig_dst.is_symlink()
+                            and orig_dst.read_bytes() == backup_path.read_bytes()
+                        ):
+                            continue
                         try:
                             atomic_install_file(backup_path, orig_dst)
                         except OSError:

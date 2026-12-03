@@ -1526,6 +1526,80 @@ class InstallerTests(unittest.TestCase):
             0,
         )
 
+    @unittest.skipIf(IS_WINDOWS, "POSIX symlink fixture")
+    def test_sigint_after_symlink_main_unlink_restores_symlink(self) -> None:
+        mod = _load_install_module()
+        sig_bin = self.root / "sig-bin"
+        sig_app = self.root / "sig-app"
+        sig_mod = sig_app.resolve() / "mods" / "herdr-veil"
+        sig_mod.mkdir(parents=True, exist_ok=True)
+        external_main = self.root / "sig-v011-main.js"
+        external_main.write_text("// symlinked-v011-sigint\n", encoding="utf-8")
+        main_link = sig_mod / "main.js"
+        os.symlink(str(external_main), main_link)
+
+        real_unlink = Path.unlink
+        interrupted = False
+
+        def sigint_after_main_unlink(path_self, missing_ok=False):
+            nonlocal interrupted
+            real_unlink(path_self, missing_ok=missing_ok)
+            if not interrupted and path_self == main_link:
+                interrupted = True
+                raise KeyboardInterrupt()
+
+        Path.unlink = sigint_after_main_unlink
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                mod.main(
+                    [
+                        "--ui-only",
+                        "--prebuilt-bin",
+                        str(self.fake_bin),
+                        "--bin-dir",
+                        str(sig_bin),
+                        "--app-home",
+                        str(sig_app),
+                        "--yes",
+                    ]
+                )
+        finally:
+            Path.unlink = real_unlink
+
+        self.assertTrue(interrupted)
+        self.assertTrue(main_link.is_symlink())
+        self.assertEqual(os.readlink(main_link), str(external_main))
+
+    @unittest.skipIf(IS_WINDOWS, "POSIX symlink fixture")
+    def test_broken_live_custom_skins_symlink_is_rejected_before_install(self) -> None:
+        b_bin = self.root / "broken-skins-bin"
+        b_app = self.root / "broken-skins-app"
+        b_mod = b_app / "mods" / "herdr-veil"
+        b_mod.mkdir(parents=True, exist_ok=True)
+        (b_mod / "main.js").write_text("// existing-main\n", encoding="utf-8")
+        os.symlink("./does-not-exist.js", b_mod / "custom_skins.js")
+
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(INSTALL_PY),
+                "--prebuilt-bin",
+                str(self.fake_bin),
+                "--bin-dir",
+                str(b_bin),
+                "--app-home",
+                str(b_app),
+                "--yes",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("Invalid or broken custom_skins.js", res.stderr + res.stdout)
+        self.assertEqual((b_mod / "main.js").read_text(encoding="utf-8"), "// existing-main\n")
+        self.assertFalse((b_bin / BIN_NAME).exists())
+
 
 if __name__ == "__main__":
     unittest.main()
