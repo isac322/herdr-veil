@@ -1209,6 +1209,186 @@ class InstallerTests(unittest.TestCase):
         self.assertTrue((e_icons / "x.svg").is_file())
         self.assertTrue((e_bin / ".herdr-veil-install.json").is_file())
 
+    def test_upgrade_enospc_restores_overwritten_main_js_and_mod_json(self) -> None:
+        mod = _load_install_module()
+        up_bin = self.root / "up-enospc-bin"
+        up_app = self.root / "up-enospc-app"
+        up_mod = up_app.resolve() / "mods" / "herdr-veil"
+        up_icons = up_mod / "icons"
+        up_mod.mkdir(parents=True, exist_ok=True)
+        (up_mod / "main.js").write_text("// v0.1.1-dialog\n", encoding="utf-8")
+        (up_mod / "mod.json").write_text('{"id":"herdr-veil","old":true}\n', encoding="utf-8")
+
+        real_copy2 = shutil.copy2
+        live_icon_copies = 0
+
+        def flaky_upgrade_copy2(src, dst, *args, **kwargs):
+            nonlocal live_icon_copies
+            dst_path = Path(dst)
+            if dst_path.parent.resolve() == up_icons.resolve():
+                live_icon_copies += 1
+                if live_icon_copies == 3:
+                    raise OSError(errno.ENOSPC, "No space left on device")
+            return real_copy2(src, dst, *args, **kwargs)
+
+        mod.shutil.copy2 = flaky_upgrade_copy2
+        try:
+            with self.assertRaises(OSError):
+                mod.main(
+                    [
+                        "--ui-only",
+                        "--prebuilt-bin",
+                        str(self.fake_bin),
+                        "--bin-dir",
+                        str(up_bin),
+                        "--app-home",
+                        str(up_app),
+                        "--yes",
+                    ]
+                )
+        finally:
+            mod.shutil.copy2 = real_copy2
+
+        self.assertFalse(up_icons.exists())
+        self.assertEqual((up_mod / "main.js").read_text(encoding="utf-8"), "// v0.1.1-dialog\n")
+        self.assertEqual((up_mod / "mod.json").read_text(encoding="utf-8"), '{"id":"herdr-veil","old":true}\n')
+
+        retry_rc = mod.main(
+            [
+                "--ui-only",
+                "--prebuilt-bin",
+                str(self.fake_bin),
+                "--bin-dir",
+                str(up_bin),
+                "--app-home",
+                str(up_app),
+                "--yes",
+            ]
+        )
+        self.assertEqual(retry_rc, 0)
+        self.assertTrue((up_icons / "x.svg").is_file())
+        self.assertNotEqual((up_mod / "main.js").read_text(encoding="utf-8"), "// v0.1.1-dialog\n")
+
+    def test_manifest_atomic_write_preserves_previous_manifest_on_enospc(self) -> None:
+        mod = _load_install_module()
+        m_bin = self.root / "man-enospc-bin"
+        m_app = self.root / "man-enospc-app"
+        self.assertEqual(
+            mod.main(
+                [
+                    "--ui-only",
+                    "--prebuilt-bin",
+                    str(self.fake_bin),
+                    "--bin-dir",
+                    str(m_bin),
+                    "--app-home",
+                    str(m_app),
+                    "--yes",
+                ]
+            ),
+            0,
+        )
+        manifest_path = m_bin / ".herdr-veil-install.json"
+        original_manifest_text = manifest_path.read_text(encoding="utf-8")
+
+        real_atomic_write = mod.atomic_write_text
+
+        def flaky_atomic_write(dest, content):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        mod.atomic_write_text = flaky_atomic_write
+        try:
+            with self.assertRaises(OSError):
+                mod.main(
+                    [
+                        "--ui-only",
+                        "--prebuilt-bin",
+                        str(self.fake_bin),
+                        "--bin-dir",
+                        str(m_bin),
+                        "--app-home",
+                        str(m_app),
+                        "--yes",
+                    ]
+                )
+        finally:
+            mod.atomic_write_text = real_atomic_write
+
+        self.assertEqual(manifest_path.read_text(encoding="utf-8"), original_manifest_text)
+        parsed = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertIn(str(m_app.resolve() / "mods" / "herdr-veil" / "icons" / "x.svg"), parsed["mod_files"])
+
+        self.assertEqual(
+            mod.main(
+                [
+                    "--ui-only",
+                    "--prebuilt-bin",
+                    str(self.fake_bin),
+                    "--bin-dir",
+                    str(m_bin),
+                    "--app-home",
+                    str(m_app),
+                    "--yes",
+                ]
+            ),
+            0,
+        )
+
+    @unittest.skipIf(IS_WINDOWS, "POSIX symlink fixture")
+    def test_staged_check_preserves_internal_symlinks(self) -> None:
+        s_bin = self.root / "sym-bin"
+        s_app = self.root / "sym-app"
+        s_mod = s_app / "mods" / "herdr-veil"
+        (s_mod / "modules").mkdir(parents=True, exist_ok=True)
+        (s_mod / "aliases").mkdir(parents=True, exist_ok=True)
+        (s_mod / "modules" / "theme.js").write_text("export const color = '#22c55e';\n", encoding="utf-8")
+        (s_mod / "modules" / "bridge.js").write_text("import { color } from './theme.js';\nexport default color;\n", encoding="utf-8")
+        os.symlink("../modules/bridge.js", s_mod / "aliases" / "bridge.js")
+
+        stub_dir = self.root / "sym-stub-bin"
+        stub_dir.mkdir()
+        checker_py = self.root / "check_symlink.py"
+        checker_py.write_text(
+            "import sys\n"
+            "from pathlib import Path\n"
+            "root = Path(sys.argv[2])\n"
+            "alias = root / 'aliases' / 'bridge.js'\n"
+            "if not alias.is_symlink():\n"
+            "    sys.exit(2)\n"
+            "resolved = alias.resolve(strict=True)\n"
+            "if not (resolved.parent / 'theme.js').is_file():\n"
+            "    sys.exit(3)\n",
+            encoding="utf-8",
+        )
+        herdr_stub = stub_dir / "herdr-app"
+        herdr_stub.write_text(
+            f"#!/bin/sh\n\"{sys.executable}\" \"{checker_py}\" \"$@\"\n",
+            encoding="utf-8",
+        )
+        os.chmod(herdr_stub, stat.S_IRWXU)
+        env_with_stub = {**os.environ, "PATH": f"{stub_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(INSTALL_PY),
+                "--ui-only",
+                "--prebuilt-bin",
+                str(self.fake_bin),
+                "--bin-dir",
+                str(s_bin),
+                "--app-home",
+                str(s_app),
+                "--yes",
+            ],
+            env=env_with_stub,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue((s_mod / "aliases" / "bridge.js").is_symlink())
+
 
 if __name__ == "__main__":
     unittest.main()

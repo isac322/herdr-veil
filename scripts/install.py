@@ -224,6 +224,61 @@ def atomic_install_file(src: Path, dest: Path, mode: int | None = None) -> None:
             tmp_path.unlink(missing_ok=True)
 
 
+def atomic_write_text(dest: Path, content: str) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.tmp.", dir=str(dest.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out_f:
+            out_f.write(content)
+            out_f.flush()
+            os.fsync(out_f.fileno())
+        os.replace(tmp_path, dest)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+
+
+def stage_custom_entry(
+    src: Path,
+    dst: Path,
+    mod_root_resolved: Path,
+    staged_root: Path,
+) -> None:
+    if src.is_symlink():
+        try:
+            resolved = src.resolve(strict=True)
+        except OSError:
+            return
+        try:
+            rel_in_mod = resolved.relative_to(mod_root_resolved)
+        except ValueError:
+            rel_in_mod = None
+        if rel_in_mod is not None:
+            raw_target = os.readlink(src)
+            if os.path.isabs(raw_target):
+                link_target = str(staged_root / rel_in_mod)
+            else:
+                link_target = raw_target
+        else:
+            link_target = str(resolved)
+        try:
+            os.symlink(link_target, dst)
+        except OSError:
+            if resolved.is_dir():
+                shutil.copytree(resolved, dst)
+            elif resolved.is_file():
+                shutil.copy2(resolved, dst)
+        return
+
+    if src.is_dir():
+        dst.mkdir(parents=True, exist_ok=True)
+        for child in sorted(src.iterdir()):
+            stage_custom_entry(child, dst / child.name, mod_root_resolved, staged_root)
+    elif src.is_file():
+        shutil.copy2(src, dst)
+
+
 def download_and_verify_release(
     repo: str,
     version: str,
@@ -503,16 +558,16 @@ def main(argv: list[str] | None = None) -> int:
                 staged_bundle_icons.mkdir(parents=True, exist_ok=True)
 
                 if mod_dest.is_dir():
+                    mod_root_resolved = mod_dest.resolve()
                     for existing_entry in sorted(mod_dest.iterdir()):
                         if existing_entry.name in {"main.js", "mod.json", "icons"}:
                             continue
-                        if not existing_entry.exists():
-                            continue
-                        staged_entry = staged_mod / existing_entry.name
-                        if existing_entry.is_dir():
-                            shutil.copytree(existing_entry, staged_entry)
-                        elif existing_entry.is_file():
-                            shutil.copy2(existing_entry, staged_entry)
+                        stage_custom_entry(
+                            existing_entry,
+                            staged_mod / existing_entry.name,
+                            mod_root_resolved,
+                            staged_mod,
+                        )
 
                 for fname in ("main.js", "mod.json"):
                     shutil.copy2(mod_src / fname, staged_mod / fname)
@@ -520,8 +575,9 @@ def main(argv: list[str] | None = None) -> int:
                 if skins_src_bundle.is_file():
                     staged_default_skins = stage_root / "default_custom_skins.js"
                     shutil.copy2(skins_src_bundle, staged_default_skins)
-                    if not (staged_mod / "custom_skins.js").exists():
-                        shutil.copy2(staged_default_skins, staged_mod / "custom_skins.js")
+                    staged_skins_path = staged_mod / "custom_skins.js"
+                    if not (staged_skins_path.exists() or staged_skins_path.is_symlink()):
+                        shutil.copy2(staged_default_skins, staged_skins_path)
 
                 for src_svg in raw_icon_files:
                     dst_bundle_svg = staged_bundle_icons / src_svg.name
@@ -557,20 +613,20 @@ def main(argv: list[str] | None = None) -> int:
                 assert staged_mod is not None
                 staged_icons_dir = staged_mod / "icons"
                 if icons_dst.is_dir():
+                    mod_root_resolved = mod_dest.resolve()
                     for existing_entry in sorted(icons_dst.iterdir()):
-                        if not existing_entry.exists():
-                            continue
                         if (
                             existing_entry in prev_owned_icons
                             or existing_entry.resolve() in prev_owned_icon_keys
                         ):
                             continue
                         staged_icons_dir.mkdir(parents=True, exist_ok=True)
-                        staged_custom = staged_icons_dir / existing_entry.name
-                        if existing_entry.is_dir():
-                            shutil.copytree(existing_entry, staged_custom)
-                        elif existing_entry.is_file():
-                            shutil.copy2(existing_entry, staged_custom)
+                        stage_custom_entry(
+                            existing_entry,
+                            staged_icons_dir / existing_entry.name,
+                            mod_root_resolved,
+                            staged_mod,
+                        )
                 if staged_icon_files or staged_icons_license is not None:
                     staged_icons_dir.mkdir(parents=True, exist_ok=True)
                     for src_item in [
@@ -603,6 +659,8 @@ def main(argv: list[str] | None = None) -> int:
         mod_files_installed: list[str] = []
         created_ui_dirs: list[Path] = []
         created_ui_files: list[Path] = []
+        backed_up_files: list[tuple[Path, Path | None, str | None]] = []
+        backup_dir = Path(stage_tmp) / "backup" if stage_tmp is not None else None
 
         def ensure_tracked_dir(target_dir: Path) -> None:
             missing: list[Path] = []
@@ -614,6 +672,21 @@ def main(argv: list[str] | None = None) -> int:
                 target_dir.mkdir(parents=True, exist_ok=True)
                 created_ui_dirs.extend(reversed(missing))
 
+        def copy_ui_file(src: Path, dst: Path) -> None:
+            if dst.is_symlink():
+                backed_up_files.append((dst, None, os.readlink(dst)))
+                dst.unlink()
+            elif dst.exists():
+                assert backup_dir is not None
+                backup_dir.mkdir(parents=True, exist_ok=True)
+                backup_path = backup_dir / f"{len(backed_up_files)}-{dst.name}"
+                shutil.copy2(dst, backup_path)
+                backed_up_files.append((dst, backup_path, None))
+            else:
+                created_ui_files.append(dst)
+            shutil.copy2(src, dst)
+
+        stale_icons_to_unlink: list[Path] = []
         try:
             if install_ui:
                 if args.dry_run:
@@ -628,15 +701,13 @@ def main(argv: list[str] | None = None) -> int:
                     for fname in ("main.js", "mod.json"):
                         src_file = staged_mod / fname
                         dst_file = mod_dest / fname
-                        if not (dst_file.exists() or dst_file.is_symlink()):
-                            created_ui_files.append(dst_file)
-                        shutil.copy2(src_file, dst_file)
+                        copy_ui_file(src_file, dst_file)
                         mod_files_installed.append(str(dst_file))
 
                 skins_src = mod_src / "custom_skins.js" if args.dry_run else staged_default_skins
                 skins_dst = mod_dest / "custom_skins.js"
                 if (args.release and args.dry_run) or (skins_src is not None and skins_src.is_file()):
-                    if skins_dst.exists():
+                    if skins_dst.exists() or skins_dst.is_symlink():
                         if args.dry_run:
                             print(f"[dry-run] Would preserve existing {skins_dst}")
                         else:
@@ -647,9 +718,7 @@ def main(argv: list[str] | None = None) -> int:
                         else:
                             assert skins_src is not None
                             ensure_tracked_dir(mod_dest)
-                            if not (skins_dst.exists() or skins_dst.is_symlink()):
-                                created_ui_files.append(skins_dst)
-                            shutil.copy2(skins_src, skins_dst)
+                            copy_ui_file(skins_src, skins_dst)
                     mod_files_installed.append(str(skins_dst))
 
                 if args.release and args.dry_run:
@@ -666,18 +735,12 @@ def main(argv: list[str] | None = None) -> int:
                         if args.dry_run:
                             print(f"[dry-run] Would copy {src_item} -> {dst_icon}")
                         else:
-                            if not (dst_icon.exists() or dst_icon.is_symlink()):
-                                created_ui_files.append(dst_icon)
-                            shutil.copy2(src_item, dst_icon)
+                            copy_ui_file(src_item, dst_icon)
                         mod_files_installed.append(str(dst_icon))
                     if not args.dry_run:
-                        for stale_icon in sorted(prev_owned_icons - new_icon_dsts):
-                            if stale_icon.is_file() or stale_icon.is_symlink():
-                                stale_icon.unlink()
+                        stale_icons_to_unlink.extend(sorted(prev_owned_icons - new_icon_dsts))
                 elif prev_owned_icons and not args.dry_run:
-                    for stale_icon in sorted(prev_owned_icons):
-                        if stale_icon.is_file() or stale_icon.is_symlink():
-                            stale_icon.unlink()
+                    stale_icons_to_unlink.extend(sorted(prev_owned_icons))
 
             service_installed = bool(prev_manifest.get("service_installed")) if prev_manifest else False
             preserved_mod_dir: str | None = None
@@ -706,14 +769,28 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"[dry-run] Would write manifest: {manifest_path}")
             else:
                 ensure_tracked_dir(manifest_path.parent)
-                if not (manifest_path.exists() or manifest_path.is_symlink()):
-                    created_ui_files.append(manifest_path)
-                manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+                atomic_write_text(manifest_path, json.dumps(manifest, indent=2) + "\n")
+                for stale_icon in stale_icons_to_unlink:
+                    if stale_icon.is_file() or stale_icon.is_symlink():
+                        stale_icon.unlink()
         except BaseException:
             for created_file in reversed(created_ui_files):
                 try:
                     if created_file.is_file() or created_file.is_symlink():
                         created_file.unlink()
+                except OSError:
+                    pass
+            for orig_dst, backup_path, link_target in reversed(backed_up_files):
+                try:
+                    if orig_dst.is_symlink():
+                        orig_dst.unlink(missing_ok=True)
+                    if link_target is not None:
+                        os.symlink(link_target, orig_dst)
+                    elif backup_path is not None:
+                        try:
+                            atomic_install_file(backup_path, orig_dst)
+                        except OSError:
+                            orig_dst.write_bytes(backup_path.read_bytes())
                 except OSError:
                     pass
             for created_dir in reversed(created_ui_dirs):
@@ -729,7 +806,7 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 subprocess.run([str(dest_bin), "service", "install"], check=True)
                 manifest["service_installed"] = True
-                manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+                atomic_write_text(manifest_path, json.dumps(manifest, indent=2) + "\n")
 
         if not args.dry_run:
             print(f"Installed herdr-veil binary to {dest_bin}")
