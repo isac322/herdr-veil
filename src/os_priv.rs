@@ -197,6 +197,179 @@ pub fn parent_pid() -> i32 {
     unsafe { libc::getppid() }
 }
 
+/// Returns the device number (`st_rdev`) of process `pid`'s controlling terminal, or `None`
+/// when it has none or the OS does not expose it (Linux `/proc/<pid>/stat` `tty_nr`, macOS
+/// `proc_pidinfo(PROC_PIDTBSDINFO).e_tdev`).
+pub fn process_controlling_tty(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // Fields after the parenthesized command: state, ppid, pgrp, session, tty_nr, ...
+        let tty_nr: u32 = stat
+            .rsplit_once(')')?
+            .1
+            .split_whitespace()
+            .nth(4)?
+            .parse()
+            .ok()?;
+        if tty_nr == 0 {
+            return None;
+        }
+        // Kernel `new_encode_dev` layout.
+        let major = (tty_nr >> 8) & 0xfff;
+        let minor = (tty_nr & 0xff) | ((tty_nr >> 12) & 0xfff00);
+        Some(libc::makedev(major, minor))
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let pid = libc::c_int::try_from(pid).ok()?;
+        // SAFETY: `proc_bsdinfo` is a plain C struct; zeroed is a valid initial value.
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
+        // SAFETY: `info` is a writable buffer of exactly `size` bytes for this flavor.
+        let written = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                std::ptr::addr_of_mut!(info).cast(),
+                size,
+            )
+        };
+        // `NODEV` (all bits set) means no controlling terminal.
+        if written != size || info.e_tdev == u32::MAX {
+            return None;
+        }
+        Some(u64::from(info.e_tdev))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Writes `bytes` to terminal `fd` in one `write` with `SIGTTOU` blocked for the calling
+/// thread only, so a background process group with `TOSTOP` is never stopped by it (Linux and
+/// XNU allow the write when the signal is blocked). The previous signal mask is restored
+/// before returning; other threads and child processes are unaffected.
+#[cfg(unix)]
+pub fn write_tty_without_stop(fd: std::os::fd::BorrowedFd<'_>, bytes: &[u8]) -> io::Result<usize> {
+    use std::os::fd::AsRawFd as _;
+
+    // SAFETY: `sigset_t` is a plain C type; `sigemptyset`/`sigaddset` initialize it in place.
+    let mut block: libc::sigset_t = unsafe { std::mem::zeroed() };
+    // SAFETY: As above.
+    let mut previous: libc::sigset_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `block` is a valid, writable `sigset_t`.
+    unsafe {
+        libc::sigemptyset(&mut block);
+        libc::sigaddset(&mut block, libc::SIGTTOU);
+    }
+    // SAFETY: Both sets are valid for the call; only this thread's mask changes.
+    let rc = unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &block, &mut previous) };
+    if rc != 0 {
+        return Err(io::Error::from_raw_os_error(rc));
+    }
+    // SAFETY: `fd` is a valid open descriptor and `bytes` is readable for `bytes.len()` bytes.
+    let written = unsafe { libc::write(fd.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
+    let result = if written < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(written.unsigned_abs())
+    };
+    // SAFETY: Restores the mask saved above for this thread.
+    unsafe {
+        libc::pthread_sigmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut());
+    }
+    result
+}
+
+/// Sets `O_NONBLOCK` on `fd`.
+#[cfg(unix)]
+pub fn set_nonblocking(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+
+    let raw = fd.as_raw_fd();
+    // SAFETY: `raw` is a valid open descriptor borrowed for these scalar `fcntl` calls.
+    let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: As above.
+    if unsafe { libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Returns a path that opens the terminal behind descriptor `fd` of process `pid`, when it is a
+/// device under `/dev/` the OS exposes to the current user: on Linux the process's own file
+/// (`/proc/<pid>/fd/<fd>`, immune to other devpts mounts), on macOS the device path from
+/// `proc_pidfdinfo`. Used only to locate the PTY of a `herdr-core` terminal; `None` elsewhere.
+pub fn process_tty_open_path(pid: u32, fd: i32) -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let link = std::path::PathBuf::from(format!("/proc/{pid}/fd/{fd}"));
+        fs::read_link(&link)
+            .ok()?
+            .starts_with("/dev/")
+            .then_some(link)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        /// `PROC_PIDFDVNODEPATHINFO` flavor of `proc_pidfdinfo` (`<sys/proc_info.h>`).
+        const PROC_PIDFDVNODEPATHINFO: libc::c_int = 2;
+
+        /// Layout of `struct vnode_fdinfowithpath`: `proc_fileinfo` (24 bytes),
+        /// `vnode_info` (152 bytes), then `vip_path[MAXPATHLEN]`.
+        #[repr(C)]
+        struct VnodeFdInfoWithPath {
+            pfi: [u8; 24],
+            vip: [u8; 152],
+            path: [u8; libc::PATH_MAX as usize],
+        }
+
+        let pid = libc::c_int::try_from(pid).ok()?;
+        let mut info = VnodeFdInfoWithPath {
+            pfi: [0; 24],
+            vip: [0; 152],
+            path: [0; libc::PATH_MAX as usize],
+        };
+        let size = libc::c_int::try_from(std::mem::size_of::<VnodeFdInfoWithPath>()).ok()?;
+        // SAFETY: `info` is a writable, properly sized buffer for this flavor and lives for the call.
+        let written = unsafe {
+            libc::proc_pidfdinfo(
+                pid,
+                fd,
+                PROC_PIDFDVNODEPATHINFO,
+                std::ptr::addr_of_mut!(info).cast(),
+                size,
+            )
+        };
+        if written != size {
+            return None;
+        }
+        let len = info.path.iter().position(|&b| b == 0)?;
+        if len == 0 {
+            return None;
+        }
+        let path = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&info.path[..len]));
+        path.starts_with("/dev/").then_some(path)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (pid, fd);
+        None
+    }
+}
+
 #[cfg(unix)]
 fn ensure_fd_ge_3(fd: std::os::fd::OwnedFd) -> io::Result<std::os::fd::OwnedFd> {
     use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};

@@ -12,6 +12,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::ipc::{self, IpcError, RequestListener};
 use crate::protocol::{DeliverMessage, FieldSpec, ProtocolError, RequestMetadata, generate_req_id};
 use crate::remote::{HcClient, RemoteError, VEIL_REQUEST_LABEL};
+use crate::status::{Retire, StatusTakeover};
 
 /// Default timeout in seconds for an `askpass` prompt.
 pub const DEFAULT_ASKPASS_TIMEOUT_SECS: u64 = 300;
@@ -129,13 +130,19 @@ pub fn build_purpose(ctx: &AskpassContext) -> String {
     }
 }
 
-/// RAII guard ensuring `veil.req=` label and non-secret metadata are always cleaned up.
+/// RAII guard ensuring `veil.req=` label, non-secret metadata, and any OSC 7501 status
+/// takeover are always cleaned up.
 pub struct RequestCleanupGuard {
     runtime_dir: PathBuf,
     req_id: String,
     terminal: String,
     hc: HcClient,
     label_set: bool,
+    status: Option<StatusTakeover>,
+    /// Whether the takeover (or, without one, healing) has been settled.
+    status_settled: bool,
+    /// Backup labels still to retire; kept until the clear completes.
+    retire: Option<Retire>,
     cleaned: bool,
 }
 
@@ -148,6 +155,9 @@ impl RequestCleanupGuard {
             terminal,
             hc,
             label_set: false,
+            status: None,
+            status_settled: false,
+            retire: None,
             cleaned: false,
         }
     }
@@ -157,9 +167,14 @@ impl RequestCleanupGuard {
         self.label_set = true;
     }
 
+    /// Records an OSC 7501 takeover that must be restored on cleanup.
+    pub fn set_status_takeover(&mut self, takeover: Option<StatusTakeover>) {
+        self.status = takeover;
+    }
+
     /// Performs async compare-and-clear cleanup of metadata and `veil.req=` label (idempotent).
-    /// Marks `cleaned = true` only after `clear_label_if_matching` finishes so async
-    /// cancellation mid-RPC still falls back to `Drop` nonblocking cleanup.
+    /// Marks `cleaned = true` only after every step finishes so async cancellation mid-RPC still
+    /// falls back to `Drop` cleanup of what remains.
     pub async fn cleanup(&mut self) {
         if self.cleaned {
             return;
@@ -170,6 +185,24 @@ impl RequestCleanupGuard {
                 .hc
                 .clear_label_if_matching(&self.terminal, VEIL_REQUEST_LABEL, &self.req_id)
                 .await;
+        }
+        if !self.status_settled {
+            // Keep the takeover in the guard while awaiting, so an aborted cleanup still leaves
+            // it to `Drop`; only the final, synchronous write moves it out.
+            if let Some(takeover) = &self.status {
+                let observed = takeover.observe(&self.hc).await;
+                if let Some(takeover) = self.status.take() {
+                    self.retire = takeover.finish(observed);
+                }
+            } else if self.label_set {
+                // Without a takeover of its own, settle one an earlier request left behind.
+                self.retire = StatusTakeover::heal(&self.hc, &self.terminal, &self.req_id).await;
+            }
+            self.status_settled = true;
+        }
+        if let Some(retire) = &self.retire {
+            retire.clear(&self.hc).await;
+            self.retire = None;
         }
         self.cleaned = true;
     }
@@ -186,6 +219,18 @@ impl Drop for RequestCleanupGuard {
             let _ =
                 self.hc
                     .clear_label_nonblocking(&self.terminal, VEIL_REQUEST_LABEL, &self.req_id);
+        }
+        // Synchronous and bounded (one `hc` call each), so the restore and the retirement land
+        // before the process exits even when the MCP supervisor aborts the request.
+        if !self.status_settled {
+            if let Some(takeover) = self.status.take() {
+                takeover.restore_blocking(&self.hc);
+            } else if self.label_set {
+                self.retire = StatusTakeover::heal_blocking(&self.hc, &self.terminal, &self.req_id);
+            }
+        }
+        if let Some(retire) = self.retire.take() {
+            retire.clear_blocking(&self.hc);
         }
     }
 }
@@ -351,14 +396,38 @@ where
         hc.clone(),
     );
 
+    // Poll `shutdown` once so signal handlers are armed before the request is announced.
+    tokio::pin!(shutdown);
+    let already_stopped = tokio::select! {
+        biased;
+        _ = &mut shutdown => true,
+        _ = std::future::ready(()) => false,
+    };
+    if already_stopped {
+        return Ok(DialogRequestOutcome::Interrupted);
+    }
+
     ipc::write_metadata(runtime_dir, &meta)?;
-    // Arm label cleanup before `set_label` so an early cancellation/drop mid-RPC still clears it.
+    // Arm label cleanup before `set_label` so an early cancellation/drop mid-RPC still clears it
+    // (and heals a takeover left for this request when it ends without one of its own).
     guard.mark_label_set();
     hc.set_label(terminal, VEIL_REQUEST_LABEL, &req_id).await?;
+    let interrupted = tokio::select! {
+        biased;
+        _ = &mut shutdown => true,
+        takeover = StatusTakeover::begin(hc, terminal, &req_id) => {
+            guard.set_status_takeover(takeover);
+            false
+        }
+    };
 
-    let delivery_result = tokio::select! {
-        res = listener.accept_delivery(timeout) => Some(res),
-        _ = shutdown => None,
+    let delivery_result = if interrupted {
+        None
+    } else {
+        tokio::select! {
+            res = listener.accept_delivery(timeout) => Some(res),
+            _ = &mut shutdown => None,
+        }
     };
 
     guard.cleanup().await;
