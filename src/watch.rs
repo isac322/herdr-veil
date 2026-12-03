@@ -11,6 +11,7 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::{ExitCode, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1096,13 +1097,48 @@ async fn send_remote_timeout(config: &WatchConfig, machine: Option<&str>, req_id
     .await;
 }
 
+const HERDR_VEIL_OVERLAY_ID: &str = "mod-herdr-veil";
+const HERDR_APP_CMD_TIMEOUT: Duration = Duration::from_secs(10);
+const HERDR_APP_SHUTDOWN_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Best-effort close of any active `mod-herdr-veil` overlay in `herdr-app` (idempotent when closed).
+/// Returns `Err` only if waiting for `herdr-app` timed out (non-zero exits are ignored so older
+/// `herdr-app` builds or unavailable-UI errors flow through `mod.open`).
+async fn close_herdr_app_dialog(
+    herdr_app_bin: &Path,
+    state_dir: &Path,
+    timeout: Duration,
+) -> Result<(), WatchError> {
+    let mut cmd = Command::new(herdr_app_bin);
+    cmd.args(["do", "overlay.close", "--id", HERDR_VEIL_OVERLAY_ID])
+        .env(STATE_DIR_ENV, state_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    if let Ok(mut child) = cmd.spawn()
+        && tokio::time::timeout(timeout, child.wait()).await.is_err()
+    {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return Err(WatchError::HerdrAppFailed(
+            "timed out closing herdr-veil overlay".into(),
+        ));
+    }
+    Ok(())
+}
+
 async fn open_herdr_app_dialog(herdr_app_bin: &Path, state_dir: &Path) -> Result<(), WatchError> {
+    // `herdr-app do mod.open --name herdr-veil` toggles `mod-herdr-veil` closed if already open.
+    // Ensure any stale or closing overlay is gone before calling `mod.open`.
+    close_herdr_app_dialog(herdr_app_bin, state_dir, HERDR_APP_CMD_TIMEOUT).await?;
+
     let mut cmd = Command::new(herdr_app_bin);
     cmd.args(["do", "mod.open", "--name", "herdr-veil"])
         .env(STATE_DIR_ENV, state_dir)
         .stdin(Stdio::null())
         .kill_on_drop(true);
-    let output = tokio::time::timeout(Duration::from_secs(10), cmd.output())
+    let output = tokio::time::timeout(HERDR_APP_CMD_TIMEOUT, cmd.output())
         .await
         .map_err(|_| WatchError::HerdrAppFailed("timed out opening herdr-veil overlay".into()))?
         .map_err(|err| WatchError::HerdrAppFailed(err.to_string()))?;
@@ -1168,11 +1204,55 @@ struct WatchQueueState {
     closed: bool,
 }
 
+async fn wait_for_cancel_signal<F>(
+    shutdown: Pin<&mut F>,
+    label_cleared: Option<&mut tokio::sync::watch::Receiver<Option<bool>>>,
+) -> Option<bool>
+where
+    F: Future<Output = ()>,
+{
+    match label_cleared {
+        Some(cleared_rx) => {
+            tokio::select! {
+                biased;
+                _ = shutdown => None,
+                res = cleared_rx.wait_for(|v| v.is_some()) => res.ok().and_then(|val| *val),
+            }
+        }
+        None => {
+            shutdown.await;
+            None
+        }
+    }
+}
+
+async fn finish_aborted_request(
+    config: &WatchConfig,
+    machine: Option<&str>,
+    req_id: &str,
+    cleared_val: Option<bool>,
+) -> Result<(), WatchError> {
+    match cleared_val {
+        None => {
+            send_remote_cancel(config, machine, req_id, "watch_shutdown").await;
+            Err(WatchError::Shutdown)
+        }
+        Some(true) => {
+            send_remote_cancel(config, machine, req_id, "superseded").await;
+            Ok(())
+        }
+        Some(false) => {
+            send_remote_cancel(config, machine, req_id, "label_cleared").await;
+            Ok(())
+        }
+    }
+}
+
 async fn handle_veil_request_inner<F>(
     config: &WatchConfig,
     address: &TerminalAddress,
     req_id: &str,
-    label_cleared: Option<tokio::sync::watch::Receiver<Option<bool>>>,
+    mut label_cleared: Option<tokio::sync::watch::Receiver<Option<bool>>>,
     shutdown: F,
 ) -> Result<(), WatchError>
 where
@@ -1182,9 +1262,17 @@ where
         return Err(WatchError::Ipc(IpcError::InvalidRequestId));
     }
     let machine = address.machine.as_deref();
+    tokio::pin!(shutdown);
+    let mut pre_cleared = label_cleared.clone();
 
     let meta_args = vec!["meta".into(), req_id.to_owned()];
-    let meta_bytes = config.exec_remote_stdout(machine, &meta_args).await?;
+    let meta_bytes = tokio::select! {
+        biased;
+        cleared_val = wait_for_cancel_signal(shutdown.as_mut(), pre_cleared.as_mut()) => {
+            return finish_aborted_request(config, machine, req_id, cleared_val).await;
+        }
+        res = config.exec_remote_stdout(machine, &meta_args) => res?,
+    };
     let meta: RequestMetadata = serde_json::from_slice(&meta_bytes)
         .map_err(|err| WatchError::InvalidMetadata(req_id.to_owned(), err.to_string()))?;
     if meta.req_id != req_id {
@@ -1203,13 +1291,28 @@ where
     let mut resolved_agent = meta.agent;
     let mut resolved_cwd = meta.cwd;
     if resolved_agent.is_none() || resolved_cwd.is_none() {
-        let (hc_agent, hc_cwd) = config.hc.get_terminal_context(&address.to_wire()).await;
+        let wire = address.to_wire();
+        let (hc_agent, hc_cwd) = tokio::select! {
+            biased;
+            cleared_val = wait_for_cancel_signal(shutdown.as_mut(), pre_cleared.as_mut()) => {
+                return finish_aborted_request(config, machine, req_id, cleared_val).await;
+            }
+            ctx = config.hc.get_terminal_context(&wire) => ctx,
+        };
         if resolved_agent.is_none() {
             resolved_agent = hc_agent;
         }
         if resolved_cwd.is_none() {
             resolved_cwd = hc_cwd;
         }
+    }
+
+    tokio::select! {
+        biased;
+        cleared_val = wait_for_cancel_signal(shutdown.as_mut(), pre_cleared.as_mut()) => {
+            return finish_aborted_request(config, machine, req_id, cleared_val).await;
+        }
+        _ = std::future::ready(()) => {}
     }
 
     let bridge = EphemeralHttpBridge::bind(req_id).await?;
@@ -1244,19 +1347,8 @@ where
     let cleared_state_w = cleared_state.clone();
     let resolution_res = bridge
         .wait_for_resolution_with_deferred_submit_ack(remaining, async move {
-            match label_cleared {
-                Some(mut cleared_rx) => {
-                    tokio::select! {
-                        _ = shutdown => {}
-                        res = cleared_rx.wait_for(|v| v.is_some()) => {
-                            if let Ok(val) = res {
-                                *cleared_state_w.lock().unwrap_or_else(|p| p.into_inner()) = *val;
-                            }
-                        }
-                    }
-                }
-                None => shutdown.await,
-            }
+            let cleared_val = wait_for_cancel_signal(shutdown, label_cleared.as_mut()).await;
+            *cleared_state_w.lock().unwrap_or_else(|p| p.into_inner()) = cleared_val;
         })
         .await;
     handoff_guard.remove_now();
@@ -1297,27 +1389,33 @@ where
             Ok(())
         }
         Ok((BridgeResolution::Timeout, _)) => {
+            let _ = close_herdr_app_dialog(
+                &config.herdr_app_bin,
+                &config.state_dir,
+                HERDR_APP_CMD_TIMEOUT,
+            )
+            .await;
             send_remote_timeout(config, machine, req_id).await;
             Ok(())
         }
         Err(WatchError::Shutdown) => {
             let cleared_val = *cleared_state.lock().unwrap_or_else(|p| p.into_inner());
-            match cleared_val {
-                None => {
-                    send_remote_cancel(config, machine, req_id, "watch_shutdown").await;
-                    Err(WatchError::Shutdown)
-                }
-                Some(true) => {
-                    send_remote_cancel(config, machine, req_id, "superseded").await;
-                    Ok(())
-                }
-                Some(false) => {
-                    send_remote_cancel(config, machine, req_id, "label_cleared").await;
-                    Ok(())
-                }
-            }
+            let close_timeout = if cleared_val.is_none() {
+                HERDR_APP_SHUTDOWN_CLOSE_TIMEOUT
+            } else {
+                HERDR_APP_CMD_TIMEOUT
+            };
+            let _ = close_herdr_app_dialog(&config.herdr_app_bin, &config.state_dir, close_timeout)
+                .await;
+            finish_aborted_request(config, machine, req_id, cleared_val).await
         }
         Err(err) => {
+            let _ = close_herdr_app_dialog(
+                &config.herdr_app_bin,
+                &config.state_dir,
+                HERDR_APP_CMD_TIMEOUT,
+            )
+            .await;
             send_remote_cancel(config, machine, req_id, "bridge_error").await;
             Err(err)
         }
@@ -1382,9 +1480,14 @@ where
             let mut schedule_retry = false;
             {
                 let mut guard = worker_state.lock().unwrap_or_else(|p| p.into_inner());
+                let was_cleared = guard
+                    .active
+                    .as_ref()
+                    .is_some_and(|(_, _, tx)| tx.borrow().is_some());
                 guard.active = None;
-                // Transient `hc meta` transport failure must allow bounded retry for the same req_id.
-                if matches!(res, Err(WatchError::Remote(_))) {
+                // Transient `hc meta` transport failure must allow bounded retry for the same req_id,
+                // unless the label was already cleared or replaced while in flight.
+                if matches!(res, Err(WatchError::Remote(_))) && !was_cleared {
                     guard.deduper.release(&req_id);
                     schedule_retry = attempt < 1 && !guard.closed;
                 }

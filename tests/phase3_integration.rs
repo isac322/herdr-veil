@@ -26,6 +26,9 @@ struct MockWatchHarness {
     log_file: PathBuf,
     feed_file: PathBuf,
     captured_bridge_addr_file: PathBuf,
+    overlays_file: PathBuf,
+    actions_file: PathBuf,
+    rules_file: PathBuf,
 }
 
 impl MockWatchHarness {
@@ -42,6 +45,9 @@ impl MockWatchHarness {
         let seq_file = root.join("events-seq.txt");
         let captured_bridge_addr_file = root.join("bridge-addr.txt");
         let app_calls_file = root.join("app-calls.txt");
+        let overlays_file = root.join("overlays.json");
+        let actions_file = root.join("app-actions.jsonl");
+        let rules_file = root.join("app-rules.json");
 
         fs::create_dir_all(&runtime_dir).unwrap();
         fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700)).unwrap();
@@ -55,6 +61,9 @@ impl MockWatchHarness {
             "{\"channel\":null,\"seq\":1,\"terminals\":[]}\n",
         )
         .unwrap();
+        fs::write(&overlays_file, "[]").unwrap();
+        fs::write(&actions_file, "").unwrap();
+        fs::write(&rules_file, "{}").unwrap();
 
         let hc_script = format!(
             r#"#!/bin/sh
@@ -80,21 +89,25 @@ case "$cmd" in
     kv="${{2:?}}"
     key="${{kv%%=*}}"
     val="${{kv#*=}}"
+    safe_term="$(printf '%s' "$term" | tr '/' '_')"
+    lbl_file="${{LOG_FILE}}.${{safe_term}}.lbl"
     # Bump seq atomically enough for single-machine tests.
     cur="$(cat "$SEQ_FILE" 2>/dev/null || echo 1)"
     next=$((cur + 1))
     printf '%s\n' "$next" > "$SEQ_FILE"
     if [ -n "$val" ]; then
-      printf '%s\n' "$key=$val" > "${{LOG_FILE}}.lbl"
+      printf '%s\n' "$key=$val" > "$lbl_file"
       printf '{{"jsonrpc":"2.0","method":"event","params":{{"data":{{"labels":{{"%s":"%s"}}}},"seq":%s,"terminal":"%s","type":"labels"}}}}\n' "$key" "$val" "$next" "$term" >> "$FEED_FILE"
     else
-      rm -f "${{LOG_FILE}}.lbl"
+      rm -f "$lbl_file"
       printf '{{"jsonrpc":"2.0","method":"event","params":{{"data":{{"labels":{{}}}},"seq":%s,"terminal":"%s","type":"labels"}}}}\n' "$next" "$term" >> "$FEED_FILE"
     fi
     exit 0
     ;;
   get)
-    lbl="$(cat "${{LOG_FILE}}.lbl" 2>/dev/null || true)"
+    term="${{1:?}}"
+    safe_term="$(printf '%s' "$term" | tr '/' '_')"
+    lbl="$(cat "${{LOG_FILE}}.${{safe_term}}.lbl" 2>/dev/null || true)"
     case "$lbl" in
       *=*)
         k="${{lbl%%=*}}"
@@ -148,6 +161,7 @@ esac
 
         let app_script = format!(
             r#"#!/usr/bin/env python3
+import fcntl
 import json
 import os
 import stat
@@ -157,6 +171,9 @@ import sys
 STATE_FILE = {state_file:?}
 ADDR_FILE = {addr_file:?}
 CALLS_FILE = {calls_file:?}
+OVERLAYS_FILE = {overlays_file:?}
+ACTIONS_FILE = {actions_file:?}
+RULES_FILE = {rules_file:?}
 MODE = {app_mode:?}
 SECRET = {secret_to_submit:?}
 
@@ -166,6 +183,39 @@ with open(CALLS_FILE, "a") as f:
 if MODE == "fail":
     sys.stderr.write("mock herdr-app: ui unavailable\n")
     sys.exit(1)
+
+args = sys.argv[1:]
+
+def record_action(obj):
+    with open(ACTIONS_FILE, "a") as f:
+        f.write(json.dumps(obj) + "\n")
+
+def update_overlays(fn):
+    lock_path = OVERLAYS_FILE + ".lock"
+    with open(lock_path, "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        with open(OVERLAYS_FILE, "r") as f:
+            cur = set(json.load(f))
+        res = fn(cur)
+        with open(OVERLAYS_FILE, "w") as f:
+            json.dump(sorted(cur), f)
+        return res
+
+if len(args) >= 4 and args[0] == "do" and args[1] == "overlay.close" and args[2] == "--id":
+    target_id = args[3]
+    was_open = update_overlays(lambda s: (target_id in s, s.discard(target_id))[0])
+    record_action({{"action": "overlay_close", "id": target_id, "was_open": was_open}})
+    sys.exit(0)
+
+if not (len(args) >= 4 and args[0] == "do" and args[1] == "mod.open" and args[2] == "--name"):
+    sys.stderr.write(f"unexpected herdr-app args: {{args!r}}\n")
+    sys.exit(4)
+
+oid = f"mod-{{args[3]}}"
+toggled_closed = update_overlays(lambda s: (True, s.remove(oid))[0] if oid in s else (False, s.add(oid))[0])
+if toggled_closed:
+    record_action({{"action": "toggled_closed", "id": oid}})
+    sys.exit(0)
 
 st = os.stat(STATE_FILE)
 if stat.S_IMODE(st.st_mode) != 0o600:
@@ -178,19 +228,36 @@ with open(STATE_FILE, "r") as f:
 with open(ADDR_FILE, "w") as f:
     f.write(desc["bridge_url"])
 
-if MODE == "submit":
+purpose = desc.get("purpose", "")
+record_action({{"action": "opened", "id": oid, "req_id": desc["req_id"], "purpose": purpose}})
+
+action_mode = MODE
+if MODE == "rules":
+    with open(RULES_FILE, "r") as rf:
+        rules = json.load(rf)
+    action_mode = rules.get(purpose, "stall")
+
+if action_mode == "stall":
+    sys.exit(0)
+
+close_delay = 0.0
+if action_mode == "submit":
     url = desc["bridge_url"] + "/submit"
     body = json.dumps({{"req_id": desc["req_id"], "fields": {{"password": SECRET}}}})
-elif MODE == "cancel":
+elif action_mode == "slow_submit":
+    url = desc["bridge_url"] + "/submit"
+    body = json.dumps({{"req_id": desc["req_id"], "fields": {{"password": SECRET}}}})
+    close_delay = 0.25
+elif action_mode == "cancel":
     url = desc["bridge_url"] + "/cancel"
     body = json.dumps({{"req_id": desc["req_id"], "reason": "user_cancelled"}})
 else:
-    sys.stderr.write(f"unknown mode {{MODE}}\n")
+    sys.stderr.write(f"unknown mode {{action_mode}}\n")
     sys.exit(3)
 
 poster = """
-import sys, urllib.request
-url, token, body = sys.argv[1], sys.argv[2], sys.argv[3].encode()
+import fcntl, json, sys, time, urllib.request
+url, token, body, ov_path, oid, delay = sys.argv[1], sys.argv[2], sys.argv[3].encode(), sys.argv[4], sys.argv[5], float(sys.argv[6])
 req = urllib.request.Request(
     url,
     data=body,
@@ -199,10 +266,19 @@ req = urllib.request.Request(
 )
 with urllib.request.urlopen(req, timeout=5) as resp:
     assert resp.status == 200
+if delay > 0:
+    time.sleep(delay)
+with open(ov_path + ".lock", "w") as lf:
+    fcntl.flock(lf, fcntl.LOCK_EX)
+    with open(ov_path, "r") as f:
+        s = set(json.load(f))
+    s.discard(oid)
+    with open(ov_path, "w") as f:
+        json.dump(sorted(s), f)
 """
 
 subprocess.Popen(
-    [sys.executable, "-c", poster, url, desc["token"], body],
+    [sys.executable, "-c", poster, url, desc["token"], body, OVERLAYS_FILE, oid, str(close_delay)],
     stdin=subprocess.DEVNULL,
     stdout=subprocess.DEVNULL,
     stderr=subprocess.DEVNULL,
@@ -212,6 +288,9 @@ subprocess.Popen(
             state_file = state_dir.join(UI_REQUEST_FILENAME).to_string_lossy(),
             addr_file = captured_bridge_addr_file.to_string_lossy(),
             calls_file = app_calls_file.to_string_lossy(),
+            overlays_file = overlays_file.to_string_lossy(),
+            actions_file = actions_file.to_string_lossy(),
+            rules_file = rules_file.to_string_lossy(),
         );
         fs::write(&herdr_app_bin, app_script).unwrap();
         fs::set_permissions(&herdr_app_bin, fs::Permissions::from_mode(0o755)).unwrap();
@@ -225,7 +304,50 @@ subprocess.Popen(
             log_file,
             feed_file,
             captured_bridge_addr_file,
+            overlays_file,
+            actions_file,
+            rules_file,
         }
+    }
+
+    fn set_rules(&self, rules: &str) {
+        fs::write(&self.rules_file, rules).unwrap();
+    }
+
+    fn read_actions(&self) -> String {
+        fs::read_to_string(&self.actions_file).unwrap_or_default()
+    }
+
+    fn read_overlays(&self) -> String {
+        fs::read_to_string(&self.overlays_file).unwrap_or_default()
+    }
+
+    fn wait_for_watch_ready(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if self.read_log().contains("ARGV: [events] [--json]") {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        panic!(
+            "watch never started hc events; hc.log:\n{}",
+            self.read_log()
+        );
+    }
+
+    fn wait_for_action(&self, needle: &str, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if self.read_actions().contains(needle) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!(
+            "timed out waiting for app action {needle:?}; actions:\n{}",
+            self.read_actions()
+        );
     }
 
     fn apply_env(&self, cmd: &mut StdCommand) {
@@ -487,10 +609,14 @@ fn watch_deduplicates_repeated_events_for_same_req_id() {
         "dedupe-secret\n"
     );
 
-    // Give watcher a brief moment to process the duplicate event and verify herdr-app was called only once.
+    // Give watcher a brief moment to process the duplicate event and verify mod.open was called only once.
     std::thread::sleep(Duration::from_millis(150));
     let calls = fs::read_to_string(h.root.join("app-calls.txt")).unwrap();
-    assert_eq!(calls.lines().count(), 1, "app calls:\n{calls}");
+    let open_calls: Vec<&str> = calls
+        .lines()
+        .filter(|line| line.starts_with("do mod.open "))
+        .collect();
+    assert_eq!(open_calls.len(), 1, "app calls:\n{calls}");
 
     watch_child.terminate();
 }
@@ -914,5 +1040,557 @@ esac
 
     h.wait_until_clean(Duration::from_secs(5));
     let _ = &mut listener;
+    watch_child.terminate();
+}
+
+#[test]
+fn watch_e2e_same_terminal_replacement_closes_overlay_and_opens_replacement() {
+    let h = MockWatchHarness::new("replace_ab", "rules", "replace-secret-b");
+    h.set_rules(r#"{"Prompt A":"stall","Prompt B":"submit"}"#);
+
+    let mut watch_cmd = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut watch_cmd);
+    watch_cmd
+        .arg("watch")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut watch_child = ChildGuard::spawn(watch_cmd);
+    h.wait_for_watch_ready(Duration::from_secs(10));
+
+    let mut ask_a = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut ask_a);
+    ask_a
+        .env("HC_TERMINAL_ID", "t90")
+        .args([
+            "ask",
+            "--purpose",
+            "Prompt A",
+            "--field",
+            "password",
+            "--timeout",
+            "15",
+            "--env",
+            "password=PW",
+            "--",
+            "true",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child_a = ask_a.spawn().unwrap();
+
+    h.wait_for_action(r#""purpose": "Prompt A""#, Duration::from_secs(10));
+
+    let mut ask_b = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut ask_b);
+    ask_b
+        .env("HC_TERMINAL_ID", "t90")
+        .args([
+            "ask",
+            "--purpose",
+            "Prompt B",
+            "--field",
+            "password",
+            "--timeout",
+            "10",
+            "--env",
+            "password=PW",
+            "--",
+            "sh",
+            "-c",
+            "printf 'got=%s\\n' \"$PW\"",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out_b = ask_b.output().unwrap();
+    let out_a = child_a.wait_with_output().unwrap();
+
+    assert_eq!(out_a.status.code(), Some(1));
+    assert!(
+        out_b.status.success(),
+        "ask B failed: stderr={}",
+        String::from_utf8_lossy(&out_b.stderr)
+    );
+    assert_eq!(String::from_utf8(out_b.stdout).unwrap(), "got=[REDACTED]\n");
+
+    h.wait_until_clean(Duration::from_secs(3));
+    let actions = h.read_actions();
+    assert!(
+        !actions.contains("toggled_closed"),
+        "mod.open toggled overlay closed:\n{actions}"
+    );
+    assert!(
+        actions.contains(r#""purpose": "Prompt B""#),
+        "Prompt B never opened:\n{actions}"
+    );
+    assert_eq!(h.read_overlays(), "[]");
+    assert!(h.read_log().contains("[--cancel] [--reason] [superseded]"));
+
+    watch_child.terminate();
+}
+
+#[test]
+fn watch_e2e_rapid_multi_replacement_settles_on_latest_request() {
+    let h = MockWatchHarness::new("replace_abc", "rules", "replace-secret-c");
+    h.set_rules(r#"{"Prompt A":"stall","Prompt B":"stall","Prompt C":"submit"}"#);
+
+    let mut watch_cmd = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut watch_cmd);
+    watch_cmd
+        .arg("watch")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut watch_child = ChildGuard::spawn(watch_cmd);
+    h.wait_for_watch_ready(Duration::from_secs(10));
+
+    let spawn_ask = |purpose: &str, timeout: &str, cmd: &[&str]| {
+        let mut c = StdCommand::new(herdr_veil_bin());
+        h.apply_env(&mut c);
+        c.env("HC_TERMINAL_ID", "t91")
+            .args([
+                "ask",
+                "--purpose",
+                purpose,
+                "--field",
+                "password",
+                "--timeout",
+                timeout,
+                "--env",
+                "password=PW",
+                "--",
+            ])
+            .args(cmd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        c.spawn().unwrap()
+    };
+
+    let child_a = spawn_ask("Prompt A", "15", &["true"]);
+    h.wait_for_action(r#""purpose": "Prompt A""#, Duration::from_secs(10));
+
+    let child_b = spawn_ask("Prompt B", "15", &["true"]);
+    // Wait until B has published its veil.req label before firing C.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let count = h
+            .read_log()
+            .lines()
+            .filter(|l| l.contains("[label] [t91] [veil.req=req_"))
+            .count();
+        if count >= 2 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "B never set veil.req");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let child_c = spawn_ask("Prompt C", "10", &["sh", "-c", "printf 'c=%s\\n' \"$PW\""]);
+
+    let out_c = child_c.wait_with_output().unwrap();
+    let out_b = child_b.wait_with_output().unwrap();
+    let out_a = child_a.wait_with_output().unwrap();
+
+    assert_eq!(out_a.status.code(), Some(1));
+    assert_eq!(out_b.status.code(), Some(1));
+    assert!(
+        out_c.status.success(),
+        "ask C failed: stderr={}",
+        String::from_utf8_lossy(&out_c.stderr)
+    );
+    assert_eq!(String::from_utf8(out_c.stdout).unwrap(), "c=[REDACTED]\n");
+
+    h.wait_until_clean(Duration::from_secs(3));
+    let actions = h.read_actions();
+    assert!(!actions.contains("toggled_closed"), "{actions}");
+    assert!(actions.contains(r#""purpose": "Prompt C""#), "{actions}");
+    assert_eq!(h.read_overlays(), "[]");
+
+    watch_child.terminate();
+}
+
+#[test]
+fn watch_e2e_replaced_dialog_supports_cancel_and_timeout() {
+    let h = MockWatchHarness::new("replace_cancel_to", "rules", "unused");
+    h.set_rules(r#"{"A1":"stall","B1":"cancel","A2":"stall","B2":"stall"}"#);
+
+    let mut watch_cmd = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut watch_cmd);
+    watch_cmd
+        .arg("watch")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut watch_child = ChildGuard::spawn(watch_cmd);
+    h.wait_for_watch_ready(Duration::from_secs(10));
+
+    let spawn_ask = |purpose: &str, timeout: &str| {
+        let mut c = StdCommand::new(herdr_veil_bin());
+        h.apply_env(&mut c);
+        c.env("HC_TERMINAL_ID", "t92")
+            .args([
+                "ask",
+                "--purpose",
+                purpose,
+                "--field",
+                "password",
+                "--timeout",
+                timeout,
+                "--env",
+                "password=PW",
+                "--",
+                "true",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        c.spawn().unwrap()
+    };
+
+    // 1. Replacement dialog B1 cancelled by user.
+    let a1 = spawn_ask("A1", "15");
+    h.wait_for_action(r#""purpose": "A1""#, Duration::from_secs(10));
+    let b1 = spawn_ask("B1", "10");
+    assert_eq!(a1.wait_with_output().unwrap().status.code(), Some(1));
+    assert_eq!(b1.wait_with_output().unwrap().status.code(), Some(1));
+    h.wait_until_clean(Duration::from_secs(5));
+    assert_eq!(h.read_overlays(), "[]");
+
+    // 2. Replacement dialog B2 times out cleanly and closes its overlay.
+    let a2 = spawn_ask("A2", "15");
+    h.wait_for_action(r#""purpose": "A2""#, Duration::from_secs(10));
+    let b2 = spawn_ask("B2", "1");
+    assert_eq!(a2.wait_with_output().unwrap().status.code(), Some(1));
+    assert_eq!(b2.wait_with_output().unwrap().status.code(), Some(1));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.read_overlays() != "[]" && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(h.read_overlays(), "[]");
+    h.wait_until_clean(Duration::from_secs(5));
+    let actions = h.read_actions();
+    assert!(!actions.contains("toggled_closed"), "{actions}");
+    assert!(actions.contains(r#""purpose": "B1""#), "{actions}");
+    assert!(actions.contains(r#""purpose": "B2""#), "{actions}");
+
+    watch_child.terminate();
+}
+
+#[test]
+fn watch_e2e_label_cleared_and_stale_overlay_close_cleanly() {
+    let h = MockWatchHarness::new("stale_and_clear", "rules", "after-clear-secret");
+    h.set_rules(r#"{"Prompt A":"stall","Prompt B":"submit"}"#);
+    // Simulate a leftover mod-herdr-veil overlay already open in herdr-app.
+    fs::write(&h.overlays_file, r#"["mod-herdr-veil"]"#).unwrap();
+
+    let mut watch_cmd = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut watch_cmd);
+    watch_cmd
+        .arg("watch")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut watch_child = ChildGuard::spawn(watch_cmd);
+    h.wait_for_watch_ready(Duration::from_secs(10));
+
+    let mut ask_a_cmd = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut ask_a_cmd);
+    ask_a_cmd
+        .env("HC_TERMINAL_ID", "t93")
+        .args([
+            "ask",
+            "--purpose",
+            "Prompt A",
+            "--field",
+            "password",
+            "--timeout",
+            "15",
+            "--env",
+            "password=PW",
+            "--",
+            "true",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child_a = ask_a_cmd.spawn().unwrap();
+    h.wait_for_action(r#""purpose": "Prompt A""#, Duration::from_secs(10));
+
+    // Terminate A (simulating Ctrl+C), triggering Cleard { replaced: false }.
+    let _ = StdCommand::new("kill")
+        .args(["-TERM", &child_a.id().to_string()])
+        .status();
+    let _ = child_a.wait();
+
+    h.wait_until_clean(Duration::from_secs(5));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.read_overlays() != "[]" && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(h.read_overlays(), "[]");
+
+    let mut ask_b = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut ask_b);
+    ask_b
+        .env("HC_TERMINAL_ID", "t93")
+        .args([
+            "ask",
+            "--purpose",
+            "Prompt B",
+            "--field",
+            "password",
+            "--timeout",
+            "10",
+            "--env",
+            "password=PW",
+            "--",
+            "sh",
+            "-c",
+            "printf 'ok=%s\\n' \"$PW\"",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out_b = ask_b.output().unwrap();
+    assert!(out_b.status.success());
+    assert_eq!(String::from_utf8(out_b.stdout).unwrap(), "ok=[REDACTED]\n");
+    assert!(!h.read_actions().contains("toggled_closed"));
+
+    watch_child.terminate();
+}
+
+#[test]
+fn watch_e2e_pre_dialog_replacement_aborts_without_opening_or_retrying_old() {
+    let h = MockWatchHarness::new("predialog", "rules", "predialog-secret");
+    h.set_rules(r#"{"Prompt A":"submit","Prompt B":"submit"}"#);
+
+    let meta_started = h.root.join("meta-a-started");
+    let meta_release = h.root.join("meta-a-release");
+    let slow_hc = h.root.join("hc-slow-meta");
+    let orig_hc = fs::read_to_string(&h.hc_bin).unwrap();
+    let patched = orig_hc.replace(
+        "    if [ \"$stdin_mode\" -eq 1 ]; then\n      exec \"$@\"\n    else\n      exec \"$@\" </dev/null\n    fi",
+        &format!(
+            r#"    if [ "${{2:-}}" = "meta" ] && [ ! -f "{started}" ]; then
+      touch "{started}"
+      i=0
+      while [ ! -f "{release}" ] && [ "$i" -lt 150 ]; do
+        sleep 0.02
+        i=$((i + 1))
+      done
+    fi
+    if [ "$stdin_mode" -eq 1 ]; then
+      exec "$@"
+    else
+      exec "$@" </dev/null
+    fi"#,
+            started = meta_started.display(),
+            release = meta_release.display(),
+        ),
+    );
+    fs::write(&slow_hc, patched).unwrap();
+    fs::set_permissions(&slow_hc, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut watch_cmd = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut watch_cmd);
+    watch_cmd
+        .env("HERDR_VEIL_HC_BIN", &slow_hc)
+        .arg("watch")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut watch_child = ChildGuard::spawn(watch_cmd);
+    h.wait_for_watch_ready(Duration::from_secs(10));
+
+    let mut ask_a = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut ask_a);
+    ask_a
+        .env("HERDR_VEIL_HC_BIN", &slow_hc)
+        .env("HC_TERMINAL_ID", "t94")
+        .args([
+            "ask",
+            "--purpose",
+            "Prompt A",
+            "--field",
+            "password",
+            "--timeout",
+            "15",
+            "--env",
+            "password=PW",
+            "--",
+            "true",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child_a = ask_a.spawn().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !meta_started.exists() {
+        assert!(Instant::now() < deadline, "meta A never started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Fire B while A's meta lookup is still in flight, then release A's meta.
+    let mut ask_b = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut ask_b);
+    ask_b
+        .env("HERDR_VEIL_HC_BIN", &slow_hc)
+        .env("HC_TERMINAL_ID", "t94")
+        .args([
+            "ask",
+            "--purpose",
+            "Prompt B",
+            "--field",
+            "password",
+            "--timeout",
+            "10",
+            "--env",
+            "password=PW",
+            "--",
+            "sh",
+            "-c",
+            "printf 'b=%s\\n' \"$PW\"",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child_b = ask_b.spawn().unwrap();
+
+    let d2 = Instant::now() + Duration::from_secs(10);
+    loop {
+        let count = h
+            .read_log()
+            .lines()
+            .filter(|l| l.contains("[label] [t94] [veil.req=req_"))
+            .count();
+        if count >= 2 {
+            break;
+        }
+        assert!(Instant::now() < d2, "B never replaced label");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    fs::write(&meta_release, "1").unwrap();
+
+    let out_a = child_a.wait_with_output().unwrap();
+    let out_b = child_b.wait_with_output().unwrap();
+    assert_eq!(out_a.status.code(), Some(1));
+    assert!(out_b.status.success());
+    assert_eq!(String::from_utf8(out_b.stdout).unwrap(), "b=[REDACTED]\n");
+
+    // Wait past the 300ms retry window and verify Prompt A was never opened or retried.
+    std::thread::sleep(Duration::from_millis(450));
+    let actions = h.read_actions();
+    assert!(
+        !actions.contains(r#""purpose": "Prompt A""#),
+        "Prompt A should not have opened:\n{actions}"
+    );
+    assert!(actions.contains(r#""purpose": "Prompt B""#), "{actions}");
+
+    watch_child.terminate();
+}
+
+#[test]
+fn watch_e2e_queued_request_after_slow_submit_close_opens_cleanly() {
+    let h = MockWatchHarness::new("slow_close_queue", "rules", "queued-secret");
+    let submit_gate = h.root.join("submit-a-gate");
+    let app_bin = h.herdr_app_bin.clone();
+    let orig_app = fs::read_to_string(&app_bin).unwrap();
+    let patched_app = orig_app.replace(
+        "if action_mode == \"slow_submit\":\n    url = desc[\"bridge_url\"] + \"/submit\"\n    body = json.dumps({\"req_id\": desc[\"req_id\"], \"fields\": {\"password\": SECRET}})\n    close_delay = 0.25",
+        &format!(
+            r#"if action_mode == "slow_submit":
+    url = desc["bridge_url"] + "/submit"
+    body = json.dumps({{"req_id": desc["req_id"], "fields": {{"password": SECRET}}}})
+    close_delay = 0.35
+    import time as _t
+    while not os.path.exists({gate:?}):
+        _t.sleep(0.01)"#,
+            gate = submit_gate.to_string_lossy(),
+        ),
+    );
+    fs::write(&app_bin, patched_app).unwrap();
+    h.set_rules(r#"{"Prompt A":"slow_submit","Prompt B":"submit"}"#);
+
+    let mut watch_cmd = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut watch_cmd);
+    watch_cmd
+        .arg("watch")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut watch_child = ChildGuard::spawn(watch_cmd);
+    h.wait_for_watch_ready(Duration::from_secs(10));
+
+    let mut ask_a = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut ask_a);
+    ask_a
+        .env("HC_TERMINAL_ID", "t95")
+        .args([
+            "ask",
+            "--purpose",
+            "Prompt A",
+            "--field",
+            "password",
+            "--timeout",
+            "15",
+            "--env",
+            "password=PW",
+            "--",
+            "true",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child_a = ask_a.spawn().unwrap();
+    h.wait_for_action(r#""purpose": "Prompt A""#, Duration::from_secs(10));
+
+    // Queue B on a second terminal t96 while A's dialog is open, then release A's slow submit.
+    let mut ask_b = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut ask_b);
+    ask_b
+        .env("HC_TERMINAL_ID", "t96")
+        .args([
+            "ask",
+            "--purpose",
+            "Prompt B",
+            "--field",
+            "password",
+            "--timeout",
+            "10",
+            "--env",
+            "password=PW",
+            "--",
+            "sh",
+            "-c",
+            "printf 'q=%s\\n' \"$PW\"",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child_b = ask_b.spawn().unwrap();
+
+    let d2 = Instant::now() + Duration::from_secs(10);
+    while !h.read_log().contains("[label] [t96] [veil.req=req_") {
+        assert!(Instant::now() < d2, "B never set veil.req on t96");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    fs::write(&submit_gate, "go").unwrap();
+
+    let out_a = child_a.wait_with_output().unwrap();
+    let out_b = child_b.wait_with_output().unwrap();
+    assert!(out_a.status.success());
+    assert!(
+        out_b.status.success(),
+        "queued B failed: stderr={}",
+        String::from_utf8_lossy(&out_b.stderr)
+    );
+    assert_eq!(String::from_utf8(out_b.stdout).unwrap(), "q=[REDACTED]\n");
+    assert!(!h.read_actions().contains("toggled_closed"));
+
     watch_child.terminate();
 }

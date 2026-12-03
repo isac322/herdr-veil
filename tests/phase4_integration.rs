@@ -152,6 +152,10 @@ MODE = {app_mode:?}
 FIELD = {field_name:?}
 SECRET = {secret_val:?}
 
+args = sys.argv[1:]
+if len(args) >= 2 and args[0] == "do" and args[1] == "overlay.close":
+    sys.exit(0)
+
 with open(STATE_FILE, "r") as f:
     desc = json.load(f)
 
