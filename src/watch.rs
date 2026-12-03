@@ -924,6 +924,14 @@ fi
 exec "$p" "$@""#;
 
 /// Configuration for [`run_watch_loop`] and [`handle_veil_request`].
+///
+/// Both public entry points dispatch GUI control commands through [`WatchConfig::herdr_app_bin`]
+/// so custom `herdr-app` binaries and PATH wrappers retain their configured environment. When an
+/// opaque launcher fails an `overlay.close` ambiguously without host-exit or settlement evidence,
+/// `herdr-veil watch` holds its pending-close guard (emitting a distinct diagnostic) until the
+/// original Herdr GUI has exited and the watcher is restarted; default CLI `herdr-veil watch`
+/// invocations without `HERDR_VEIL_HERDR_APP_BIN` connect directly over the local socket and
+/// capture the host peer identity for automatic recovery once that host exits.
 #[derive(Debug, Clone)]
 pub struct WatchConfig {
     pub hc: HcClient,
@@ -1980,7 +1988,14 @@ where
                         continue;
                     }
                 }
-                return PreCloseOutcome::Failed(WatchError::HerdrAppFailed(msg));
+                let err_msg = if is_carried && host_evidence.is_none() {
+                    format!(
+                        "pending overlay.close guard retained after ambiguous close without host-exit evidence ({msg}); verify that the original Herdr GUI has exited before restarting herdr-veil watch"
+                    )
+                } else {
+                    msg
+                };
+                return PreCloseOutcome::Failed(WatchError::HerdrAppFailed(err_msg));
             }
         }
     }
@@ -3983,10 +3998,19 @@ exit 2
                 tokio::time::Instant::now() + Duration::from_secs(5),
             )
             .await;
-            assert!(
-                matches!(out, PreCloseOutcome::Failed(_)),
-                "status mode {smode} must preserve guard without host-exit evidence"
-            );
+            match out {
+                PreCloseOutcome::Failed(err) => {
+                    let msg = err.to_string();
+                    assert!(
+                        msg.contains("pending overlay.close guard retained")
+                            && msg.contains(
+                                "verify that the original Herdr GUI has exited before restarting"
+                            ),
+                        "expected distinct manual-recovery diagnostic for {smode}, got: {msg}"
+                    );
+                }
+                _ => panic!("status mode {smode} must preserve guard without host-exit evidence"),
+            }
             assert!(pending.is_some());
             assert_eq!(fs::read_to_string(&close_calls).unwrap().lines().count(), 1);
         }

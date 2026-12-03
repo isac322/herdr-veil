@@ -2246,6 +2246,7 @@ fn watch_e2e_unacknowledged_overlay_close_aborts_without_opening_dialog() {
     let h = MockWatchHarness::new("close_ack", "submit", "ack-secret");
     let mode_file = h.root.join("close-mode.txt");
     let status_mode_file = h.root.join("status-mode.txt");
+    let watch_stderr = h.root.join("watch-stderr.log");
     let calls_file = h.app_calls_file.clone();
 
     let mut watch_cmd = StdCommand::new(herdr_veil_bin());
@@ -2256,7 +2257,7 @@ fn watch_e2e_unacknowledged_overlay_close_aborts_without_opening_dialog() {
         .arg("watch")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::from(fs::File::create(&watch_stderr).unwrap()));
     let mut watch_child = ChildGuard::spawn(watch_cmd);
     h.wait_for_watch_ready(Duration::from_secs(10));
 
@@ -2500,6 +2501,13 @@ fn watch_e2e_unacknowledged_overlay_close_aborts_without_opening_dialog() {
     );
 
     watch_child.terminate();
+    let stderr_log = fs::read_to_string(&watch_stderr).unwrap_or_default();
+    assert!(
+        stderr_log.contains("pending overlay.close guard retained")
+            && stderr_log
+                .contains("verify that the original Herdr GUI has exited before restarting"),
+        "expected distinct manual-recovery diagnostic in watch stderr, got:\n{stderr_log}"
+    );
 }
 
 #[test]
