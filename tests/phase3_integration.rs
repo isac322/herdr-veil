@@ -257,6 +257,25 @@ fn fnv1a_64_pair(a: &[u8], b: &[u8]) -> u64 {
     hash
 }
 
+#[cfg(target_os = "macos")]
+fn has_allow_acl(path: &Path) -> Result<bool, String> {
+    let out = StdCommand::new("/bin/ls")
+        .args(["-lde", "--"])
+        .arg(path)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|err| format!("ls -lde {}: {err}", path.display()))?;
+    if !out.status.success() {
+        return Err(format!("ls -lde {} failed: {}", path.display(), out.status));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(text
+        .lines()
+        .skip(1)
+        .any(|line| line.split_whitespace().any(|tok| tok == "allow")))
+}
+
 fn check_trusted_dir_meta(path: &Path, euid: u32) -> Result<bool, String> {
     let meta =
         fs::symlink_metadata(path).map_err(|err| format!("metadata {}: {err}", path.display()))?;
@@ -267,7 +286,14 @@ fn check_trusted_dir_meta(path: &Path, euid: u32) -> Result<bool, String> {
     let mode = meta.permissions().mode();
     let owner_trusted = owner == euid || owner == 0;
     let writers_protected = (mode & 0o022) == 0 || (mode & 0o1000) != 0;
-    Ok(owner_trusted && writers_protected)
+    if !(owner_trusted && writers_protected) {
+        return Ok(false);
+    }
+    #[cfg(target_os = "macos")]
+    if has_allow_acl(path)? {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 fn verify_or_create_trusted_base(candidate: &Path, euid: u32) -> Option<PathBuf> {
@@ -323,18 +349,25 @@ fn verify_or_create_trusted_base(candidate: &Path, euid: u32) -> Option<PathBuf>
     Some(cur)
 }
 
-fn trusted_cache_parent(euid: u32) -> PathBuf {
+fn trusted_cache_candidates(euid: u32) -> Vec<PathBuf> {
     let candidates = [
         option_env!("CARGO_TARGET_TMPDIR").map(PathBuf::from),
         Some(std::env::temp_dir()),
         Some(PathBuf::from("/tmp")),
     ];
+    let mut out = Vec::new();
     for candidate in candidates.into_iter().flatten() {
-        if let Some(trusted) = verify_or_create_trusted_base(&candidate, euid) {
-            return trusted;
+        if let Some(trusted) = verify_or_create_trusted_base(&candidate, euid)
+            && !out.contains(&trusted)
+        {
+            out.push(trusted);
         }
     }
-    panic!("no trusted parent directory available for mock executable cache");
+    assert!(
+        !out.is_empty(),
+        "no trusted parent directory available for mock executable cache"
+    );
+    out
 }
 
 struct StageDirGuard(PathBuf);
@@ -345,35 +378,57 @@ impl Drop for StageDirGuard {
     }
 }
 
-fn create_exclusive_stage_dir(parent: &Path, expected_uid: u32) -> PathBuf {
+fn create_exclusive_named_dir(parent: &Path, prefix: &str, expected_uid: u32) -> PathBuf {
     for _ in 0..64 {
         let seq = P3_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let stage = parent.join(format!("stage.{}.{}.{seq}", std::process::id(), nanos));
-        match fs::DirBuilder::new().mode(0o700).create(&stage) {
+        let dir = parent.join(format!("{prefix}.{}.{}.{seq}", std::process::id(), nanos));
+        match fs::DirBuilder::new().mode(0o700).create(&dir) {
             Ok(()) => {
-                let meta = fs::symlink_metadata(&stage).unwrap();
+                let meta = fs::symlink_metadata(&dir).unwrap();
                 assert!(
                     !meta.file_type().is_symlink()
                         && meta.is_dir()
                         && meta.uid() == expected_uid
                         && (meta.permissions().mode() & 0o777) == 0o700,
-                    "created stage dir {} has unexpected metadata",
-                    stage.display()
+                    "created dir {} has unexpected metadata",
+                    dir.display()
                 );
-                return stage;
+                assert!(
+                    check_trusted_dir_meta(&dir, expected_uid).unwrap_or(false),
+                    "created dir {} failed trust checks",
+                    dir.display()
+                );
+                return dir;
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => panic!("failed to create staging dir {}: {err}", stage.display()),
+            Err(err) => panic!("failed to create dir {}: {err}", dir.display()),
         }
     }
     panic!(
-        "exhausted retries creating exclusive staging dir under {}",
+        "exhausted retries creating exclusive dir under {}",
         parent.display()
     );
+}
+
+fn write_isolated_executable(dst: &Path, content: &str) {
+    let mut writer = StdCommand::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 0755 \"$1\"", "sh"])
+        .arg(dst)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writer
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(content.as_bytes())
+        .unwrap();
+    let write_status = writer.wait().unwrap();
+    assert!(write_status.success(), "failed to write {}", dst.display());
 }
 
 fn verify_trusted_executable(dst: &Path, expected_content: &str, expected_uid: u32) -> bool {
@@ -395,37 +450,7 @@ fn verify_trusted_executable(dst: &Path, expected_content: &str, expected_uid: u
     fs::read(dst).ok().as_deref() == Some(expected_content.as_bytes())
 }
 
-fn install_executable_once(dst: &Path, content: &str, expected_uid: u32) {
-    if !verify_trusted_executable(dst, content, expected_uid) {
-        let parent = dst.parent().expect("script path has parent");
-        let stage = StageDirGuard(create_exclusive_stage_dir(parent, expected_uid));
-        let tmp = stage.0.join("bin");
-        let mut writer = StdCommand::new("/bin/sh")
-            .args(["-c", "cat > \"$1\" && chmod 0755 \"$1\"", "sh"])
-            .arg(&tmp)
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap();
-        writer
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(content.as_bytes())
-            .unwrap();
-        let write_status = writer.wait().unwrap();
-        assert!(write_status.success(), "failed to write {}", tmp.display());
-        match fs::hard_link(&tmp, dst) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                assert!(
-                    verify_trusted_executable(dst, content, expected_uid),
-                    "existing cached mock executable {} failed verification",
-                    dst.display()
-                );
-            }
-            Err(err) => panic!("failed to install mock script {}: {err}", dst.display()),
-        }
-    }
+fn warmup_executable(dst: &Path) {
     let status = StdCommand::new(dst)
         .env("HV_MOCK_WARMUP", "1")
         .stdin(Stdio::null())
@@ -436,18 +461,79 @@ fn install_executable_once(dst: &Path, content: &str, expected_uid: u32) {
     assert!(status.success(), "warmup failed for {}", dst.display());
 }
 
+fn try_install_shared_executable(
+    dst: &Path,
+    content: &str,
+    expected_uid: u32,
+) -> Result<(), String> {
+    if !verify_trusted_executable(dst, content, expected_uid) {
+        let parent = dst.parent().expect("script path has parent");
+        let stage = StageDirGuard(create_exclusive_named_dir(parent, "stage", expected_uid));
+        let tmp = stage.0.join("bin");
+        write_isolated_executable(&tmp, content);
+        match fs::hard_link(&tmp, dst) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                assert!(
+                    verify_trusted_executable(dst, content, expected_uid),
+                    "existing cached mock executable {} failed verification",
+                    dst.display()
+                );
+            }
+            Err(err) => return Err(format!("hard_link {}: {err}", dst.display())),
+        }
+    }
+    warmup_executable(dst);
+    Ok(())
+}
+
+fn install_private_executable(dst: &Path, content: &str, expected_uid: u32) {
+    let parent = dst.parent().expect("script path has parent");
+    let stage = StageDirGuard(create_exclusive_named_dir(parent, "stage", expected_uid));
+    let tmp = stage.0.join("bin");
+    write_isolated_executable(&tmp, content);
+    fs::rename(&tmp, dst).unwrap();
+    assert!(
+        verify_trusted_executable(dst, content, expected_uid),
+        "private mock executable {} failed verification",
+        dst.display()
+    );
+    warmup_executable(dst);
+}
+
 fn shared_mock_scripts() -> &'static SharedMockScripts {
     static SCRIPTS: OnceLock<SharedMockScripts> = OnceLock::new();
     SCRIPTS.get_or_init(|| {
         let euid = effective_uid();
-        let base = trusted_cache_parent(euid);
+        let candidates = trusted_cache_candidates(euid);
         let tag = fnv1a_64_pair(SHARED_HC_SCRIPT.as_bytes(), SHARED_APP_SCRIPT.as_bytes());
-        let dir = base.join(format!("hv-p3-scripts-{euid}-{tag:016x}"));
-        ensure_runtime_dir(&dir).unwrap();
-        let hc_bin = dir.join("hc");
-        let herdr_app_bin = dir.join("herdr-app");
-        install_executable_once(&hc_bin, SHARED_HC_SCRIPT, euid);
-        install_executable_once(&herdr_app_bin, SHARED_APP_SCRIPT, euid);
+        for base in &candidates {
+            let dir = base.join(format!("hv-p3-scripts-{euid}-{tag:016x}"));
+            if ensure_runtime_dir(&dir).is_err()
+                || !check_trusted_dir_meta(&dir, euid).unwrap_or(false)
+            {
+                continue;
+            }
+            let hc_bin = dir.join("hc");
+            let herdr_app_bin = dir.join("herdr-app");
+            if try_install_shared_executable(&hc_bin, SHARED_HC_SCRIPT, euid).is_ok()
+                && try_install_shared_executable(&herdr_app_bin, SHARED_APP_SCRIPT, euid).is_ok()
+            {
+                return SharedMockScripts {
+                    hc_bin,
+                    herdr_app_bin,
+                };
+            }
+        }
+        let priv_dir = create_exclusive_named_dir(
+            &candidates[0],
+            &format!("hv-p3-priv-{euid}-{tag:016x}"),
+            euid,
+        );
+        let hc_bin = priv_dir.join("hc");
+        let herdr_app_bin = priv_dir.join("herdr-app");
+        install_private_executable(&hc_bin, SHARED_HC_SCRIPT, euid);
+        install_private_executable(&herdr_app_bin, SHARED_APP_SCRIPT, euid);
         SharedMockScripts {
             hc_bin,
             herdr_app_bin,
