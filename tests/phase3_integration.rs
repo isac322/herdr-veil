@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -17,97 +18,115 @@ use herdr_veil::watch::{
 
 static P3_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-struct MockWatchHarness {
-    root: PathBuf,
-    runtime_dir: PathBuf,
-    state_dir: PathBuf,
-    hc_bin: PathBuf,
-    herdr_app_bin: PathBuf,
-    log_file: PathBuf,
-    feed_file: PathBuf,
-    captured_bridge_addr_file: PathBuf,
-}
-
-impl MockWatchHarness {
-    fn new(name: &str, app_mode: &str, secret_to_submit: &str) -> Self {
-        let seq = P3_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let root = PathBuf::from(format!("/tmp/hv-p3-{name}-{pid}-{seq}"));
-        let runtime_dir = root.join("run");
-        let state_dir = root.join("state");
-        let hc_bin = root.join("hc");
-        let herdr_app_bin = root.join("herdr-app");
-        let log_file = root.join("hc.log");
-        let feed_file = root.join("events-feed.jsonl");
-        let seq_file = root.join("events-seq.txt");
-        let captured_bridge_addr_file = root.join("bridge-addr.txt");
-        let app_calls_file = root.join("app-calls.txt");
-
-        fs::create_dir_all(&runtime_dir).unwrap();
-        fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::create_dir_all(&state_dir).unwrap();
-        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
-
-        fs::write(&log_file, "").unwrap();
-        fs::write(&seq_file, "1\n").unwrap();
-        fs::write(
-            &feed_file,
-            "{\"channel\":null,\"seq\":1,\"terminals\":[]}\n",
-        )
-        .unwrap();
-
-        let hc_script = format!(
-            r#"#!/bin/sh
+const SHARED_HC_SCRIPT: &str = r#"#!/bin/sh
 set -eu
-LOG_FILE="{log_path}"
-FEED_FILE="{feed_path}"
-SEQ_FILE="{seq_path}"
+if [ "${HV_MOCK_WARMUP:-0}" = "1" ]; then
+  exit 0
+fi
 
-line="ARGV:"
-for a in "$@"; do
-  line="$line [$a]"
-done
-printf '%s\n' "$line" >> "$LOG_FILE"
+LOG_FILE="${HV_MOCK_LOG:?}"
+FEED_FILE="${HV_MOCK_FEED:?}"
+SEQ_FILE="${HV_MOCK_SEQ:?}"
+EVENTS_MODE="${HV_MOCK_EVENTS_MODE:-normal}"
+EXEC_MODE="${HV_MOCK_EXEC_MODE:-normal}"
 
-cmd="${{1:-}}"
+if [ "$EVENTS_MODE" != "reconnect" ]; then
+  line="ARGV:"
+  for a in "$@"; do
+    line="$line [$a]"
+  done
+  printf '%s\n' "$line" >> "$LOG_FILE"
+fi
+
+cmd="${1:-}"
 shift || true
 case "$cmd" in
   events)
-    exec tail -n +1 -f "$FEED_FILE"
+    case "$EVENTS_MODE" in
+      normal)
+        exec tail -n +1 -f "$FEED_FILE"
+        ;;
+      flood)
+        awk 'BEGIN { s = ""; for (i = 0; i < 2000; i++) s = s "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE"; print s }' >&2
+        exec tail -n +1 -f "$FEED_FILE"
+        ;;
+      reconnect)
+        COUNT_FILE="${HV_MOCK_COUNT_FILE:?}"
+        REQ_ID="${HV_MOCK_RECON_REQ_ID:?}"
+        TERM_ADDR="${HV_MOCK_RECON_TERM:?}"
+        LABEL_KEY="${HV_MOCK_RECON_LABEL:?}"
+        DISCONNECT_FILE="${HV_MOCK_DISCONNECT_FILE:?}"
+        cur="$(cat "$COUNT_FILE" 2>/dev/null || echo 0)"
+        next=$((cur + 1))
+        printf '%s\n' "$next" > "$COUNT_FILE"
+        if [ "$next" -eq 1 ]; then
+          printf '{"seq":1,"terminals":[{"address":"%s","labels":{"%s":"%s"}}]}\n' "$TERM_ADDR" "$LABEL_KEY" "$REQ_ID"
+          i=0
+          while [ ! -f "$DISCONNECT_FILE" ] && [ "$i" -lt 250 ]; do
+            sleep 0.02
+            i=$((i + 1))
+          done
+          exit 0
+        else
+          printf '{"seq":1,"terminals":[{"address":"%s","labels":{}}]}\n' "$TERM_ADDR"
+          exec tail -n +1 -f "$FEED_FILE"
+        fi
+        ;;
+      *)
+        echo "mock hc: unsupported events mode $EVENTS_MODE" >&2
+        exit 2
+        ;;
+    esac
     ;;
   label)
-    term="${{1:?}}"
-    kv="${{2:?}}"
-    key="${{kv%%=*}}"
-    val="${{kv#*=}}"
-    # Bump seq atomically enough for single-machine tests.
+    if [ "${HV_MOCK_UNKNOWN_OK:-0}" = "1" ]; then
+      exit 0
+    fi
+    term="${1:?}"
+    kv="${2:?}"
+    key="${kv%%=*}"
+    val="${kv#*=}"
     cur="$(cat "$SEQ_FILE" 2>/dev/null || echo 1)"
     next=$((cur + 1))
     printf '%s\n' "$next" > "$SEQ_FILE"
     if [ -n "$val" ]; then
-      printf '%s\n' "$key=$val" > "${{LOG_FILE}}.lbl"
-      printf '{{"jsonrpc":"2.0","method":"event","params":{{"data":{{"labels":{{"%s":"%s"}}}},"seq":%s,"terminal":"%s","type":"labels"}}}}\n' "$key" "$val" "$next" "$term" >> "$FEED_FILE"
+      printf '%s\n' "$key=$val" > "${LOG_FILE}.lbl"
+      printf '{"jsonrpc":"2.0","method":"event","params":{"data":{"labels":{"%s":"%s"}},"seq":%s,"terminal":"%s","type":"labels"}}\n' "$key" "$val" "$next" "$term" >> "$FEED_FILE"
     else
-      rm -f "${{LOG_FILE}}.lbl"
-      printf '{{"jsonrpc":"2.0","method":"event","params":{{"data":{{"labels":{{}}}},"seq":%s,"terminal":"%s","type":"labels"}}}}\n' "$next" "$term" >> "$FEED_FILE"
+      rm -f "${LOG_FILE}.lbl"
+      printf '{"jsonrpc":"2.0","method":"event","params":{"data":{"labels":{}},"seq":%s,"terminal":"%s","type":"labels"}}\n' "$next" "$term" >> "$FEED_FILE"
     fi
     exit 0
     ;;
   get)
-    lbl="$(cat "${{LOG_FILE}}.lbl" 2>/dev/null || true)"
+    if [ "${HV_MOCK_UNKNOWN_OK:-0}" = "1" ]; then
+      exit 0
+    fi
+    lbl="$(cat "${LOG_FILE}.lbl" 2>/dev/null || true)"
     case "$lbl" in
       *=*)
-        k="${{lbl%%=*}}"
-        v="${{lbl#*=}}"
-        printf '{{"labels":{{"%s":"%s"}}}}\n' "$k" "$v"
+        k="${lbl%%=*}"
+        v="${lbl#*=}"
+        printf '{"labels":{"%s":"%s"}}\n' "$k" "$v"
         ;;
       *)
-        printf '{{"labels":{{}}}}\n'
+        printf '{"labels":{}}\n'
         ;;
     esac
     exit 0
     ;;
+  ls)
+    if [ "${HV_MOCK_LS_EMPTY:-0}" = "1" ]; then
+      printf '[]\n'
+      exit 0
+    fi
+    echo "mock hc: unsupported command ls" >&2
+    exit 2
+    ;;
   exec)
+    if [ "$EXEC_MODE" = "recon_meta" ]; then
+      exec "${HV_MOCK_VEIL_BIN:?}" meta "${HV_MOCK_RECON_REQ_ID:?}"
+    fi
     stdin_mode=0
     while [ "$#" -gt 0 ]; do
       case "$1" in
@@ -127,6 +146,10 @@ case "$cmd" in
           ;;
       esac
     done
+    if [ "$EXEC_MODE" = "minpath" ]; then
+      export PATH="/usr/bin:/bin"
+      export HOME="${HV_MOCK_FAKE_HOME:?}"
+    fi
     if [ "$stdin_mode" -eq 1 ]; then
       exec "$@"
     else
@@ -134,42 +157,46 @@ case "$cmd" in
     fi
     ;;
   *)
+    if [ "${HV_MOCK_UNKNOWN_OK:-0}" = "1" ]; then
+      exit 0
+    fi
     echo "mock hc: unsupported command $cmd" >&2
     exit 2
     ;;
 esac
-"#,
-            log_path = log_file.display(),
-            feed_path = feed_file.display(),
-            seq_path = seq_file.display(),
-        );
-        fs::write(&hc_bin, hc_script).unwrap();
-        fs::set_permissions(&hc_bin, fs::Permissions::from_mode(0o755)).unwrap();
+"#;
 
-        let app_script = format!(
-            r#"#!/usr/bin/env python3
+const SHARED_APP_SCRIPT: &str = r#"#!/usr/bin/env python3
 import json
 import os
 import stat
 import subprocess
 import sys
 
-STATE_FILE = {state_file:?}
-ADDR_FILE = {addr_file:?}
-CALLS_FILE = {calls_file:?}
-MODE = {app_mode:?}
-SECRET = {secret_to_submit:?}
+if os.environ.get("HV_MOCK_WARMUP") == "1":
+    sys.exit(0)
 
-with open(CALLS_FILE, "a") as f:
-    f.write(" ".join(sys.argv[1:]) + "\n")
+MODE = os.environ["HV_MOCK_APP_MODE"]
+CALLS_FILE = os.environ.get("HV_MOCK_CALLS_FILE", "")
+if CALLS_FILE:
+    with open(CALLS_FILE, "a") as f:
+        f.write(" ".join(sys.argv[1:]) + "\n")
+
+if MODE == "noop":
+    sys.exit(0)
 
 if MODE == "fail":
     sys.stderr.write("mock herdr-app: ui unavailable\n")
     sys.exit(1)
 
+STATE_DIR = os.environ["HERDR_VEIL_STATE_DIR"]
+STATE_FILE = os.path.join(STATE_DIR, "ui-request.json")
+ADDR_FILE = os.environ["HV_MOCK_ADDR_FILE"]
+SECRET = os.environ.get("HV_MOCK_APP_SECRET", "")
+
 st = os.stat(STATE_FILE)
 if stat.S_IMODE(st.st_mode) != 0o600:
-    sys.stderr.write(f"expected 0600 on {{STATE_FILE}}, got {{oct(stat.S_IMODE(st.st_mode))}}\n")
+    sys.stderr.write(f"expected 0600 on {STATE_FILE}, got {oct(stat.S_IMODE(st.st_mode))}\n")
     sys.exit(2)
 
 with open(STATE_FILE, "r") as f:
@@ -180,12 +207,12 @@ with open(ADDR_FILE, "w") as f:
 
 if MODE == "submit":
     url = desc["bridge_url"] + "/submit"
-    body = json.dumps({{"req_id": desc["req_id"], "fields": {{"password": SECRET}}}})
+    body = json.dumps({"req_id": desc["req_id"], "fields": {"password": SECRET}})
 elif MODE == "cancel":
     url = desc["bridge_url"] + "/cancel"
-    body = json.dumps({{"req_id": desc["req_id"], "reason": "user_cancelled"}})
+    body = json.dumps({"req_id": desc["req_id"], "reason": "user_cancelled"})
 else:
-    sys.stderr.write(f"unknown mode {{MODE}}\n")
+    sys.stderr.write(f"unknown mode {MODE}\n")
     sys.exit(3)
 
 poster = """
@@ -195,7 +222,7 @@ req = urllib.request.Request(
     url,
     data=body,
     method="POST",
-    headers={{"Content-Type": "application/json", "Authorization": "Bearer " + token}},
+    headers={"Content-Type": "application/json", "Authorization": "Bearer " + token},
 )
 with urllib.request.urlopen(req, timeout=5) as resp:
     assert resp.status == 200
@@ -208,23 +235,120 @@ subprocess.Popen(
     stderr=subprocess.DEVNULL,
     start_new_session=True,
 )
-"#,
-            state_file = state_dir.join(UI_REQUEST_FILENAME).to_string_lossy(),
-            addr_file = captured_bridge_addr_file.to_string_lossy(),
-            calls_file = app_calls_file.to_string_lossy(),
-        );
-        fs::write(&herdr_app_bin, app_script).unwrap();
-        fs::set_permissions(&herdr_app_bin, fs::Permissions::from_mode(0o755)).unwrap();
+"#;
+
+struct SharedMockScripts {
+    hc_bin: PathBuf,
+    herdr_app_bin: PathBuf,
+}
+
+fn fnv1a_64_pair(a: &[u8], b: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in a.iter().chain([0xffu8].iter()).chain(b.iter()) {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn install_executable_once(dst: &Path, content: &str) {
+    if !dst.exists() {
+        let seq = P3_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = dst.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+        fs::write(&tmp, content).unwrap();
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).unwrap();
+        match fs::hard_link(&tmp, dst) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => panic!("failed to install mock script {}: {err}", dst.display()),
+        }
+        let _ = fs::remove_file(&tmp);
+    }
+    let status = StdCommand::new(dst)
+        .env("HV_MOCK_WARMUP", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "warmup failed for {}", dst.display());
+}
+
+fn shared_mock_scripts() -> &'static SharedMockScripts {
+    static SCRIPTS: OnceLock<SharedMockScripts> = OnceLock::new();
+    SCRIPTS.get_or_init(|| {
+        let base = option_env!("CARGO_TARGET_TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let tag = fnv1a_64_pair(SHARED_HC_SCRIPT.as_bytes(), SHARED_APP_SCRIPT.as_bytes());
+        let dir = base.join(format!("hv-p3-scripts-{tag:016x}"));
+        fs::create_dir_all(&dir).unwrap();
+        let hc_bin = dir.join("hc");
+        let herdr_app_bin = dir.join("herdr-app");
+        install_executable_once(&hc_bin, SHARED_HC_SCRIPT);
+        install_executable_once(&herdr_app_bin, SHARED_APP_SCRIPT);
+        SharedMockScripts {
+            hc_bin,
+            herdr_app_bin,
+        }
+    })
+}
+
+struct MockWatchHarness {
+    root: PathBuf,
+    runtime_dir: PathBuf,
+    state_dir: PathBuf,
+    hc_bin: PathBuf,
+    herdr_app_bin: PathBuf,
+    log_file: PathBuf,
+    feed_file: PathBuf,
+    seq_file: PathBuf,
+    captured_bridge_addr_file: PathBuf,
+    app_calls_file: PathBuf,
+    app_mode: String,
+    secret_to_submit: String,
+}
+
+impl MockWatchHarness {
+    fn new(name: &str, app_mode: &str, secret_to_submit: &str) -> Self {
+        let scripts = shared_mock_scripts();
+        let seq = P3_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let root = PathBuf::from(format!("/tmp/hv-p3-{name}-{pid}-{seq}"));
+        let runtime_dir = root.join("run");
+        let state_dir = root.join("state");
+        let log_file = root.join("hc.log");
+        let feed_file = root.join("events-feed.jsonl");
+        let seq_file = root.join("events-seq.txt");
+        let captured_bridge_addr_file = root.join("bridge-addr.txt");
+        let app_calls_file = root.join("app-calls.txt");
+
+        fs::create_dir_all(&runtime_dir).unwrap();
+        fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        fs::write(&log_file, "").unwrap();
+        fs::write(&seq_file, "1\n").unwrap();
+        fs::write(
+            &feed_file,
+            "{\"channel\":null,\"seq\":1,\"terminals\":[]}\n",
+        )
+        .unwrap();
 
         Self {
             root,
             runtime_dir,
             state_dir,
-            hc_bin,
-            herdr_app_bin,
+            hc_bin: scripts.hc_bin.clone(),
+            herdr_app_bin: scripts.herdr_app_bin.clone(),
             log_file,
             feed_file,
+            seq_file,
             captured_bridge_addr_file,
+            app_calls_file,
+            app_mode: app_mode.to_owned(),
+            secret_to_submit: secret_to_submit.to_owned(),
         }
     }
 
@@ -233,7 +357,14 @@ subprocess.Popen(
             .env(HERDR_APP_BIN_ENV, &self.herdr_app_bin)
             .env(REMOTE_VEIL_BIN_ENV, herdr_veil_bin())
             .env("HERDR_VEIL_RUNTIME_DIR", &self.runtime_dir)
-            .env(STATE_DIR_ENV, &self.state_dir);
+            .env(STATE_DIR_ENV, &self.state_dir)
+            .env("HV_MOCK_LOG", &self.log_file)
+            .env("HV_MOCK_FEED", &self.feed_file)
+            .env("HV_MOCK_SEQ", &self.seq_file)
+            .env("HV_MOCK_ADDR_FILE", &self.captured_bridge_addr_file)
+            .env("HV_MOCK_CALLS_FILE", &self.app_calls_file)
+            .env("HV_MOCK_APP_MODE", &self.app_mode)
+            .env("HV_MOCK_APP_SECRET", &self.secret_to_submit);
     }
 
     fn read_log(&self) -> String {
@@ -282,17 +413,42 @@ impl ChildGuard {
         Self(Some(cmd.spawn().unwrap()))
     }
 
-    fn terminate(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+    fn terminate_inner(&mut self) -> bool {
+        let Some(mut child) = self.0.take() else {
+            return true;
+        };
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return true;
         }
+        let _ = StdCommand::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        false
+    }
+
+    fn terminate(&mut self) {
+        assert!(
+            self.terminate_inner(),
+            "watched child did not exit cleanly on SIGTERM within 2s"
+        );
     }
 }
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        self.terminate();
+        let _ = self.terminate_inner();
     }
 }
 
@@ -504,93 +660,11 @@ fn watch_auto_discovers_herdr_veil_under_local_bin_when_hc_path_is_minimal() {
     fs::create_dir_all(&local_bin).unwrap();
     std::os::unix::fs::symlink(herdr_veil_bin(), local_bin.join("herdr-veil")).unwrap();
 
-    // Replace mock hc with one whose `exec` strips PATH to `/usr/bin:/bin` and sets HOME=fake_home.
-    let min_hc = h.root.join("hc-minpath");
-    let hc_script = format!(
-        r#"#!/bin/sh
-set -eu
-LOG_FILE="{log_path}"
-FEED_FILE="{feed_path}"
-SEQ_FILE="{seq_path}"
-
-line="ARGV:"
-for a in "$@"; do
-  line="$line [$a]"
-done
-printf '%s\n' "$line" >> "$LOG_FILE"
-
-cmd="${{1:-}}"
-shift || true
-case "$cmd" in
-  events)
-    exec tail -n +1 -f "$FEED_FILE"
-    ;;
-  label)
-    term="${{1:?}}"
-    kv="${{2:?}}"
-    key="${{kv%%=*}}"
-    val="${{kv#*=}}"
-    cur="$(cat "$SEQ_FILE" 2>/dev/null || echo 1)"
-    next=$((cur + 1))
-    printf '%s\n' "$next" > "$SEQ_FILE"
-    if [ -n "$val" ]; then
-      printf '%s\n' "$key=$val" > "${{LOG_FILE}}.lbl"
-      printf '{{"jsonrpc":"2.0","method":"event","params":{{"data":{{"labels":{{"%s":"%s"}}}},"seq":%s,"terminal":"%s","type":"labels"}}}}\n' "$key" "$val" "$next" "$term" >> "$FEED_FILE"
-    else
-      rm -f "${{LOG_FILE}}.lbl"
-      printf '{{"jsonrpc":"2.0","method":"event","params":{{"data":{{"labels":{{}}}},"seq":%s,"terminal":"%s","type":"labels"}}}}\n' "$next" "$term" >> "$FEED_FILE"
-    fi
-    exit 0
-    ;;
-  get)
-    lbl="$(cat "${{LOG_FILE}}.lbl" 2>/dev/null || true)"
-    case "$lbl" in
-      *=*)
-        k="${{lbl%%=*}}"
-        v="${{lbl#*=}}"
-        printf '{{"labels":{{"%s":"%s"}}}}\n' "$k" "$v"
-        ;;
-      *)
-        printf '{{"labels":{{}}}}\n'
-        ;;
-    esac
-    exit 0
-    ;;
-  exec)
-    stdin_mode=0
-    while [ "$#" -gt 0 ]; do
-      case "$1" in
-        --on) shift 2 ;;
-        -i) stdin_mode=1; shift ;;
-        --) shift; break ;;
-        *) shift ;;
-      esac
-    done
-    export PATH="/usr/bin:/bin"
-    export HOME="{fake_home}"
-    if [ "$stdin_mode" -eq 1 ]; then
-      exec "$@"
-    else
-      exec "$@" </dev/null
-    fi
-    ;;
-  *)
-    exit 2
-    ;;
-esac
-"#,
-        log_path = h.log_file.display(),
-        feed_path = h.feed_file.display(),
-        seq_path = h.root.join("events-seq.txt").display(),
-        fake_home = fake_home.display(),
-    );
-    fs::write(&min_hc, hc_script).unwrap();
-    fs::set_permissions(&min_hc, fs::Permissions::from_mode(0o755)).unwrap();
-
     let mut watch_cmd = StdCommand::new(herdr_veil_bin());
     h.apply_env(&mut watch_cmd);
     watch_cmd
-        .env("HERDR_VEIL_HC_BIN", &min_hc)
+        .env("HV_MOCK_EXEC_MODE", "minpath")
+        .env("HV_MOCK_FAKE_HOME", &fake_home)
         .env_remove(REMOTE_VEIL_BIN_ENV)
         .arg("watch")
         .stdin(Stdio::null())
@@ -602,7 +676,8 @@ esac
     let mut askpass_cmd = StdCommand::new(herdr_veil_bin());
     h.apply_env(&mut askpass_cmd);
     askpass_cmd
-        .env("HERDR_VEIL_HC_BIN", &min_hc)
+        .env("HV_MOCK_EXEC_MODE", "minpath")
+        .env("HV_MOCK_FAKE_HOME", &fake_home)
         .env("HC_TERMINAL_ID", "t75")
         .env("HERDR_VEIL_ASKPASS_TIMEOUT_SECS", "15")
         .args(["askpass", "Sudo password:"])
@@ -621,7 +696,12 @@ esac
         "min-path-secret-42\n"
     );
     h.wait_until_clean(Duration::from_secs(3));
-    assert!(!h.read_log().contains("min-path-secret-42"));
+    let log = h.read_log();
+    assert!(!log.contains("min-path-secret-42"));
+    assert!(
+        log.contains("[exec] [--] [sh] [-c]"),
+        "expected REMOTE_VEIL_SH_RESOLVER path in hc.log:\n{log}"
+    );
 
     watch_child.terminate();
 }
@@ -629,20 +709,12 @@ esac
 #[test]
 fn watch_survives_stderr_flood_and_cancels_active_dialog_on_label_cleared() {
     let h = MockWatchHarness::new("flood", "submit", "flood-secret");
-    let flood_hc = h.root.join("hc-flood");
-    let orig_hc = fs::read_to_string(&h.hc_bin).unwrap();
-    let patched = orig_hc.replace(
-        "  events)\n    exec tail -n +1 -f \"$FEED_FILE\"",
-        "  events)\n    python3 -c 'import sys; sys.stderr.write(\"E\"*200000+\"\\n\"); sys.stderr.flush()'\n    exec tail -n +1 -f \"$FEED_FILE\"",
-    );
-    fs::write(&flood_hc, patched).unwrap();
-    fs::set_permissions(&flood_hc, fs::Permissions::from_mode(0o755)).unwrap();
 
     // Test 1: stderr flood must not deadlock `hc events` delivery.
     let mut watch_cmd = StdCommand::new(herdr_veil_bin());
     h.apply_env(&mut watch_cmd);
     watch_cmd
-        .env("HERDR_VEIL_HC_BIN", &flood_hc)
+        .env("HV_MOCK_EVENTS_MODE", "flood")
         .arg("watch")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -653,7 +725,7 @@ fn watch_survives_stderr_flood_and_cancels_active_dialog_on_label_cleared() {
     let mut askpass_cmd = StdCommand::new(herdr_veil_bin());
     h.apply_env(&mut askpass_cmd);
     askpass_cmd
-        .env("HERDR_VEIL_HC_BIN", &flood_hc)
+        .env("HV_MOCK_EVENTS_MODE", "flood")
         .env("HC_TERMINAL_ID", "t76")
         .env("HERDR_VEIL_ASKPASS_TIMEOUT_SECS", "15")
         .args(["askpass", "Flood test:"])
@@ -670,9 +742,7 @@ fn watch_survives_stderr_flood_and_cancels_active_dialog_on_label_cleared() {
     watch_child.terminate();
 
     // Test 2: VeilSignal::Cleared cancels an active stalled dialog & removes ui-request.json.
-    let hc_stall = MockWatchHarness::new("cleared", "submit", "unused");
-    fs::write(&hc_stall.herdr_app_bin, "#!/bin/sh\nexit 0\n").unwrap();
-    fs::set_permissions(&hc_stall.herdr_app_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let hc_stall = MockWatchHarness::new("cleared", "noop", "unused");
 
     let mut watch_cmd2 = StdCommand::new(herdr_veil_bin());
     hc_stall.apply_env(&mut watch_cmd2);
@@ -685,7 +755,7 @@ fn watch_survives_stderr_flood_and_cancels_active_dialog_on_label_cleared() {
     std::thread::sleep(Duration::from_millis(150));
 
     let fake_req = "req_0123456789abcdef0123456789abcdef";
-    let mut listener = tokio::runtime::Builder::new_current_thread()
+    let listener = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()
@@ -735,7 +805,7 @@ fn watch_survives_stderr_flood_and_cancels_active_dialog_on_label_cleared() {
         )
         .unwrap();
     hc_stall.wait_until_clean(Duration::from_secs(3));
-    let _ = &mut listener;
+    drop(listener);
     watch_child2.terminate();
 }
 
@@ -815,63 +885,12 @@ fn standalone_ask_forwards_sigterm_without_orphan_and_preserves_signal_exit() {
 
 #[test]
 fn watch_reconnect_snapshot_cancels_disappeared_active_dialog() {
-    let h = MockWatchHarness::new("reconnect_clear", "submit", "unused");
-    fs::write(&h.herdr_app_bin, "#!/bin/sh\nexit 0\n").unwrap();
-    fs::set_permissions(&h.herdr_app_bin, fs::Permissions::from_mode(0o755)).unwrap();
-
+    let h = MockWatchHarness::new("reconnect_clear", "noop", "unused");
     let count_file = h.root.join("events_count.txt");
+    let disconnect_file = h.root.join("disconnect.flag");
     let fake_req = "req_fedcba9876543210fedcba9876543210";
-    let recon_hc = h.root.join("hc-recon");
-    let hc_script = format!(
-        r#"#!/bin/sh
-set -eu
-COUNT_FILE="{count_file}"
-FEED_FILE="{feed_path}"
-REQ_ID="{fake_req}"
 
-cmd="${{1:-}}"
-shift || true
-case "$cmd" in
-  events)
-    cur="$(cat "$COUNT_FILE" 2>/dev/null || echo 0)"
-    next=$((cur + 1))
-    printf '%s\n' "$next" > "$COUNT_FILE"
-    if [ "$next" -eq 1 ]; then
-      printf '{{"seq":1,"terminals":[{{"address":"t79","labels":{{"{label}":"%s"}}}}]}}\n' "$REQ_ID"
-      # Wait until ui-request.json exists, then simulate unexpected disconnect before Cleared.
-      i=0
-      while [ ! -f "{ui_req}" ] && [ "$i" -lt 100 ]; do
-        sleep 0.02
-        i=$((i + 1))
-      done
-      exit 0
-    else
-      printf '{{"seq":1,"terminals":[{{"address":"t79","labels":{{}}}}]}}\n'
-      exec tail -n +1 -f "$FEED_FILE"
-    fi
-    ;;
-  exec)
-    exec "{veil}" meta "$REQ_ID"
-    ;;
-  ls)
-    printf '[]\n'
-    ;;
-  *)
-    exit 0
-    ;;
-esac
-"#,
-        count_file = count_file.display(),
-        feed_path = h.feed_file.display(),
-        fake_req = fake_req,
-        label = VEIL_REQUEST_LABEL,
-        ui_req = h.ui_request_path().display(),
-        veil = herdr_veil_bin().display(),
-    );
-    fs::write(&recon_hc, hc_script).unwrap();
-    fs::set_permissions(&recon_hc, fs::Permissions::from_mode(0o755)).unwrap();
-
-    let mut listener = tokio::runtime::Builder::new_current_thread()
+    let listener = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()
@@ -899,7 +918,16 @@ esac
     let mut watch_cmd = StdCommand::new(herdr_veil_bin());
     h.apply_env(&mut watch_cmd);
     watch_cmd
-        .env("HERDR_VEIL_HC_BIN", &recon_hc)
+        .env("HV_MOCK_EVENTS_MODE", "reconnect")
+        .env("HV_MOCK_EXEC_MODE", "recon_meta")
+        .env("HV_MOCK_LS_EMPTY", "1")
+        .env("HV_MOCK_UNKNOWN_OK", "1")
+        .env("HV_MOCK_COUNT_FILE", &count_file)
+        .env("HV_MOCK_DISCONNECT_FILE", &disconnect_file)
+        .env("HV_MOCK_RECON_REQ_ID", fake_req)
+        .env("HV_MOCK_RECON_TERM", "t79")
+        .env("HV_MOCK_RECON_LABEL", VEIL_REQUEST_LABEL)
+        .env("HV_MOCK_VEIL_BIN", herdr_veil_bin())
         .arg("watch")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -912,7 +940,9 @@ esac
         std::thread::sleep(Duration::from_millis(20));
     }
 
+    // Trigger unexpected disconnect on stream #1 only after ui-request.json was observed.
+    fs::write(&disconnect_file, "1").unwrap();
     h.wait_until_clean(Duration::from_secs(5));
-    let _ = &mut listener;
+    drop(listener);
     watch_child.terminate();
 }

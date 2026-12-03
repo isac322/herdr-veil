@@ -5,58 +5,26 @@ use std::io::{BufRead as _, BufReader, Write};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use herdr_veil::protocol::{RequestSecretResult, parse_ref_id_instance};
-use herdr_veil::watch::{
-    HERDR_APP_BIN_ENV, REMOTE_VEIL_BIN_ENV, STATE_DIR_ENV, UI_REQUEST_FILENAME,
-};
+use herdr_veil::watch::{HERDR_APP_BIN_ENV, REMOTE_VEIL_BIN_ENV, STATE_DIR_ENV};
 
 static P4_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-struct Phase4Harness {
-    root: PathBuf,
-    runtime_dir: PathBuf,
-    state_dir: PathBuf,
-    hc_bin: PathBuf,
-    herdr_app_bin: PathBuf,
-    log_file: PathBuf,
-}
-
-impl Phase4Harness {
-    fn new(name: &str, app_mode: &str, field_name: &str, secret_val: &str) -> Self {
-        let seq = P4_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let root = PathBuf::from(format!("/tmp/hv-p4-{name}-{pid}-{seq}"));
-        let runtime_dir = root.join("run");
-        let state_dir = root.join("state");
-        let hc_bin = root.join("hc");
-        let herdr_app_bin = root.join("herdr-app");
-        let log_file = root.join("hc.log");
-        let feed_file = root.join("events-feed.jsonl");
-        let seq_file = root.join("events-seq.txt");
-
-        fs::create_dir_all(&runtime_dir).unwrap();
-        fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::create_dir_all(&state_dir).unwrap();
-        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::write(&log_file, "").unwrap();
-        fs::write(&seq_file, "1\n").unwrap();
-        fs::write(
-            &feed_file,
-            "{\"channel\":null,\"seq\":1,\"terminals\":[]}\n",
-        )
-        .unwrap();
-
-        let hc_script = format!(
-            r#"#!/bin/sh
+const SHARED_P4_HC_SCRIPT: &str = r#"#!/bin/sh
 set -eu
-LOG_FILE="{log_path}"
-FEED_FILE="{feed_path}"
-SEQ_FILE="{seq_path}"
+if [ "${HV_MOCK_WARMUP:-0}" = "1" ]; then
+  exit 0
+fi
+
+LOG_FILE="${HV_P4_LOG:?}"
+FEED_FILE="${HV_P4_FEED:?}"
+SEQ_FILE="${HV_P4_SEQ:?}"
 
 line="ARGV:"
 for a in "$@"; do
@@ -64,39 +32,39 @@ for a in "$@"; do
 done
 printf '%s\n' "$line" >> "$LOG_FILE"
 
-cmd="${{1:-}}"
+cmd="${1:-}"
 shift || true
 case "$cmd" in
   events)
     exec tail -n +1 -f "$FEED_FILE"
     ;;
   label)
-    term="${{1:?}}"
-    kv="${{2:?}}"
-    key="${{kv%%=*}}"
-    val="${{kv#*=}}"
+    term="${1:?}"
+    kv="${2:?}"
+    key="${kv%%=*}"
+    val="${kv#*=}"
     cur="$(cat "$SEQ_FILE" 2>/dev/null || echo 1)"
     next=$((cur + 1))
     printf '%s\n' "$next" > "$SEQ_FILE"
     if [ -n "$val" ]; then
-      printf '%s\n' "$key=$val" > "${{LOG_FILE}}.lbl"
-      printf '{{"jsonrpc":"2.0","method":"event","params":{{"data":{{"labels":{{"%s":"%s"}}}},"seq":%s,"terminal":"%s","type":"labels"}}}}\n' "$key" "$val" "$next" "$term" >> "$FEED_FILE"
+      printf '%s\n' "$key=$val" > "${LOG_FILE}.lbl"
+      printf '{"jsonrpc":"2.0","method":"event","params":{"data":{"labels":{"%s":"%s"}},"seq":%s,"terminal":"%s","type":"labels"}}\n' "$key" "$val" "$next" "$term" >> "$FEED_FILE"
     else
-      rm -f "${{LOG_FILE}}.lbl"
-      printf '{{"jsonrpc":"2.0","method":"event","params":{{"data":{{"labels":{{}}}},"seq":%s,"terminal":"%s","type":"labels"}}}}\n' "$next" "$term" >> "$FEED_FILE"
+      rm -f "${LOG_FILE}.lbl"
+      printf '{"jsonrpc":"2.0","method":"event","params":{"data":{"labels":{}},"seq":%s,"terminal":"%s","type":"labels"}}\n' "$next" "$term" >> "$FEED_FILE"
     fi
     exit 0
     ;;
   get)
-    lbl="$(cat "${{LOG_FILE}}.lbl" 2>/dev/null || true)"
+    lbl="$(cat "${LOG_FILE}.lbl" 2>/dev/null || true)"
     case "$lbl" in
       *=*)
-        k="${{lbl%%=*}}"
-        v="${{lbl#*=}}"
-        printf '{{"labels":{{"%s":"%s"}}}}\n' "$k" "$v"
+        k="${lbl%%=*}"
+        v="${lbl#*=}"
+        printf '{"labels":{"%s":"%s"}}\n' "$k" "$v"
         ;;
       *)
-        printf '{{"labels":{{}}}}\n'
+        printf '{"labels":{}}\n'
         ;;
     esac
     exit 0
@@ -132,35 +100,31 @@ case "$cmd" in
     exit 2
     ;;
 esac
-"#,
-            log_path = log_file.display(),
-            feed_path = feed_file.display(),
-            seq_path = seq_file.display(),
-        );
-        fs::write(&hc_bin, hc_script).unwrap();
-        fs::set_permissions(&hc_bin, fs::Permissions::from_mode(0o755)).unwrap();
+"#;
 
-        let app_script = format!(
-            r#"#!/usr/bin/env python3
+const SHARED_P4_APP_SCRIPT: &str = r#"#!/usr/bin/env python3
 import json
 import os
 import subprocess
 import sys
 
-STATE_FILE = {state_file:?}
-MODE = {app_mode:?}
-FIELD = {field_name:?}
-SECRET = {secret_val:?}
+if os.environ.get("HV_MOCK_WARMUP") == "1":
+    sys.exit(0)
+
+STATE_FILE = os.path.join(os.environ["HERDR_VEIL_STATE_DIR"], "ui-request.json")
+MODE = os.environ["HV_P4_APP_MODE"]
+FIELD = os.environ["HV_P4_APP_FIELD"]
+SECRET = os.environ.get("HV_P4_APP_SECRET", "")
 
 with open(STATE_FILE, "r") as f:
     desc = json.load(f)
 
 if MODE == "submit":
     url = desc["bridge_url"] + "/submit"
-    body = json.dumps({{"req_id": desc["req_id"], "fields": {{FIELD: SECRET}}}})
+    body = json.dumps({"req_id": desc["req_id"], "fields": {FIELD: SECRET}})
 elif MODE == "cancel":
     url = desc["bridge_url"] + "/cancel"
-    body = json.dumps({{"req_id": desc["req_id"], "reason": "user_cancelled"}})
+    body = json.dumps({"req_id": desc["req_id"], "reason": "user_cancelled"})
 else:
     sys.exit(3)
 
@@ -171,7 +135,7 @@ req = urllib.request.Request(
     url,
     data=body,
     method="POST",
-    headers={{"Content-Type": "application/json", "Authorization": "Bearer " + token}},
+    headers={"Content-Type": "application/json", "Authorization": "Bearer " + token},
 )
 with urllib.request.urlopen(req, timeout=5) as resp:
     assert resp.status == 200
@@ -184,19 +148,118 @@ subprocess.Popen(
     stderr=subprocess.DEVNULL,
     start_new_session=True,
 )
-"#,
-            state_file = state_dir.join(UI_REQUEST_FILENAME).to_string_lossy(),
+"#;
+
+struct SharedP4Scripts {
+    hc_bin: PathBuf,
+    herdr_app_bin: PathBuf,
+}
+
+fn fnv1a_64_pair(a: &[u8], b: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in a.iter().chain([0xffu8].iter()).chain(b.iter()) {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn install_executable_once(dst: &Path, content: &str) {
+    if !dst.exists() {
+        let seq = P4_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = dst.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+        fs::write(&tmp, content).unwrap();
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).unwrap();
+        match fs::hard_link(&tmp, dst) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => panic!("failed to install mock script {}: {err}", dst.display()),
+        }
+        let _ = fs::remove_file(&tmp);
+    }
+    let status = StdCommand::new(dst)
+        .env("HV_MOCK_WARMUP", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "warmup failed for {}", dst.display());
+}
+
+fn shared_p4_scripts() -> &'static SharedP4Scripts {
+    static SCRIPTS: OnceLock<SharedP4Scripts> = OnceLock::new();
+    SCRIPTS.get_or_init(|| {
+        let base = option_env!("CARGO_TARGET_TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let tag = fnv1a_64_pair(
+            SHARED_P4_HC_SCRIPT.as_bytes(),
+            SHARED_P4_APP_SCRIPT.as_bytes(),
         );
-        fs::write(&herdr_app_bin, app_script).unwrap();
-        fs::set_permissions(&herdr_app_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let dir = base.join(format!("hv-p4-scripts-{tag:016x}"));
+        fs::create_dir_all(&dir).unwrap();
+        let hc_bin = dir.join("hc");
+        let herdr_app_bin = dir.join("herdr-app");
+        install_executable_once(&hc_bin, SHARED_P4_HC_SCRIPT);
+        install_executable_once(&herdr_app_bin, SHARED_P4_APP_SCRIPT);
+        SharedP4Scripts {
+            hc_bin,
+            herdr_app_bin,
+        }
+    })
+}
+
+struct Phase4Harness {
+    root: PathBuf,
+    runtime_dir: PathBuf,
+    state_dir: PathBuf,
+    hc_bin: PathBuf,
+    herdr_app_bin: PathBuf,
+    log_file: PathBuf,
+    feed_file: PathBuf,
+    seq_file: PathBuf,
+    app_mode: String,
+    field_name: String,
+    secret_val: String,
+}
+
+impl Phase4Harness {
+    fn new(name: &str, app_mode: &str, field_name: &str, secret_val: &str) -> Self {
+        let scripts = shared_p4_scripts();
+        let seq = P4_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let root = PathBuf::from(format!("/tmp/hv-p4-{name}-{pid}-{seq}"));
+        let runtime_dir = root.join("run");
+        let state_dir = root.join("state");
+        let log_file = root.join("hc.log");
+        let feed_file = root.join("events-feed.jsonl");
+        let seq_file = root.join("events-seq.txt");
+
+        fs::create_dir_all(&runtime_dir).unwrap();
+        fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&log_file, "").unwrap();
+        fs::write(&seq_file, "1\n").unwrap();
+        fs::write(
+            &feed_file,
+            "{\"channel\":null,\"seq\":1,\"terminals\":[]}\n",
+        )
+        .unwrap();
 
         Self {
             root,
             runtime_dir,
             state_dir,
-            hc_bin,
-            herdr_app_bin,
+            hc_bin: scripts.hc_bin.clone(),
+            herdr_app_bin: scripts.herdr_app_bin.clone(),
             log_file,
+            feed_file,
+            seq_file,
+            app_mode: app_mode.to_owned(),
+            field_name: field_name.to_owned(),
+            secret_val: secret_val.to_owned(),
         }
     }
 
@@ -206,6 +269,12 @@ subprocess.Popen(
             .env(REMOTE_VEIL_BIN_ENV, herdr_veil_bin())
             .env("HERDR_VEIL_RUNTIME_DIR", &self.runtime_dir)
             .env(STATE_DIR_ENV, &self.state_dir)
+            .env("HV_P4_LOG", &self.log_file)
+            .env("HV_P4_FEED", &self.feed_file)
+            .env("HV_P4_SEQ", &self.seq_file)
+            .env("HV_P4_APP_MODE", &self.app_mode)
+            .env("HV_P4_APP_FIELD", &self.field_name)
+            .env("HV_P4_APP_SECRET", &self.secret_val)
             .env_remove("HERDR_VEIL_IPC");
     }
 
@@ -227,17 +296,42 @@ impl ChildGuard {
         Self(Some(cmd.spawn().unwrap()))
     }
 
-    fn terminate(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+    fn terminate_inner(&mut self) -> bool {
+        let Some(mut child) = self.0.take() else {
+            return true;
+        };
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return true;
         }
+        let _ = StdCommand::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        false
+    }
+
+    fn terminate(&mut self) {
+        assert!(
+            self.terminate_inner(),
+            "watched child did not exit cleanly on SIGTERM within 2s"
+        );
     }
 }
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        self.terminate();
+        let _ = self.terminate_inner();
     }
 }
 
