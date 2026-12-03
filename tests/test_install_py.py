@@ -1,3 +1,4 @@
+import errno
 import hashlib
 import importlib.util
 import io
@@ -881,10 +882,13 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual((up_mod / "main.js").read_text(encoding="utf-8"), "// v0.1.1")
         self.assertFalse((up_mod / "icons").exists())
 
+        (up_mod / "icons" / "helpers").mkdir(parents=True, exist_ok=True)
+        (up_mod / "icons" / "helpers" / "theme.js").write_text("export const t = 1;\n", encoding="utf-8")
+
         herdr_stub.write_text(
-            "@echo off\r\nif not exist \"%~2\\skin-helper.js\" exit /b 2\r\nif not exist \"%~2\\custom_skins.js\" exit /b 3\r\nexit /b 0\r\n"
+            "@echo off\r\nif not exist \"%~2\\skin-helper.js\" exit /b 2\r\nif not exist \"%~2\\custom_skins.js\" exit /b 3\r\nif not exist \"%~2\\icons\\helpers\\theme.js\" exit /b 4\r\nexit /b 0\r\n"
             if IS_WINDOWS
-            else "#!/bin/sh\n[ -f \"$2/skin-helper.js\" ] && [ -f \"$2/custom_skins.js\" ]\n",
+            else "#!/bin/sh\n[ -f \"$2/skin-helper.js\" ] && [ -f \"$2/custom_skins.js\" ] && [ -f \"$2/icons/helpers/theme.js\" ]\n",
             encoding="utf-8",
         )
         ok_res = subprocess.run(
@@ -906,6 +910,7 @@ class InstallerTests(unittest.TestCase):
         )
         self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
         self.assertTrue((up_mod / "icons" / "x.svg").is_file())
+        self.assertTrue((up_mod / "icons" / "helpers" / "theme.js").is_file())
         self.assertTrue((up_mod / "skin-helper.js").is_file())
         self.assertNotEqual((up_mod / "main.js").read_text(encoding="utf-8"), "// v0.1.1")
 
@@ -1093,6 +1098,116 @@ class InstallerTests(unittest.TestCase):
             )
         finally:
             os.environ["PATH"] = old_path
+
+    def test_staged_snapshot_isolates_live_copy_from_source_mutation_during_check(self) -> None:
+        repo_copy = self.root / "repo-copy"
+        (repo_copy / "scripts").mkdir(parents=True)
+        shutil.copy2(INSTALL_PY, repo_copy / "scripts" / "install.py")
+        shutil.copytree(REPO_ROOT / "mods" / "herdr-veil", repo_copy / "mods" / "herdr-veil")
+        src_main = repo_copy / "mods" / "herdr-veil" / "main.js"
+        original_main = src_main.read_text(encoding="utf-8")
+
+        stub_dir = self.root / "toctou-stub"
+        stub_dir.mkdir()
+        mutator_py = self.root / "mutate_src.py"
+        mutator_py.write_text(
+            f"from pathlib import Path\nPath({str(src_main)!r}).write_text('// mutated-during-check\\n', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        herdr_stub = stub_dir / ("herdr-app.cmd" if IS_WINDOWS else "herdr-app")
+        herdr_stub.write_text(
+            f"@echo off\r\n\"{sys.executable}\" \"{mutator_py}\"\r\nexit /b 0\r\n"
+            if IS_WINDOWS
+            else f"#!/bin/sh\n\"{sys.executable}\" \"{mutator_py}\"\nexit 0\n",
+            encoding="utf-8",
+        )
+        if not IS_WINDOWS:
+            os.chmod(herdr_stub, stat.S_IRWXU)
+        env_with_stub = {**os.environ, "PATH": f"{stub_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+
+        t_bin = self.root / "toctou-bin"
+        t_app = self.root / "toctou-app"
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(repo_copy / "scripts" / "install.py"),
+                "--ui-only",
+                "--prebuilt-bin",
+                str(self.fake_bin),
+                "--bin-dir",
+                str(t_bin),
+                "--app-home",
+                str(t_app),
+                "--yes",
+            ],
+            env=env_with_stub,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(src_main.read_text(encoding="utf-8"), "// mutated-during-check\n")
+        self.assertEqual((t_app / "mods" / "herdr-veil" / "main.js").read_text(encoding="utf-8"), original_main)
+
+    def test_partial_icon_copy_enospc_rolls_back_created_files_and_retries_cleanly(self) -> None:
+        mod = _load_install_module()
+        e_bin = self.root / "enospc-bin"
+        e_app = self.root / "enospc-app"
+        e_mod = e_app.resolve() / "mods" / "herdr-veil"
+        e_icons = e_mod / "icons"
+        e_mod.mkdir(parents=True, exist_ok=True)
+        custom_note = e_mod / "custom-note.txt"
+        custom_note.write_text("keep-me\n", encoding="utf-8")
+
+        real_copy2 = shutil.copy2
+        live_icon_copies = 0
+
+        def flaky_copy2(src, dst, *args, **kwargs):
+            nonlocal live_icon_copies
+            dst_path = Path(dst)
+            if dst_path.parent.resolve() == e_icons.resolve():
+                live_icon_copies += 1
+                if live_icon_copies == 3:
+                    raise OSError(errno.ENOSPC, "No space left on device")
+            return real_copy2(src, dst, *args, **kwargs)
+
+        mod.shutil.copy2 = flaky_copy2
+        try:
+            with self.assertRaises(OSError):
+                mod.main(
+                    [
+                        "--ui-only",
+                        "--prebuilt-bin",
+                        str(self.fake_bin),
+                        "--bin-dir",
+                        str(e_bin),
+                        "--app-home",
+                        str(e_app),
+                        "--yes",
+                    ]
+                )
+        finally:
+            mod.shutil.copy2 = real_copy2
+
+        self.assertTrue(custom_note.is_file())
+        self.assertFalse(e_icons.exists())
+        self.assertFalse((e_bin / ".herdr-veil-install.json").exists())
+
+        retry_rc = mod.main(
+            [
+                "--ui-only",
+                "--prebuilt-bin",
+                str(self.fake_bin),
+                "--bin-dir",
+                str(e_bin),
+                "--app-home",
+                str(e_app),
+                "--yes",
+            ]
+        )
+        self.assertEqual(retry_rc, 0)
+        self.assertTrue((e_icons / "x.svg").is_file())
+        self.assertTrue((e_bin / ".herdr-veil-install.json").is_file())
 
 
 if __name__ == "__main__":

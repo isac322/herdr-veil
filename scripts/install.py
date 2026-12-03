@@ -415,7 +415,11 @@ def main(argv: list[str] | None = None) -> int:
         tempfile.TemporaryDirectory(prefix="herdr-veil-release-")
         if args.release
         else nullcontext(None)
-    ) as tmp_dir:
+    ) as tmp_dir, (
+        tempfile.TemporaryDirectory(prefix="herdr-veil-stage-")
+        if install_ui and not args.dry_run
+        else nullcontext(None)
+    ) as stage_tmp:
         if args.release:
             assert tmp_dir is not None
             root = download_and_verify_release(
@@ -463,7 +467,9 @@ def main(argv: list[str] | None = None) -> int:
                 prev_owned_icon_keys = set()
 
         # Pre-validate the UI bundle (all referenced SVGs, LICENSE, and unowned destination collisions)
-        # before replacing binaries or existing mod files.
+        # using a single staged snapshot before replacing binaries or existing mod files.
+        staged_mod: Path | None = None
+        staged_default_skins: Path | None = None
         staged_icon_files: list[Path] = []
         staged_icons_license: Path | None = None
         if install_ui and not (args.release and args.dry_run):
@@ -471,21 +477,66 @@ def main(argv: list[str] | None = None) -> int:
                 src_file = mod_src / fname
                 if not src_file.is_file():
                     raise SystemExit(f"Missing mod file: {src_file}")
-            main_js_text = (mod_src / "main.js").read_text(encoding="utf-8", errors="replace")
-            requires_icons = "mods/herdr-veil/icons/" in main_js_text
-            staged_icon_files = (
+
+            raw_icon_files = (
                 sorted(p for p in icons_src.glob("*.svg") if p.is_file() and p.stat().st_size > 0)
                 if icons_src.is_dir()
                 else []
             )
-            present_svgs = {p.name for p in staged_icon_files}
-            missing_svgs = [name for name in REQUIRED_ICON_SVGS if name not in present_svgs]
             license_candidate = icons_src / "LICENSE"
-            staged_icons_license = (
+            raw_icons_license = (
                 license_candidate
                 if license_candidate.is_file() and license_candidate.stat().st_size > 0
                 else None
             )
+
+            if args.dry_run:
+                main_js_text = (mod_src / "main.js").read_text(encoding="utf-8", errors="replace")
+                staged_icon_files = raw_icon_files
+                staged_icons_license = raw_icons_license
+            else:
+                assert stage_tmp is not None
+                stage_root = Path(stage_tmp)
+                staged_mod = stage_root / "herdr-veil"
+                staged_mod.mkdir(parents=True, exist_ok=True)
+                staged_bundle_icons = stage_root / "bundle-icons"
+                staged_bundle_icons.mkdir(parents=True, exist_ok=True)
+
+                if mod_dest.is_dir():
+                    for existing_entry in sorted(mod_dest.iterdir()):
+                        if existing_entry.name in {"main.js", "mod.json", "icons"}:
+                            continue
+                        if not existing_entry.exists():
+                            continue
+                        staged_entry = staged_mod / existing_entry.name
+                        if existing_entry.is_dir():
+                            shutil.copytree(existing_entry, staged_entry)
+                        elif existing_entry.is_file():
+                            shutil.copy2(existing_entry, staged_entry)
+
+                for fname in ("main.js", "mod.json"):
+                    shutil.copy2(mod_src / fname, staged_mod / fname)
+                skins_src_bundle = mod_src / "custom_skins.js"
+                if skins_src_bundle.is_file():
+                    staged_default_skins = stage_root / "default_custom_skins.js"
+                    shutil.copy2(skins_src_bundle, staged_default_skins)
+                    if not (staged_mod / "custom_skins.js").exists():
+                        shutil.copy2(staged_default_skins, staged_mod / "custom_skins.js")
+
+                for src_svg in raw_icon_files:
+                    dst_bundle_svg = staged_bundle_icons / src_svg.name
+                    shutil.copy2(src_svg, dst_bundle_svg)
+                    staged_icon_files.append(dst_bundle_svg)
+                if raw_icons_license is not None:
+                    dst_bundle_lic = staged_bundle_icons / raw_icons_license.name
+                    shutil.copy2(raw_icons_license, dst_bundle_lic)
+                    staged_icons_license = dst_bundle_lic
+
+                main_js_text = (staged_mod / "main.js").read_text(encoding="utf-8", errors="replace")
+
+            requires_icons = "mods/herdr-veil/icons/" in main_js_text
+            present_svgs = {p.name for p in staged_icon_files}
+            missing_svgs = [name for name in REQUIRED_ICON_SVGS if name not in present_svgs]
             if requires_icons and (not staged_icon_files or missing_svgs or staged_icons_license is None):
                 detail = f" (missing: {', '.join(missing_svgs)})" if missing_svgs else ""
                 raise SystemExit(f"Missing mod icons or license: {icons_src}{detail}")
@@ -502,54 +553,41 @@ def main(argv: list[str] | None = None) -> int:
                         f"Refusing to overwrite unowned file: {dst_item}; move or remove it before installing."
                     )
 
+            if not args.dry_run:
+                assert staged_mod is not None
+                staged_icons_dir = staged_mod / "icons"
+                if icons_dst.is_dir():
+                    for existing_entry in sorted(icons_dst.iterdir()):
+                        if not existing_entry.exists():
+                            continue
+                        if (
+                            existing_entry in prev_owned_icons
+                            or existing_entry.resolve() in prev_owned_icon_keys
+                        ):
+                            continue
+                        staged_icons_dir.mkdir(parents=True, exist_ok=True)
+                        staged_custom = staged_icons_dir / existing_entry.name
+                        if existing_entry.is_dir():
+                            shutil.copytree(existing_entry, staged_custom)
+                        elif existing_entry.is_file():
+                            shutil.copy2(existing_entry, staged_custom)
+                if staged_icon_files or staged_icons_license is not None:
+                    staged_icons_dir.mkdir(parents=True, exist_ok=True)
+                    for src_item in [
+                        *staged_icon_files,
+                        *([staged_icons_license] if staged_icons_license is not None else []),
+                    ]:
+                        shutil.copy2(src_item, staged_icons_dir / src_item.name)
+
         herdr_app = shutil.which("herdr-app") if install_ui else None
         if install_ui and herdr_app:
             if args.dry_run:
                 print(f"[dry-run] Would stage and run: {herdr_app} check <staged-mod>")
             else:
-                with tempfile.TemporaryDirectory(prefix="herdr-veil-stage-") as stage_tmp:
-                    staged_mod = Path(stage_tmp) / "herdr-veil"
-                    staged_mod.mkdir(parents=True, exist_ok=True)
-                    if mod_dest.is_dir():
-                        for existing_entry in sorted(mod_dest.iterdir()):
-                            if existing_entry.name in {"main.js", "mod.json", "icons"}:
-                                continue
-                            if not existing_entry.exists():
-                                continue
-                            staged_entry = staged_mod / existing_entry.name
-                            if existing_entry.is_dir():
-                                shutil.copytree(existing_entry, staged_entry)
-                            elif existing_entry.is_file():
-                                shutil.copy2(existing_entry, staged_entry)
-                    for fname in ("main.js", "mod.json"):
-                        shutil.copy2(mod_src / fname, staged_mod / fname)
-                    skins_src_bundle = mod_src / "custom_skins.js"
-                    if not (staged_mod / "custom_skins.js").exists() and skins_src_bundle.is_file():
-                        shutil.copy2(skins_src_bundle, staged_mod / "custom_skins.js")
-
-                    custom_icons: list[Path] = []
-                    if icons_dst.is_dir():
-                        for existing_icon in sorted(icons_dst.iterdir()):
-                            if not existing_icon.exists() or not existing_icon.is_file():
-                                continue
-                            if (
-                                existing_icon in prev_owned_icons
-                                or existing_icon.resolve() in prev_owned_icon_keys
-                            ):
-                                continue
-                            custom_icons.append(existing_icon)
-                    if custom_icons or staged_icon_files or staged_icons_license is not None:
-                        staged_icons_dir = staged_mod / "icons"
-                        staged_icons_dir.mkdir(parents=True, exist_ok=True)
-                        for src_item in [
-                            *custom_icons,
-                            *staged_icon_files,
-                            *([staged_icons_license] if staged_icons_license is not None else []),
-                        ]:
-                            shutil.copy2(src_item, staged_icons_dir / src_item.name)
-                    res = subprocess.run([herdr_app, "check", str(staged_mod)], check=False)
-                    if res.returncode != 0:
-                        raise SystemExit(f"`herdr-app check {staged_mod}` failed with exit {res.returncode}")
+                assert staged_mod is not None
+                res = subprocess.run([herdr_app, "check", str(staged_mod)], check=False)
+                if res.returncode != 0:
+                    raise SystemExit(f"`herdr-app check {staged_mod}` failed with exit {res.returncode}")
 
         if args.dry_run:
             print(f"[dry-run] Would atomically install {src_bin} -> {dest_bin}")
@@ -563,85 +601,127 @@ def main(argv: list[str] | None = None) -> int:
         install_askpass_alias(dest_bin, askpass_alias, args.dry_run)
 
         mod_files_installed: list[str] = []
-        if install_ui:
-            for fname in ("main.js", "mod.json"):
-                src_file = mod_src / fname
-                dst_file = mod_dest / fname
+        created_ui_dirs: list[Path] = []
+        created_ui_files: list[Path] = []
+
+        def ensure_tracked_dir(target_dir: Path) -> None:
+            missing: list[Path] = []
+            cur = target_dir
+            while cur != cur.parent and not cur.exists():
+                missing.append(cur)
+                cur = cur.parent
+            if missing:
+                target_dir.mkdir(parents=True, exist_ok=True)
+                created_ui_dirs.extend(reversed(missing))
+
+        try:
+            if install_ui:
                 if args.dry_run:
-                    print(f"[dry-run] Would copy {src_file} -> {dst_file}")
+                    for fname in ("main.js", "mod.json"):
+                        src_file = mod_src / fname
+                        dst_file = mod_dest / fname
+                        print(f"[dry-run] Would copy {src_file} -> {dst_file}")
+                        mod_files_installed.append(str(dst_file))
                 else:
-                    mod_dest.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(src_file, dst_file)
-                mod_files_installed.append(str(dst_file))
+                    assert staged_mod is not None
+                    ensure_tracked_dir(mod_dest)
+                    for fname in ("main.js", "mod.json"):
+                        src_file = staged_mod / fname
+                        dst_file = mod_dest / fname
+                        if not (dst_file.exists() or dst_file.is_symlink()):
+                            created_ui_files.append(dst_file)
+                        shutil.copy2(src_file, dst_file)
+                        mod_files_installed.append(str(dst_file))
 
-            skins_src = mod_src / "custom_skins.js"
-            skins_dst = mod_dest / "custom_skins.js"
-            if (args.release and args.dry_run) or skins_src.is_file():
-                if skins_dst.exists():
-                    if args.dry_run:
-                        print(f"[dry-run] Would preserve existing {skins_dst}")
+                skins_src = mod_src / "custom_skins.js" if args.dry_run else staged_default_skins
+                skins_dst = mod_dest / "custom_skins.js"
+                if (args.release and args.dry_run) or (skins_src is not None and skins_src.is_file()):
+                    if skins_dst.exists():
+                        if args.dry_run:
+                            print(f"[dry-run] Would preserve existing {skins_dst}")
+                        else:
+                            print(f"Preserved existing {skins_dst}")
                     else:
-                        print(f"Preserved existing {skins_dst}")
-                else:
-                    if args.dry_run:
-                        print(f"[dry-run] Would initialize {skins_src} -> {skins_dst}")
-                    else:
-                        mod_dest.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(skins_src, skins_dst)
-                mod_files_installed.append(str(skins_dst))
+                        if args.dry_run:
+                            print(f"[dry-run] Would initialize {skins_src} -> {skins_dst}")
+                        else:
+                            assert skins_src is not None
+                            ensure_tracked_dir(mod_dest)
+                            if not (skins_dst.exists() or skins_dst.is_symlink()):
+                                created_ui_files.append(skins_dst)
+                            shutil.copy2(skins_src, skins_dst)
+                    mod_files_installed.append(str(skins_dst))
 
-            if args.release and args.dry_run:
-                print(f"[dry-run] Would sync bundled icons/ (when shipped by release) -> {icons_dst}")
-            elif staged_icon_files or staged_icons_license is not None:
-                icon_payload: list[Path] = [*staged_icon_files]
-                if staged_icons_license is not None:
-                    icon_payload.append(staged_icons_license)
-                new_icon_dsts = {icons_dst / src_item.name for src_item in icon_payload}
-                if not args.dry_run:
-                    icons_dst.mkdir(parents=True, exist_ok=True)
-                    for stale_icon in sorted(prev_owned_icons - new_icon_dsts):
+                if args.release and args.dry_run:
+                    print(f"[dry-run] Would sync bundled icons/ (when shipped by release) -> {icons_dst}")
+                elif staged_icon_files or staged_icons_license is not None:
+                    icon_payload: list[Path] = [*staged_icon_files]
+                    if staged_icons_license is not None:
+                        icon_payload.append(staged_icons_license)
+                    new_icon_dsts = {icons_dst / src_item.name for src_item in icon_payload}
+                    if not args.dry_run:
+                        ensure_tracked_dir(icons_dst)
+                    for src_item in icon_payload:
+                        dst_icon = icons_dst / src_item.name
+                        if args.dry_run:
+                            print(f"[dry-run] Would copy {src_item} -> {dst_icon}")
+                        else:
+                            if not (dst_icon.exists() or dst_icon.is_symlink()):
+                                created_ui_files.append(dst_icon)
+                            shutil.copy2(src_item, dst_icon)
+                        mod_files_installed.append(str(dst_icon))
+                    if not args.dry_run:
+                        for stale_icon in sorted(prev_owned_icons - new_icon_dsts):
+                            if stale_icon.is_file() or stale_icon.is_symlink():
+                                stale_icon.unlink()
+                elif prev_owned_icons and not args.dry_run:
+                    for stale_icon in sorted(prev_owned_icons):
                         if stale_icon.is_file() or stale_icon.is_symlink():
                             stale_icon.unlink()
-                for src_item in icon_payload:
-                    dst_icon = icons_dst / src_item.name
-                    if args.dry_run:
-                        print(f"[dry-run] Would copy {src_item} -> {dst_icon}")
-                    else:
-                        shutil.copy2(src_item, dst_icon)
-                    mod_files_installed.append(str(dst_icon))
-            elif prev_owned_icons and not args.dry_run:
-                for stale_icon in sorted(prev_owned_icons):
-                    if stale_icon.is_file() or stale_icon.is_symlink():
-                        stale_icon.unlink()
 
-        service_installed = bool(prev_manifest.get("service_installed")) if prev_manifest else False
-        preserved_mod_dir: str | None = None
-        if not install_ui and prev_manifest:
-            prev_files = [
-                p
-                for p in prev_manifest.get("mod_files", [])
-                if Path(p).exists() or Path(p).is_symlink()
-            ]
-            if prev_files or prev_manifest.get("mod_dir"):
-                preserved_mod_dir = prev_manifest.get("mod_dir")
-                mod_files_installed = prev_files
+            service_installed = bool(prev_manifest.get("service_installed")) if prev_manifest else False
+            preserved_mod_dir: str | None = None
+            if not install_ui and prev_manifest:
+                prev_files = [
+                    p
+                    for p in prev_manifest.get("mod_files", [])
+                    if Path(p).exists() or Path(p).is_symlink()
+                ]
+                if prev_files or prev_manifest.get("mod_dir"):
+                    preserved_mod_dir = prev_manifest.get("mod_dir")
+                    mod_files_installed = prev_files
 
-        manifest = {
-            "version": 1,
-            "mode": "agent-only" if args.agent_only else ("ui-only" if args.ui_only else "full"),
-            "bin_dir": str(bin_dir),
-            "binary": str(dest_bin),
-            "askpass_alias": str(askpass_alias),
-            "mod_dir": str(mod_dest) if install_ui else preserved_mod_dir,
-            "mod_files": mod_files_installed,
-            "service_installed": service_installed,
-        }
+            manifest = {
+                "version": 1,
+                "mode": "agent-only" if args.agent_only else ("ui-only" if args.ui_only else "full"),
+                "bin_dir": str(bin_dir),
+                "binary": str(dest_bin),
+                "askpass_alias": str(askpass_alias),
+                "mod_dir": str(mod_dest) if install_ui else preserved_mod_dir,
+                "mod_files": mod_files_installed,
+                "service_installed": service_installed,
+            }
 
-        if args.dry_run:
-            print(f"[dry-run] Would write manifest: {manifest_path}")
-        else:
-            manifest_path.parent.mkdir(parents=True, exist_ok=True)
-            manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+            if args.dry_run:
+                print(f"[dry-run] Would write manifest: {manifest_path}")
+            else:
+                ensure_tracked_dir(manifest_path.parent)
+                if not (manifest_path.exists() or manifest_path.is_symlink()):
+                    created_ui_files.append(manifest_path)
+                manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        except BaseException:
+            for created_file in reversed(created_ui_files):
+                try:
+                    if created_file.is_file() or created_file.is_symlink():
+                        created_file.unlink()
+                except OSError:
+                    pass
+            for created_dir in reversed(created_ui_dirs):
+                try:
+                    created_dir.rmdir()
+                except OSError:
+                    pass
+            raise
 
         if install_ui and args.start_service:
             if args.dry_run:
