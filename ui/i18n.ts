@@ -123,10 +123,7 @@ export async function loadHostSettingsLocale(): Promise<SupportedLocale | null> 
   }
 }
 
-export function detectLocale(opts?: {
-  hostLocale?: SupportedLocale | null;
-  systemLocale?: string | null;
-}): SupportedLocale {
+export function detectLocale(opts?: { hostLocale?: SupportedLocale | null }): SupportedLocale {
   try {
     const keepSettings =
       typeof shared === "function"
@@ -146,15 +143,6 @@ export function detectLocale(opts?: {
       const fromSys = normalizeLocale(shared("keep.systemLocale"));
       if (fromSys) return fromSys;
     }
-  } catch {}
-
-  try {
-    const runtimeLocale =
-      opts?.systemLocale !== undefined
-        ? opts.systemLocale
-        : Intl?.DateTimeFormat?.()?.resolvedOptions?.().locale;
-    const fromIntl = normalizeLocale(runtimeLocale);
-    if (fromIntl) return fromIntl;
   } catch {}
 
   return "en";

@@ -24,6 +24,16 @@ IS_WINDOWS = os.name == "nt" or platform.system().lower().startswith("win")
 BIN_NAME = "herdr-veil.exe" if IS_WINDOWS else "herdr-veil"
 ASKPASS_NAME = "herdr-veil-askpass.cmd" if IS_WINDOWS else "herdr-veil-askpass"
 MANIFEST_NAME = ".herdr-veil-install.json"
+REQUIRED_ICON_SVGS = (
+    "alert-triangle.svg",
+    "eye-off.svg",
+    "eye.svg",
+    "key.svg",
+    "lock.svg",
+    "server.svg",
+    "shield-check.svg",
+    "x.svg",
+)
 
 RELEASE_ASSETS: dict[tuple[str, str], str] = {
     ("darwin", "arm64"): "herdr-veil-macos-aarch64.tar.gz",
@@ -433,18 +443,21 @@ def main(argv: list[str] | None = None) -> int:
         icons_dst = mod_dest / "icons"
 
         prev_owned_icons: set[Path] = set()
+        prev_owned_icon_keys: set[Path] = set()
         if manifest_path.is_file():
             try:
                 prev_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                prev_owned_icons = {
-                    Path(p)
-                    for p in prev_manifest.get("mod_files", [])
-                    if Path(p).parent == icons_dst
-                }
+                for raw_path in prev_manifest.get("mod_files", []):
+                    owned_path = Path(raw_path)
+                    if owned_path.parent == icons_dst or owned_path.parent.resolve() == icons_dst.resolve():
+                        prev_owned_icons.add(owned_path)
+                        prev_owned_icon_keys.add(owned_path.resolve())
             except (OSError, ValueError, TypeError):
                 prev_owned_icons = set()
+                prev_owned_icon_keys = set()
 
-        # Pre-validate the UI bundle before replacing binaries or existing mod files.
+        # Pre-validate the UI bundle (all referenced SVGs, LICENSE, and unowned destination collisions)
+        # before replacing binaries or existing mod files.
         staged_icon_files: list[Path] = []
         staged_icons_license: Path | None = None
         if install_ui and not (args.release and args.dry_run):
@@ -455,10 +468,25 @@ def main(argv: list[str] | None = None) -> int:
             main_js_text = (mod_src / "main.js").read_text(encoding="utf-8", errors="replace")
             requires_icons = "mods/herdr-veil/icons/" in main_js_text
             staged_icon_files = sorted(icons_src.glob("*.svg")) if icons_src.is_dir() else []
+            present_svgs = {p.name for p in staged_icon_files}
+            missing_svgs = [name for name in REQUIRED_ICON_SVGS if name not in present_svgs]
             license_candidate = icons_src / "LICENSE"
             staged_icons_license = license_candidate if license_candidate.is_file() else None
-            if requires_icons and (not staged_icon_files or staged_icons_license is None):
-                raise SystemExit(f"Missing mod icons or license: {icons_src}")
+            if requires_icons and (not staged_icon_files or missing_svgs or staged_icons_license is None):
+                detail = f" (missing: {', '.join(missing_svgs)})" if missing_svgs else ""
+                raise SystemExit(f"Missing mod icons or license: {icons_src}{detail}")
+
+            planned_icon_items = [*staged_icon_files]
+            if staged_icons_license is not None:
+                planned_icon_items.append(staged_icons_license)
+            for src_item in planned_icon_items:
+                dst_item = icons_dst / src_item.name
+                if (dst_item.exists() or dst_item.is_symlink()) and (
+                    dst_item not in prev_owned_icons and dst_item.resolve() not in prev_owned_icon_keys
+                ):
+                    raise SystemExit(
+                        f"Refusing to overwrite unowned file: {dst_item}; move or remove it before installing."
+                    )
 
         if args.dry_run:
             print(f"[dry-run] Would atomically install {src_bin} -> {dest_bin}")

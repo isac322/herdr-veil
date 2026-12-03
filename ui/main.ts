@@ -451,12 +451,15 @@ export default class HerdrVeilDialog extends View {
 
     cx.spawn(async (c) => {
       if (this._closed) return;
+      void loadHostSettingsLocale()
+        .then((loc) => {
+          if (!this._closed && loc) c.notify();
+        })
+        .catch(() => undefined);
+
       let req: UiHandoffDescriptor | null = null;
       try {
-        const [raw] = await Promise.all([
-          readTextFile(resolveHandoffPath()),
-          loadHostSettingsLocale(),
-        ]);
+        const raw = await readTextFile(resolveHandoffPath());
         req = raw ? (JSON.parse(raw) as UiHandoffDescriptor) : null;
       } catch {
         req = null;
@@ -775,7 +778,8 @@ export default class HerdrVeilDialog extends View {
       .child(
         div()
           .flex_initial()
-          .max_w(160)
+          .min_w(0)
+          .max_w(140)
           .truncate()
           .text_size(sz.title)
           .font_semibold()
@@ -793,16 +797,15 @@ export default class HerdrVeilDialog extends View {
           .child(where),
       );
 
-    let right = h_flex().flex_initial().min_w(0).overflow_hidden().gap(0).items_stretch();
+    let right = h_flex().flex_none().gap(0).items_stretch();
     right = isKeep ? right.h_full() : right.items_center().gap(6);
 
     if (isRemote) {
       const hostLabel = machine ? `@${machine}` : t(locale, "remoteFallback");
       const hostTag = h_flex()
         .id("veil-remote-host")
-        .flex_initial()
-        .min_w(0)
-        .max_w(150)
+        .flex_none()
+        .max_w(140)
         .overflow_hidden()
         .items_center()
         .gap(5)

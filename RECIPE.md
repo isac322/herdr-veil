@@ -104,9 +104,11 @@ python3 scripts/install.py --from-source --start-service --yes
    ```
 3. Register `herdr-veil mcp` in your coding agent config (no `env_vars` overrides or `sudo` wrappers required; `SUDO_ASKPASS` / `SKILL.md` are optional). See the snippets printed by `install.py` or `README.md`.
 
-## 5. Optional: Match a Custom Herdr Layout
+## 5. Optional: Language & Custom Herdr Layout
 
-Default Herdr and `herdr-keep` (automatic full-bleed detection) work out of the box. If the user runs another third-party Herdr layout:
+Default Herdr and `herdr-keep` (automatic full-bleed detection) work out of the box. For UI language, `herdr-veil` follows `herdr-keep` settings (`keep.settings` / `keep.herdrLanguage` / `keep.systemLocale`) when Keep is active, and `~/.config/herdr-app/settings.json` (`"language": "ko"` or `"en"`) in standalone Herdr without Keep (defaulting to English otherwise).
+
+If the user runs another third-party Herdr layout:
 
 1. Inspect the active layout JSON under `~/.config/herdr-app/layouts/` and its mod UI styles under `~/.config/herdr-app/mods/`.
 2. Add a pure GPUI JS view renderer for that layout name inside `~/.config/herdr-app/mods/herdr-veil/custom_skins.js` (`export const customSkins = { "<layout>": ({ c, sz, vm, slots, actions }) => ... };`). Keep `main.js` untouched so upgrades preserve your skin.

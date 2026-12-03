@@ -427,6 +427,33 @@ class InstallerTests(unittest.TestCase):
         self.assertNotEqual(bad_pkg.returncode, 0)
         self.assertIn("Required UI icons missing", bad_pkg.stderr)
 
+        # Partial icons directory (only 1 SVG + LICENSE) must also be rejected by package_release.py.
+        partial_ui = self.root / "partial-icons-ui"
+        (partial_ui / "icons").mkdir(parents=True)
+        for fname in ("main.js", "mod.json"):
+            shutil.copy2(REPO_ROOT / "mods" / "herdr-veil" / fname, partial_ui / fname)
+        shutil.copy2(REPO_ROOT / "mods" / "herdr-veil" / "icons" / "shield-check.svg", partial_ui / "icons" / "shield-check.svg")
+        shutil.copy2(REPO_ROOT / "mods" / "herdr-veil" / "icons" / "LICENSE", partial_ui / "icons" / "LICENSE")
+        partial_pkg = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "scripts" / "package_release.py"),
+                "--target",
+                "x86_64-unknown-linux-gnu",
+                "--binary",
+                str(self.fake_bin),
+                "--ui-dir",
+                str(partial_ui),
+                "--out",
+                str(self.root / "partial.tar.gz"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(partial_pkg.returncode, 0)
+        self.assertIn("Required UI icons missing", partial_pkg.stderr)
+
     def test_custom_icons_preserved_legacy_v011_bundle_and_atomic_icon_preflight(self) -> None:
         # 1. Legacy v0.1.1 bundle (no icons/ directory and main.js without icons/ refs) must still install.
         legacy_bundle = self.root / "legacy-bundle"
@@ -457,9 +484,63 @@ class InstallerTests(unittest.TestCase):
         )
         self.assertEqual(legacy_res.returncode, 0, legacy_res.stderr)
 
-        # 2. Current bundle missing icons/ fails BEFORE overwriting installed binary.
+        # 2. Upgrading v0.1.1 when user created unowned `icons/x.svg` must abort BEFORE overwriting anything.
         sentinel_bin = self.bin_dir / BIN_NAME
         sentinel_bin.write_text("#!/bin/sh\necho keep-intact\n", encoding="utf-8")
+        unowned_icon = self.app_home / "mods" / "herdr-veil" / "icons" / "x.svg"
+        unowned_icon.parent.mkdir(parents=True, exist_ok=True)
+        unowned_icon.write_text("<svg>user-custom</svg>", encoding="utf-8")
+        collision_res = subprocess.run(
+            [
+                sys.executable,
+                str(INSTALL_PY),
+                "--prebuilt-bin",
+                str(self.fake_bin),
+                "--bin-dir",
+                str(self.bin_dir),
+                "--app-home",
+                str(self.app_home),
+                "--yes",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(collision_res.returncode, 0)
+        self.assertIn("Refusing to overwrite unowned file", collision_res.stderr)
+        self.assertEqual(unowned_icon.read_text(encoding="utf-8"), "<svg>user-custom</svg>")
+        self.assertIn("keep-intact", sentinel_bin.read_text(encoding="utf-8"))
+        unowned_icon.unlink()
+
+        # 3. Partial bundle (only 1 SVG + LICENSE) fails BEFORE overwriting installed binary.
+        partial_bundle = self.root / "partial-bundle"
+        (partial_bundle / "mods" / "herdr-veil" / "icons").mkdir(parents=True)
+        (partial_bundle / "scripts").mkdir(parents=True)
+        shutil.copy2(self.fake_bin, partial_bundle / BIN_NAME)
+        shutil.copy2(REPO_ROOT / "mods" / "herdr-veil" / "main.js", partial_bundle / "mods" / "herdr-veil" / "main.js")
+        shutil.copy2(REPO_ROOT / "mods" / "herdr-veil" / "mod.json", partial_bundle / "mods" / "herdr-veil" / "mod.json")
+        shutil.copy2(REPO_ROOT / "mods" / "herdr-veil" / "icons" / "shield-check.svg", partial_bundle / "mods" / "herdr-veil" / "icons" / "shield-check.svg")
+        shutil.copy2(REPO_ROOT / "mods" / "herdr-veil" / "icons" / "LICENSE", partial_bundle / "mods" / "herdr-veil" / "icons" / "LICENSE")
+        shutil.copy2(INSTALL_PY, partial_bundle / "scripts" / "install.py")
+        partial_res = subprocess.run(
+            [
+                sys.executable,
+                str(partial_bundle / "scripts" / "install.py"),
+                "--bin-dir",
+                str(self.bin_dir),
+                "--app-home",
+                str(self.app_home),
+                "--yes",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(partial_res.returncode, 0)
+        self.assertIn("Missing mod icons or license", partial_res.stderr)
+        self.assertIn("keep-intact", sentinel_bin.read_text(encoding="utf-8"))
+
+        # 4. Current bundle completely missing icons/ also fails BEFORE overwriting installed binary.
         broken_bundle = self.root / "broken-bundle"
         (broken_bundle / "mods" / "herdr-veil").mkdir(parents=True)
         (broken_bundle / "scripts").mkdir(parents=True)

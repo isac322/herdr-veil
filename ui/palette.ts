@@ -244,26 +244,45 @@ export function resolvePalette(
   const defaultBg: VeilColor = isDark ? "#08090b" : "#ffffff";
   const appBg = compositeOver(asHexColor(tok.background, defaultBg), defaultBg);
   const popover = compositeOver(asHexColor(tok.popover, isDark ? "#141821" : "#ffffff"), appBg);
+  const surfaceDark = isHexDark(popover);
   const canvas = compositeOver(asHexColor(tok.canvas ?? tok.background, appBg), appBg);
-  const chrome = compositeOver(asHexColor(tok.chrome, isDark ? "#0e1016" : "#f2f4f8"), popover);
-  const raised = compositeOver(asHexColor(tok.raised, isDark ? "#1a202d" : "#e6eaf1"), popover);
-  const hover = compositeOver(asHexColor(tok.hover, isDark ? "#212838" : "#dde3ed"), popover);
-  const border = asHexColor(tok.border, isDark ? "#1c212c" : "#dde2ec");
-  const fg = compositeOver(asHexColor(tok.foreground, isDark ? "#f3f4f6" : "#111827"), popover);
-  const muted = compositeOver(asHexColor(tok.muted, isDark ? "#9ca3af" : "#4b5563"), popover);
-  const dim = compositeOver(asHexColor(tok.dim, isDark ? "#9aa3b2" : "#525965"), popover);
-  const accent = compositeOver(asHexColor(tok.accent, isDark ? "#2563eb" : "#1d4ed8"), popover);
+  const chrome = compositeOver(
+    asHexColor(tok.chrome, surfaceDark ? "#0e1016" : "#f2f4f8"),
+    popover,
+  );
+  const raised = compositeOver(
+    asHexColor(tok.raised, surfaceDark ? "#1a202d" : "#e6eaf1"),
+    popover,
+  );
+  const hover = compositeOver(asHexColor(tok.hover, surfaceDark ? "#212838" : "#dde3ed"), popover);
+  const border = asHexColor(tok.border, surfaceDark ? "#1c212c" : "#dde2ec");
+  const fg = compositeOver(
+    asHexColor(tok.foreground, surfaceDark ? "#f3f4f6" : "#111827"),
+    popover,
+  );
+  const muted = compositeOver(asHexColor(tok.muted, surfaceDark ? "#9ca3af" : "#4b5563"), popover);
+  const dim = compositeOver(asHexColor(tok.dim, surfaceDark ? "#9aa3b2" : "#525965"), popover);
+  const accent = compositeOver(
+    asHexColor(tok.accent, surfaceDark ? "#2563eb" : "#1d4ed8"),
+    popover,
+  );
   const accentText = compositeOver(
-    asHexColor(tok.accent_text, isDark ? "#60a5fa" : "#1d4ed8"),
+    asHexColor(tok.accent_text, surfaceDark ? "#60a5fa" : "#1d4ed8"),
     popover,
   );
   const solid = compositeOver(asHexColor(tok.solid, fg), popover);
   const solidFg = compositeOver(
-    asHexColor(tok.solid_foreground, isDark ? "#08090b" : "#ffffff"),
+    asHexColor(tok.solid_foreground, surfaceDark ? "#08090b" : "#ffffff"),
     solid,
   );
-  const blocked = compositeOver(asHexColor(tok.blocked, isDark ? "#f59e0b" : "#b45309"), popover);
-  const danger = compositeOver(asHexColor(tok.ansi1, isDark ? "#f87171" : "#b91c1c"), popover);
+  const blockedSeed = compositeOver(
+    asHexColor(tok.blocked, surfaceDark ? "#f59e0b" : "#b45309"),
+    popover,
+  );
+  const dangerSeed = compositeOver(
+    asHexColor(tok.ansi1, surfaceDark ? "#f87171" : "#b91c1c"),
+    popover,
+  );
 
   const doneToken = asHexColor(tok.done, "" as VeilColor);
   const doneRaw = doneToken ? compositeOver(doneToken, popover) : ("" as VeilColor);
@@ -271,7 +290,6 @@ export function resolvePalette(
   const ansi2Raw = ansi2Token ? compositeOver(ansi2Token, popover) : ("" as VeilColor);
 
   let trustSource: TrustSource = "fallback";
-  const surfaceDark = isHexDark(popover);
   let seedHex: VeilColor = surfaceDark ? "#34d399" : "#059669";
   if (doneRaw && isGreenHue(doneRaw)) {
     seedHex = doneRaw;
@@ -332,8 +350,16 @@ export function resolvePalette(
     }
   }
 
+  const blockedSurface = mixHex(popover, blockedSeed, surfaceDark ? 0.14 : 0.11);
+  const blockedBorder = mixHex(popover, blockedSeed, surfaceDark ? 0.38 : 0.34);
+  const blockedSurfaceDark = isHexDark(blockedSurface);
+  const blocked = tuneForContrast(blockedSeed, blockedSurface, 4.6, !blockedSurfaceDark);
   const blockedFg: VeilColor =
     contrastRatio(blocked, "#090b0f") > contrastRatio(blocked, "#ffffff") ? "#090b0f" : "#ffffff";
+
+  const dangerSurface = mixHex(popover, dangerSeed, surfaceDark ? 0.14 : 0.1);
+  const dangerSurfaceDark = isHexDark(dangerSurface);
+  const danger = tuneForContrast(dangerSeed, dangerSurface, 4.6, !dangerSurfaceDark);
 
   return {
     isDark,
@@ -345,10 +371,10 @@ export function resolvePalette(
     input: compositeOver(asHexColor(tok.input, raised), popover),
     codeBg,
     border,
-    borderStrong: deriveBorderStrong(border, fg, isDark),
-    floatEdge: isDark ? "#ffffff18" : "#0f172a1c",
-    rimTop: isDark ? "#ffffff20" : "#ffffffeb",
-    scrim: isDark ? "#020308a8" : "#0f172a4a",
+    borderStrong: deriveBorderStrong(border, fg, surfaceDark),
+    floatEdge: surfaceDark ? "#ffffff18" : "#0f172a1c",
+    rimTop: surfaceDark ? "#ffffff20" : "#ffffffeb",
+    scrim: surfaceDark ? "#020308a8" : "#0f172a4a",
     fg,
     muted,
     dim,
@@ -358,10 +384,10 @@ export function resolvePalette(
     solidFg,
     blocked,
     blockedFg,
-    blockedSurface: mixHex(popover, blocked, surfaceDark ? 0.16 : 0.13),
-    blockedBorder: mixHex(popover, blocked, surfaceDark ? 0.42 : 0.36),
+    blockedSurface,
+    blockedBorder,
     danger,
-    dangerSurface: mixHex(popover, danger, surfaceDark ? 0.18 : 0.11),
+    dangerSurface,
     done: doneRaw && isGreenHue(doneRaw) ? doneRaw : seedHex,
     trustPrimary,
     trustFg,

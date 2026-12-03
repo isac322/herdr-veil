@@ -35,6 +35,18 @@ def resolve_source_date_epoch(explicit: int | None, repo_root: Path) -> int:
     return DEFAULT_EPOCH
 
 
+REQUIRED_ICON_SVGS = (
+    "alert-triangle.svg",
+    "eye-off.svg",
+    "eye.svg",
+    "key.svg",
+    "lock.svg",
+    "server.svg",
+    "shield-check.svg",
+    "x.svg",
+)
+
+
 def collect_entries(
     repo_root: Path,
     binary: Path,
@@ -58,9 +70,12 @@ def collect_entries(
 
     icons_dir = ui_dir / "icons"
     icon_files = sorted(icons_dir.glob("*.svg")) if icons_dir.is_dir() else []
+    present_svgs = {p.name for p in icon_files}
+    missing_svgs = [name for name in REQUIRED_ICON_SVGS if name not in present_svgs]
     icons_license = icons_dir / "LICENSE"
-    if not icon_files:
-        raise SystemExit(f"Required UI icons missing: {icons_dir}")
+    if not icon_files or missing_svgs:
+        detail = f" ({', '.join(missing_svgs)})" if missing_svgs and icon_files else ""
+        raise SystemExit(f"Required UI icons missing: {icons_dir}{detail}")
     if not icons_license.is_file():
         raise SystemExit(f"Required UI icons license missing: {icons_license}")
     for icon_file in icon_files:

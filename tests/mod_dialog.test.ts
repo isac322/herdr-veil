@@ -41,6 +41,7 @@ const env = {
   notices: [] as { title: string; body?: string; level?: string }[],
   handoffRaw: null as string | null,
   hostSettingsRaw: null as string | null,
+  hostSettingsPending: false,
   stats: {
     inputCreated: 0,
     inputReleased: 0,
@@ -184,8 +185,13 @@ mock.module("herdr", () => ({
   notify: (n: { title: string; body?: string; level?: string }) => {
     env.notices.push(n);
   },
-  readTextFile: async (p: string) =>
-    String(p).endsWith("/settings.json") ? env.hostSettingsRaw : env.handoffRaw,
+  readTextFile: async (p: string) => {
+    if (String(p).endsWith("/settings.json")) {
+      if (env.hostSettingsPending) return await new Promise<null>(() => {});
+      return env.hostSettingsRaw;
+    }
+    return env.handoffRaw;
+  },
   appHome: () => "/tmp/mock-app-home",
   home: () => "/tmp/mock-home",
 }));
@@ -278,6 +284,11 @@ describe("herdr-veil dialog mod", () => {
     if (keepCard) {
       expect(getOp(keepCard, "rounded")).toEqual([0]);
       expect(getOp(keepCard, "border_1")).toBeUndefined();
+      const keepShadowLg = findNodes(keepCard, (n) => Boolean(getOp(n, "shadow_lg")))[0];
+      expect(keepShadowLg).toBeDefined();
+      if (keepShadowLg) {
+        expect(getOp(keepShadowLg, "border_1")).toBeUndefined();
+      }
     }
     expect(keepTrustStrip).not.toBeNull();
     expect(keepClose).not.toBeNull();
@@ -299,6 +310,11 @@ describe("herdr-veil dialog mod", () => {
     expect(defCard).not.toBeNull();
     if (defCard) {
       expect(getOp(defCard, "rounded")).toEqual([8]);
+      const defShadowLg = findNodes(defCard, (n) => Boolean(getOp(n, "shadow_lg")))[0];
+      expect(defShadowLg).toBeDefined();
+      if (defShadowLg) {
+        expect(getOp(defShadowLg, "border_1")).toBeDefined();
+      }
     }
     expect(findById(defTree, "veil-close")).toBeNull();
     const defCancel = findById(defTree, "veil-cancel");
@@ -754,10 +770,38 @@ describe("herdr-veil dialog mod", () => {
       expect(win98.trustSource).toBe("ansi2");
       expect(contrastRatio(win98.trustPrimary, win98.trustFg)).toBeGreaterThanOrEqual(4.5);
       expect(contrastRatio(win98.trustText, win98.trustSurface)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(win98.trustText, win98.chrome)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(win98.blocked, win98.blockedSurface)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(win98.blocked, win98.blockedFg)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(win98.danger, win98.dangerSurface)).toBeGreaterThanOrEqual(4.5);
       expect(
         contrastRatio(opaqueHoverBg(win98.trustPrimary, win98.trustFg), win98.trustFg),
       ).toBeGreaterThanOrEqual(4.5);
     }
+
+    const atomOneDark = resolvePalette(
+      {
+        background: "#282c34",
+        canvas: "#282c34",
+        chrome: "#21252b",
+        popover: "#282c34",
+        raised: "#2c313c",
+        done: "#98c379",
+        blocked: "#e5c07b",
+        ansi1: "#e06c75",
+      },
+      { dark: true },
+    );
+    expect(contrastRatio(atomOneDark.blocked, atomOneDark.blockedSurface)).toBeGreaterThanOrEqual(
+      4.5,
+    );
+    expect(contrastRatio(atomOneDark.blocked, atomOneDark.blockedFg)).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(atomOneDark.danger, atomOneDark.dangerSurface)).toBeGreaterThanOrEqual(
+      4.5,
+    );
+    expect(contrastRatio(atomOneDark.trustText, atomOneDark.trustSurface)).toBeGreaterThanOrEqual(
+      4.5,
+    );
 
     // Translucent #rrggbbaa border & transparent #00000000 canvas must respect alpha compositing.
     const translucent = resolvePalette(
@@ -808,28 +852,51 @@ describe("herdr-veil dialog mod", () => {
     const origLayout = env.layoutTree;
     const origHandoff = env.handoffRaw;
     const origHostSettingsRaw = env.hostSettingsRaw;
+    const hostSettingsRawPendingPromise = false;
     try {
+      void hostSettingsRawPendingPromise;
       resetCachedHostLocale();
       env.sharedMap = {};
       env.hostSettingsRaw = JSON.stringify({ language: "ko" });
       await loadHostSettingsLocale();
-      expect(detectLocale({ systemLocale: "en-US" })).toBe("ko");
+      expect(detectLocale()).toBe("ko");
 
       resetCachedHostLocale();
       env.hostSettingsRaw = null;
       await loadHostSettingsLocale();
       env.sharedMap = { "keep.settings": { language: "system" }, "keep.systemLocale": "ko-KR" };
-      expect(detectLocale({ systemLocale: "en-US" })).toBe("ko");
+      expect(detectLocale()).toBe("ko");
       env.sharedMap = {
         "keep.settings": { language: "system" },
         "keep.herdrLanguage": "en",
         "keep.systemLocale": "ko-KR",
       };
-      expect(detectLocale({ systemLocale: "ko-KR" })).toBe("en");
+      expect(detectLocale()).toBe("en");
       env.sharedMap = { "keep.settings": { language: "en" } };
-      expect(detectLocale({ systemLocale: "ko-KR" })).toBe("en");
+      expect(detectLocale()).toBe("en");
       env.sharedMap = {};
-      expect(detectLocale({ hostLocale: null, systemLocale: "ko-KR" })).toBe("ko");
+      expect(detectLocale({ hostLocale: null })).toBe("en");
+
+      // Hung settings.json read must NOT block handoff activation, focus, or countdown.
+      env.hostSettingsPending = true;
+      env.checkingMode = false;
+      env.handoffRaw = JSON.stringify({
+        req_id: "req_aaaa1111222233334444555566667777",
+        agent: "codex",
+        cwd: "~/proj",
+        trigger_kind: "mcp",
+        purpose: "Non-blocking locale read test",
+        fields: [{ name: "tok", label: "tok", masked: true }],
+        bridge_url: "http://127.0.0.1:49998",
+        token: "tok-nonblock",
+        deadline_ms: Date.now() + 30_000,
+      });
+      const dlgNonBlock = new HerdrVeilDialog();
+      dlgNonBlock.init(undefined, makeCx());
+      await new Promise((r) => setTimeout(r, 15));
+      expect(dlgNonBlock.state).toBe("form");
+      dlgNonBlock.close(makeCx());
+      env.hostSettingsPending = false;
 
       // Preserve remote host prefix in vm.where for custom skins even when Keep splits @machine in built-in header.
       let capturedSkinWhere = "";
@@ -883,15 +950,23 @@ describe("herdr-veil dialog mod", () => {
       expect(renderedText).toContain(I18N_MESSAGES.ko.show);
       expect(renderedText).toContain(I18N_MESSAGES.ko.kbdHintNext);
 
-      // Remote host tag must be bounded (max_w 150 + overflow_hidden) with truncated label child.
+      // Remote host tag must be bounded (max_w 140 + overflow_hidden) inside a flex_none right container.
       const hostTag = findById(tree, "veil-remote-host");
       expect(hostTag).not.toBeNull();
       if (hostTag) {
-        expect(getOp(hostTag, "max_w")?.[0]).toBe(150);
+        expect(getOp(hostTag, "max_w")?.[0]).toBe(140);
         expect(getOp(hostTag, "overflow_hidden")).toBeDefined();
         const hostTrunc = findNodes(hostTag, (n) => Boolean(getOp(n, "truncate")))[0];
         expect(hostTrunc).toBeDefined();
       }
+      const rightContainer = findNodes(
+        tree,
+        (n) =>
+          Boolean(findById(n, "veil-remote-host")) &&
+          Boolean(findById(n, "veil-close")) &&
+          Boolean(getOp(n, "flex_none")),
+      )[0];
+      expect(rightContainer).toBeDefined();
 
       // #veil-submit label and key glyph must remain opaque (zero opacity reduction on kbd child).
       const submitBtn = findById(tree, "veil-submit");
