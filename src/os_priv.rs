@@ -2123,11 +2123,11 @@ mod windows_peer {
         STILL_ACTIVE, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Networking::WinSock::{
-        AF_UNIX, FD_SET, FIONBIO, INVALID_SOCKET, SIO_AF_UNIX_GETPEERPID, SO_ERROR, SO_RCVTIMEO,
-        SOCK_STREAM, SOCKADDR, SOCKADDR_UN, SOCKET, SOCKET_ERROR, SOL_SOCKET, TIMEVAL,
+        AF_UNIX, FD_SET, FIONBIO, INVALID_SOCKET, SIO_AF_UNIX_GETPEERPID, SO_ERROR, SOCK_STREAM,
+        SOCKADDR, SOCKADDR_UN, SOCKET, SOCKET_ERROR, SOL_SOCKET, TIMEVAL,
         WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED, WSADATA, WSAEALREADY, WSAECONNREFUSED,
         WSAEINPROGRESS, WSAEWOULDBLOCK, WSAGetLastError, WSAIoctl, WSASocketW, WSAStartup,
-        closesocket, connect, getsockopt, ioctlsocket, recv, select, send, setsockopt,
+        closesocket, connect, getsockopt, ioctlsocket, recv, select, send,
     };
     use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
     use windows_sys::Win32::System::Threading::{
@@ -2588,7 +2588,9 @@ mod windows_peer {
         use std::fs;
         use std::process::Command;
         use std::sync::Arc;
-        use windows_sys::Win32::Networking::WinSock::{accept, bind, listen};
+        use windows_sys::Win32::Networking::WinSock::{
+            SO_RCVTIMEO, accept, bind, listen, setsockopt,
+        };
 
         #[test]
         fn windows_peer_identity_detects_child_exit_and_live_self() {
