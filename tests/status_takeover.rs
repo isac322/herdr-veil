@@ -191,10 +191,10 @@ impl MockHc {
 
     /// Sets the terminal's pid and root status, keeping its labels except `veil.req`.
     fn set(&self, pid: u32, status: &str) {
-        self.set_owned(pid, status, None);
+        self.set_owned(pid, status, Some(REQ_A));
     }
 
-    /// Like [`Self::set`], with the terminal's `veil.req` label naming the owning request.
+    /// Like [`Self::set`], with the terminal's `veil.req` label naming `owner` (or none).
     fn set_owned(&self, pid: u32, status: &str, owner: Option<&str>) {
         let mut labels = self.read_state()["labels"].clone();
         if !labels.is_object() {
@@ -395,7 +395,7 @@ async fn leaves_shells_and_non_working_agents_alone() {
 }
 
 #[tokio::test]
-async fn restore_is_skipped_while_another_request_owns_the_terminal() {
+async fn a_takeover_restores_even_after_another_request_took_the_terminal() {
     let mut term = Terminal::spawn();
     let hc = MockHc::new();
     hc.set_owned(
@@ -408,50 +408,20 @@ async fn restore_is_skipped_while_another_request_owns_the_terminal() {
         .expect("takeover");
     term.drain();
 
-    // Request B replaced A's label while A's dialog was cancelled.
+    // Request B replaced A's label; with A's takeover on the terminal it takes nothing over.
     hc.set_owned(term.pid(), &blocked_status("codex"), Some(REQ_B));
-    a.restore(&hc.client).await;
-    assert!(term.drain().is_empty(), "B still needs the user");
-}
-
-#[tokio::test]
-async fn a_superseding_request_adopts_the_takeover_and_restores_last() {
-    let mut term = Terminal::spawn();
-    let hc = MockHc::new();
-    hc.set_owned(
-        term.pid(),
-        r#"{"app":"codex","state":"working"}"#,
-        Some(REQ_A),
-    );
-    let a = StatusTakeover::begin(&hc.client, "t7", REQ_A)
-        .await
-        .expect("takeover A");
-    assert_eq!(
-        String::from_utf8(term.drain()).unwrap(),
-        blocked_report("codex")
-    );
-
-    hc.set_owned(term.pid(), &blocked_status("codex"), Some(REQ_B));
-    let b = StatusTakeover::begin(&hc.client, "t7", REQ_B)
-        .await
-        .expect("B adopts A's takeover");
-    assert!(term.drain().is_empty(), "adopting writes nothing");
-
-    a.restore(&hc.client).await;
-    assert!(term.drain().is_empty());
-
     assert!(
-        hc.label(&status_label(REQ_A)).is_some(),
-        "A leaves the saved record to B"
+        StatusTakeover::begin(&hc.client, "t7", REQ_B)
+            .await
+            .is_none()
     );
-
-    hc.set_owned(term.pid(), &blocked_status("codex"), None);
-    b.restore(&hc.client).await;
+    assert!(term.drain().is_empty(), "single flight: B writes nothing");
+    a.restore(&hc.client).await;
     assert_eq!(
         String::from_utf8(term.drain()).unwrap(),
         "\x1b]7501;app=codex:state=working\x07"
     );
-    assert_eq!(hc.label(&status_label(REQ_A)), None, "B retires it");
+    assert_eq!(hc.label(&status_label(REQ_A)), None);
 }
 
 #[tokio::test]
@@ -536,12 +506,11 @@ async fn an_interrupted_request_heals_a_takeover_left_for_it() {
         .expect("takeover A");
     term.drain();
 
-    // B published its label, so A skips its restore; B is then cancelled before its lookup.
-    hc.set_owned(term.pid(), &blocked_status("codex"), Some(REQ_B));
-    a.restore(&hc.client).await;
+    // A dies without restoring (its takeover is never settled); B then ends without one.
+    drop(a);
     assert!(term.drain().is_empty());
 
-    // B's cleanup cleared its label and heals the takeover nobody owns anymore.
+    // B's cleanup cleared its label and heals the takeover A left behind.
     hc.set_owned(term.pid(), &blocked_status("codex"), None);
     heal(&hc, REQ_B).await;
     assert_eq!(
@@ -699,101 +668,67 @@ async fn healing_settles_a_takeover_that_may_still_be_pending() {
 }
 
 #[tokio::test]
-async fn a_settled_takeover_also_retires_stale_backups() {
+async fn a_leftover_backup_skips_the_signal_and_is_retired_at_cleanup() {
     let mut term = Terminal::spawn();
     let hc = MockHc::new();
     let working = r#"{"app":"codex","state":"working"}"#;
     hc.set_owned(term.pid(), working, Some(REQ_A));
     hc.put_label(&status_label(REQ_B), "stale");
-    let a = StatusTakeover::begin(&hc.client, "t7", REQ_A)
-        .await
-        .expect("takeover");
-    term.drain();
+    assert!(
+        StatusTakeover::begin(&hc.client, "t7", REQ_A)
+            .await
+            .is_none()
+    );
+    assert!(term.drain().is_empty());
+    assert_eq!(hc.label(&status_label(REQ_A)), None, "no backup was saved");
 
-    hc.set_owned(term.pid(), &blocked_status("codex"), None);
-    a.restore(&hc.client).await;
-    assert_eq!(hc.label(&status_label(REQ_A)), None);
-    assert_eq!(hc.label(&status_label(REQ_B)), None);
+    heal(&hc, REQ_A).await;
+    assert!(term.drain().is_empty(), "the root never showed a takeover");
+    assert_eq!(
+        hc.label(&status_label(REQ_B)),
+        None,
+        "the leftover is retired"
+    );
 }
 
 #[tokio::test]
-async fn an_older_takeover_defers_to_a_newer_one() {
+async fn an_overlapping_request_never_touches_the_active_takeover() {
     let mut term = Terminal::spawn();
     let hc = MockHc::new();
-    let w1 = r#"{"app":"codex","msg":"one","state":"working"}"#;
-    let w2 = r#"{"app":"codex","msg":"two","state":"working"}"#;
-    hc.set_owned(term.pid(), w1, Some(REQ_A));
+    let working = r#"{"app":"codex","msg":"exact","state":"working"}"#;
+    hc.set_owned(term.pid(), working, Some(REQ_A));
     let a = StatusTakeover::begin(&hc.client, "t7", REQ_A)
         .await
         .expect("takeover A");
     term.drain();
 
-    // The agent reported again (W2) and B took over W2.
-    hc.set_owned(term.pid(), w2, Some(REQ_B));
-    let b = StatusTakeover::begin(&hc.client, "t7", REQ_B)
-        .await
-        .expect("takeover B");
-    term.drain();
-
-    // B's label is gone before A settles; the root shows B's (identical) blocked marker.
-    hc.set_owned(term.pid(), &blocked_status("codex"), None);
-    a.restore(&hc.client).await;
-    assert!(term.drain().is_empty(), "A must not restore its stale W1");
-    assert!(
-        hc.label(&status_label(REQ_B)).is_some(),
-        "B's backup is kept"
-    );
-
-    b.restore(&hc.client).await;
-    assert_eq!(
-        String::from_utf8(term.drain()).unwrap(),
-        format!(
-            "\x1b]7501;app=codex:msg={}:state=working\x07",
-            STANDARD.encode("two")
-        )
-    );
-    assert_eq!(hc.label(&status_label(REQ_B)), None);
-    assert_eq!(
-        hc.label(&status_label(REQ_A)),
-        None,
-        "B settles A's earlier backup too"
-    );
-}
-
-#[tokio::test]
-async fn a_late_unapplied_backup_never_costs_the_active_takeover_its_record() {
-    let mut term = Terminal::spawn();
-    let hc = MockHc::new();
-    let working = r#"{"app":"codex","msg":"exact","state":"working"}"#;
+    // B arrives while A's dialog is open and the agent briefly reports `working` again.
     hc.set_owned(term.pid(), working, Some(REQ_B));
-    let b = StatusTakeover::begin(&hc.client, "t7", REQ_B)
-        .await
-        .expect("takeover B");
-    term.drain();
-
-    // A read `working` earlier and only now publishes its (never applied) backup.
-    hc.put_label(&status_label(REQ_A), "late");
-    hc.set_owned(term.pid(), &blocked_status("codex"), None);
-    b.restore(&hc.client).await;
     assert!(
-        term.drain().is_empty(),
-        "B leaves the root to the last settler"
+        StatusTakeover::begin(&hc.client, "t7", REQ_B)
+            .await
+            .is_none()
     );
+    assert!(term.drain().is_empty(), "B writes nothing");
+    assert_eq!(hc.label(&status_label(REQ_B)), None, "B saves nothing");
     assert!(
-        hc.label(&status_label(REQ_B)).is_some(),
-        "B's exact backup survives"
+        hc.label(&status_label(REQ_A)).is_some(),
+        "A's backup is kept"
     );
 
-    // A's recheck fails, so it removes its own key and heals on cleanup.
-    hc.put_label(&status_label(REQ_A), "");
-    heal(&hc, REQ_A).await;
+    // B ends while A still owns a takeover: B's cleanup leaves it alone.
+    hc.set_owned(term.pid(), &blocked_status("codex"), Some(REQ_A));
+    heal(&hc, REQ_B).await;
+    assert!(term.drain().is_empty());
+    assert!(hc.label(&status_label(REQ_A)).is_some());
+
+    a.restore(&hc.client).await;
     assert_eq!(
         String::from_utf8(term.drain()).unwrap(),
         format!(
             "\x1b]7501;app=codex:msg={}:state=working\x07",
             STANDARD.encode("exact")
-        ),
-        "the exact record is restored"
+        )
     );
-    assert_eq!(hc.label(&status_label(REQ_B)), None);
+    assert_eq!(hc.label(&status_label(REQ_A)), None);
 }
