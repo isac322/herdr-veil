@@ -2123,11 +2123,11 @@ mod windows_peer {
         STILL_ACTIVE, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Networking::WinSock::{
-        AF_UNIX, FD_SET, FIONBIO, INVALID_SOCKET, SIO_AF_UNIX_GETPEERPID, SO_ERROR, SOCK_STREAM,
-        SOCKADDR, SOCKADDR_UN, SOCKET, SOCKET_ERROR, SOL_SOCKET, TIMEVAL,
-        WSA_FLAG_NO_HANDLE_INHERIT, WSADATA, WSAEALREADY, WSAECONNREFUSED, WSAEINPROGRESS,
-        WSAEWOULDBLOCK, WSAGetLastError, WSAIoctl, WSASocketW, WSAStartup, closesocket, connect,
-        getsockopt, ioctlsocket, recv, select, send,
+        AF_UNIX, FD_SET, FIONBIO, INVALID_SOCKET, SIO_AF_UNIX_GETPEERPID, SO_ERROR, SO_RCVTIMEO,
+        SOCK_STREAM, SOCKADDR, SOCKADDR_UN, SOCKET, SOCKET_ERROR, SOL_SOCKET, TIMEVAL,
+        WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED, WSADATA, WSAEALREADY, WSAECONNREFUSED,
+        WSAEINPROGRESS, WSAEWOULDBLOCK, WSAGetLastError, WSAIoctl, WSASocketW, WSAStartup,
+        closesocket, connect, getsockopt, ioctlsocket, recv, select, send, setsockopt,
     };
     use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
     use windows_sys::Win32::System::Threading::{
@@ -2379,7 +2379,8 @@ mod windows_peer {
             return WinControlSocketOutcome::NoWindow;
         }
 
-        // SAFETY: Winsock was initialized above; `WSASocketW` creates a non-inheritable `AF_UNIX` stream socket.
+        // SAFETY: Winsock was initialized above; `WSASocketW` creates an overlapped, non-inheritable
+        // `AF_UNIX` stream socket (avoiding synchronous NT file-object lock contention).
         let raw_sock = unsafe {
             WSASocketW(
                 i32::from(AF_UNIX),
@@ -2387,7 +2388,7 @@ mod windows_peer {
                 0,
                 ptr::null(),
                 0,
-                WSA_FLAG_NO_HANDLE_INHERIT,
+                WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT,
             )
         };
         if raw_sock == INVALID_SOCKET {
@@ -2408,7 +2409,9 @@ mod windows_peer {
         for (dst, &byte) in addr.sun_path.iter_mut().zip(path_bytes.iter()) {
             *dst = i8::from_ne_bytes([byte]);
         }
-        let addr_len = i32::try_from(size_of::<SOCKADDR_UN>()).unwrap_or(110);
+        let addr_len =
+            i32::try_from(std::mem::offset_of!(SOCKADDR_UN, sun_path) + path_bytes.len() + 1)
+                .unwrap_or(110);
         // SAFETY: `addr` is a properly initialized `SOCKADDR_UN` of `addr_len` bytes.
         let conn_rc = unsafe { connect(sock.0, (&raw const addr).cast::<SOCKADDR>(), addr_len) };
         if conn_rc == SOCKET_ERROR {
@@ -2613,8 +2616,16 @@ mod windows_peer {
             let sock_path = dir.join("herdr-app.sock");
 
             // SAFETY: Valid `AF_UNIX` stream socket for test server.
-            let raw_srv =
-                unsafe { WSASocketW(i32::from(AF_UNIX), SOCK_STREAM, 0, ptr::null(), 0, 0) };
+            let raw_srv = unsafe {
+                WSASocketW(
+                    i32::from(AF_UNIX),
+                    SOCK_STREAM,
+                    0,
+                    ptr::null(),
+                    0,
+                    WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT,
+                )
+            };
             assert_ne!(raw_srv, INVALID_SOCKET);
             let srv = OwnedSocket(raw_srv);
             let mut addr = SOCKADDR_UN {
@@ -2625,7 +2636,9 @@ mod windows_peer {
             for (dst, &b) in addr.sun_path.iter_mut().zip(pb.iter()) {
                 *dst = i8::from_ne_bytes([b]);
             }
-            let addr_len = i32::try_from(size_of::<SOCKADDR_UN>()).unwrap_or(110);
+            let addr_len =
+                i32::try_from(std::mem::offset_of!(SOCKADDR_UN, sun_path) + pb.len() + 1)
+                    .unwrap_or(110);
             assert_eq!(
                 unsafe { bind(srv.0, (&raw const addr).cast::<SOCKADDR>(), addr_len) },
                 0
@@ -2636,11 +2649,27 @@ mod windows_peer {
             let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
             let srv_fd = srv.0;
             let srv_thread = std::thread::spawn(move || {
+                let rcv_timeout_ms: u32 = 5_000;
                 // Conn 1: return JSON reply immediately.
                 let c1 = OwnedSocket(unsafe { accept(srv_fd, ptr::null_mut(), ptr::null_mut()) });
                 assert_ne!(c1.0, INVALID_SOCKET);
+                // SAFETY: `rcv_timeout_ms` is a 4-byte `DWORD` timeout in milliseconds.
+                unsafe {
+                    let _ = setsockopt(
+                        c1.0,
+                        SOL_SOCKET,
+                        SO_RCVTIMEO,
+                        (&raw const rcv_timeout_ms).cast::<u8>(),
+                        4,
+                    );
+                }
                 let mut rbuf = [0u8; 256];
-                let _ = unsafe { recv(c1.0, rbuf.as_mut_ptr(), 256, 0) };
+                let mut seen1 = Vec::new();
+                while !seen1.contains(&b'\n') {
+                    let n = unsafe { recv(c1.0, rbuf.as_mut_ptr(), 256, 0) };
+                    assert!(n > 0, "c1 recv failed: {n}");
+                    seen1.extend_from_slice(&rbuf[..usize::try_from(n).unwrap()]);
+                }
                 let reply = b"{\"ok\":true}\n";
                 let _ =
                     unsafe { send(c1.0, reply.as_ptr(), i32::try_from(reply.len()).unwrap(), 0) };
@@ -2649,15 +2678,25 @@ mod windows_peer {
                 // Conn 2: read full request, notify test, and keep `c2` open until client cancels.
                 let c2 = OwnedSocket(unsafe { accept(srv_fd, ptr::null_mut(), ptr::null_mut()) });
                 assert_ne!(c2.0, INVALID_SOCKET);
+                // SAFETY: `rcv_timeout_ms` is a 4-byte `DWORD` timeout in milliseconds.
+                unsafe {
+                    let _ = setsockopt(
+                        c2.0,
+                        SOL_SOCKET,
+                        SO_RCVTIMEO,
+                        (&raw const rcv_timeout_ms).cast::<u8>(),
+                        4,
+                    );
+                }
                 let mut tmp = [0u8; 256];
                 let mut seen = Vec::new();
                 while !seen.contains(&b'\n') {
                     let n = unsafe { recv(c2.0, tmp.as_mut_ptr(), 256, 0) };
-                    assert!(n > 0);
+                    assert!(n > 0, "c2 recv failed: {n}");
                     seen.extend_from_slice(&tmp[..usize::try_from(n).unwrap()]);
                 }
                 let _ = req_seen_tx.send(());
-                let _ = release_rx.recv();
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
                 drop(c2);
             });
 
@@ -2683,7 +2722,7 @@ mod windows_peer {
             let cancel2_trigger = Arc::clone(&cancel2);
             let canceller = std::thread::spawn(move || {
                 req_seen_rx
-                    .recv()
+                    .recv_timeout(Duration::from_secs(5))
                     .expect("server should observe Conn 2 request");
                 std::thread::sleep(Duration::from_millis(50));
                 cancel2_trigger.store(true, Ordering::Release);

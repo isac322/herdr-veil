@@ -3964,7 +3964,7 @@ exit 2
                 state_dir: &state_dir,
                 app_home_override: Some(&root),
             },
-            close_wait_timeout: Duration::from_secs(2),
+            close_wait_timeout: Duration::from_secs(10),
         };
         let mut pending: Option<InFlightOverlayClose> = None;
 
@@ -3977,11 +3977,20 @@ exit 2
             &mut pending,
             shut1.as_mut(),
             None,
-            tokio::time::Instant::now() + Duration::from_secs(5),
+            tokio::time::Instant::now() + Duration::from_secs(10),
         )
         .await;
-        assert!(matches!(out1, PreCloseOutcome::Failed(_)));
+        match out1 {
+            PreCloseOutcome::Failed(err) => assert!(
+                err.to_string().contains("the window hung up"),
+                "expected hung_up failure, got: {err}"
+            ),
+            PreCloseOutcome::Ready => panic!("expected Failed(hung_up), got Ready"),
+            PreCloseOutcome::Expired => panic!("expected Failed(hung_up), got Expired"),
+            PreCloseOutcome::Aborted(_) => panic!("expected Failed(hung_up), got Aborted"),
+        }
         assert!(pending.is_some());
+        assert_eq!(fs::read_to_string(&close_calls).unwrap().lines().count(), 1);
 
         // 2. Without host/command settlement evidence, every status response — including an empty
         //    overlay list (`clear`) on a live GUI — keeps A's pending close intact.
