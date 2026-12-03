@@ -428,6 +428,37 @@ def main(argv: list[str] | None = None) -> int:
         askpass_alias = bin_dir / ASKPASS_NAME
         manifest_path = bin_dir / MANIFEST_NAME
         mod_dest = app_home / "mods" / "herdr-veil"
+        mod_src = root / "mods" / "herdr-veil"
+        icons_src = mod_src / "icons"
+        icons_dst = mod_dest / "icons"
+
+        prev_owned_icons: set[Path] = set()
+        if manifest_path.is_file():
+            try:
+                prev_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                prev_owned_icons = {
+                    Path(p)
+                    for p in prev_manifest.get("mod_files", [])
+                    if Path(p).parent == icons_dst
+                }
+            except (OSError, ValueError, TypeError):
+                prev_owned_icons = set()
+
+        # Pre-validate the UI bundle before replacing binaries or existing mod files.
+        staged_icon_files: list[Path] = []
+        staged_icons_license: Path | None = None
+        if install_ui and not (args.release and args.dry_run):
+            for fname in ("main.js", "mod.json"):
+                src_file = mod_src / fname
+                if not src_file.is_file():
+                    raise SystemExit(f"Missing mod file: {src_file}")
+            main_js_text = (mod_src / "main.js").read_text(encoding="utf-8", errors="replace")
+            requires_icons = "mods/herdr-veil/icons/" in main_js_text
+            staged_icon_files = sorted(icons_src.glob("*.svg")) if icons_src.is_dir() else []
+            license_candidate = icons_src / "LICENSE"
+            staged_icons_license = license_candidate if license_candidate.is_file() else None
+            if requires_icons and (not staged_icon_files or staged_icons_license is None):
+                raise SystemExit(f"Missing mod icons or license: {icons_src}")
 
         if args.dry_run:
             print(f"[dry-run] Would atomically install {src_bin} -> {dest_bin}")
@@ -442,11 +473,8 @@ def main(argv: list[str] | None = None) -> int:
 
         mod_files_installed: list[str] = []
         if install_ui:
-            mod_src = root / "mods" / "herdr-veil"
             for fname in ("main.js", "mod.json"):
                 src_file = mod_src / fname
-                if not (args.release and args.dry_run) and not src_file.is_file():
-                    raise SystemExit(f"Missing mod file: {src_file}")
                 dst_file = mod_dest / fname
                 if args.dry_run:
                     print(f"[dry-run] Would copy {src_file} -> {dst_file}")
@@ -471,27 +499,29 @@ def main(argv: list[str] | None = None) -> int:
                         shutil.copy2(skins_src, skins_dst)
                 mod_files_installed.append(str(skins_dst))
 
-            icons_src = mod_src / "icons"
-            icons_dst = mod_dest / "icons"
             if args.release and args.dry_run:
-                print(f"[dry-run] Would copy downloaded icons/*.svg -> {icons_dst}")
-            else:
-                icon_files = sorted(icons_src.glob("*.svg")) if icons_src.is_dir() else []
-                if not icon_files:
-                    raise SystemExit(f"Missing mod icons: {icons_src}")
+                print(f"[dry-run] Would sync bundled icons/ (when shipped by release) -> {icons_dst}")
+            elif staged_icon_files or staged_icons_license is not None:
+                icon_payload: list[Path] = [*staged_icon_files]
+                if staged_icons_license is not None:
+                    icon_payload.append(staged_icons_license)
+                new_icon_dsts = {icons_dst / src_item.name for src_item in icon_payload}
                 if not args.dry_run:
                     icons_dst.mkdir(parents=True, exist_ok=True)
-                    expected_names = {icon_file.name for icon_file in icon_files}
-                    for existing_svg in icons_dst.glob("*.svg"):
-                        if existing_svg.name not in expected_names:
-                            existing_svg.unlink()
-                for icon_file in icon_files:
-                    dst_icon = icons_dst / icon_file.name
+                    for stale_icon in sorted(prev_owned_icons - new_icon_dsts):
+                        if stale_icon.is_file() or stale_icon.is_symlink():
+                            stale_icon.unlink()
+                for src_item in icon_payload:
+                    dst_icon = icons_dst / src_item.name
                     if args.dry_run:
-                        print(f"[dry-run] Would copy {icon_file} -> {dst_icon}")
+                        print(f"[dry-run] Would copy {src_item} -> {dst_icon}")
                     else:
-                        shutil.copy2(icon_file, dst_icon)
+                        shutil.copy2(src_item, dst_icon)
                     mod_files_installed.append(str(dst_icon))
+            elif prev_owned_icons and not args.dry_run:
+                for stale_icon in sorted(prev_owned_icons):
+                    if stale_icon.is_file() or stale_icon.is_symlink():
+                        stale_icon.unlink()
 
             herdr_app = shutil.which("herdr-app")
             if herdr_app:

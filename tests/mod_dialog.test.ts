@@ -40,6 +40,7 @@ const env = {
   badges: [] as (string | null)[],
   notices: [] as { title: string; body?: string; level?: string }[],
   handoffRaw: null as string | null,
+  hostSettingsRaw: null as string | null,
   stats: {
     inputCreated: 0,
     inputReleased: 0,
@@ -183,14 +184,17 @@ mock.module("herdr", () => ({
   notify: (n: { title: string; body?: string; level?: string }) => {
     env.notices.push(n);
   },
-  readTextFile: async () => env.handoffRaw,
+  readTextFile: async (p: string) =>
+    String(p).endsWith("/settings.json") ? env.hostSettingsRaw : env.handoffRaw,
+  appHome: () => "/tmp/mock-app-home",
   home: () => "/tmp/mock-home",
 }));
 
 const { default: HerdrVeilDialog } = await import("../ui/main.ts");
 const { customSkins } = await import("../ui/custom_skins.ts");
-const { I18N_MESSAGES, detectLocale, t } = await import("../ui/i18n.ts");
-const { contrastRatio, resolvePalette } = await import("../ui/palette.ts");
+const { I18N_MESSAGES, detectLocale, loadHostSettingsLocale, resetCachedHostLocale, t } =
+  await import("../ui/i18n.ts");
+const { contrastRatio, opaqueHoverBg, resolvePalette } = await import("../ui/palette.ts");
 
 function findNodes(
   root: unknown,
@@ -736,18 +740,43 @@ describe("herdr-veil dialog mod", () => {
     expect(contrastRatio(keepDark.trustText, keepDark.trustSurface)).toBeGreaterThanOrEqual(4.5);
 
     // Win98 theme defines blue `done` (#0000ff); derivation must skip it and use green `ansi2` (#00aa00).
-    const win98 = resolvePalette(
+    // Test both dark: false and dark: true (mixed appearance + light theme in Herdr).
+    for (const darkFlag of [false, true]) {
+      const win98 = resolvePalette(
+        {
+          background: "#c0c0c0",
+          popover: "#d4d0c8",
+          done: "#0000ff",
+          ansi2: "#00aa00",
+        },
+        { dark: darkFlag },
+      );
+      expect(win98.trustSource).toBe("ansi2");
+      expect(contrastRatio(win98.trustPrimary, win98.trustFg)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(win98.trustText, win98.trustSurface)).toBeGreaterThanOrEqual(4.5);
+      expect(
+        contrastRatio(opaqueHoverBg(win98.trustPrimary, win98.trustFg), win98.trustFg),
+      ).toBeGreaterThanOrEqual(4.5);
+    }
+
+    // Translucent #rrggbbaa border & transparent #00000000 canvas must respect alpha compositing.
+    const translucent = resolvePalette(
       {
-        background: "#c0c0c0",
-        popover: "#d4d0c8",
-        done: "#0000ff",
-        ansi2: "#00aa00",
+        background: "#16181d",
+        canvas: "#00000000",
+        popover: "#202020",
+        border: "#ffffff18",
+        foreground: "#f3f4f6",
+        done: "#00ff00",
       },
-      { dark: false },
+      { dark: true },
     );
-    expect(win98.trustSource).toBe("ansi2");
-    expect(contrastRatio(win98.trustPrimary, win98.trustFg)).toBeGreaterThanOrEqual(4.5);
-    expect(contrastRatio(win98.trustText, win98.trustSurface)).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(translucent.codeBg, translucent.popover)).toBeGreaterThanOrEqual(1.08);
+    expect(translucent.borderStrong.length).toBe(9);
+    expect(translucent.borderStrong).not.toBe("#fdfdfd");
+    expect(contrastRatio(opaqueHoverBg("#107f10", "#ffffff"), "#ffffff")).toBeGreaterThanOrEqual(
+      4.5,
+    );
 
     const oledFlat = resolvePalette(
       { canvas: "#000000", chrome: "#000000", popover: "#000000" },
@@ -769,7 +798,7 @@ describe("herdr-veil dialog mod", () => {
     expect(contrastRatio(noGreen.trustPrimary, noGreen.trustFg)).toBeGreaterThanOrEqual(4.5);
   });
 
-  test("enforces EN/KO i18n parity, keep locale precedence, SVG assets on disk, and vertical footer centering", async () => {
+  test("enforces EN/KO i18n parity, standalone settings.json & keep precedence, SVG assets, header truncation, and footer states", async () => {
     expect(Object.keys(I18N_MESSAGES.en).sort()).toEqual(Object.keys(I18N_MESSAGES.ko).sort());
     expect(t("en", "notifyErrorBody", { err: "HTTP 500" })).toContain("HTTP 500");
     expect(t("ko", "requiredError")).toBe(I18N_MESSAGES.ko.requiredError);
@@ -778,28 +807,42 @@ describe("herdr-veil dialog mod", () => {
     const origShared = { ...env.sharedMap };
     const origLayout = env.layoutTree;
     const origHandoff = env.handoffRaw;
+    const origHostSettingsRaw = env.hostSettingsRaw;
     try {
+      resetCachedHostLocale();
       env.sharedMap = {};
-      env.settingsObj = { ...origSettings, language: "ko" };
-      expect(detectLocale()).toBe("ko");
+      env.hostSettingsRaw = JSON.stringify({ language: "ko" });
+      await loadHostSettingsLocale();
+      expect(detectLocale({ systemLocale: "en-US" })).toBe("ko");
+
+      resetCachedHostLocale();
+      env.hostSettingsRaw = null;
+      await loadHostSettingsLocale();
       env.sharedMap = { "keep.settings": { language: "system" }, "keep.systemLocale": "ko-KR" };
-      expect(detectLocale()).toBe("ko");
-      env.settingsObj = { ...origSettings };
+      expect(detectLocale({ systemLocale: "en-US" })).toBe("ko");
       env.sharedMap = {
         "keep.settings": { language: "system" },
         "keep.herdrLanguage": "en",
         "keep.systemLocale": "ko-KR",
       };
-      expect(detectLocale()).toBe("en");
+      expect(detectLocale({ systemLocale: "ko-KR" })).toBe("en");
       env.sharedMap = { "keep.settings": { language: "en" } };
-      expect(detectLocale()).toBe("en");
+      expect(detectLocale({ systemLocale: "ko-KR" })).toBe("en");
+      env.sharedMap = {};
+      expect(detectLocale({ hostLocale: null, systemLocale: "ko-KR" })).toBe("ko");
 
+      // Preserve remote host prefix in vm.where for custom skins even when Keep splits @machine in built-in header.
+      let capturedSkinWhere = "";
+      customSkins.keep = (ctx: VeilSkinContext) => {
+        capturedSkinWhere = ctx.vm.where;
+        return null;
+      };
       env.sharedMap = { "keep.settings": { language: "ko" } };
       env.checkingMode = false;
       env.layoutTree = { toast: "keep-toast" };
       env.handoffRaw = JSON.stringify({
         req_id: "req_99998888777766665555444433332222",
-        machine: "mbp",
+        machine: "very-long-production-bastion-hostname-that-must-truncate-cleanly",
         terminal: "t9",
         agent: "herdr-veil",
         cwd: "~/workspace/project",
@@ -813,6 +856,11 @@ describe("herdr-veil dialog mod", () => {
               "Enter passphrase for a very long ssh identity key path '/home/user/.ssh/id_ed25519_very_long':",
             masked: true,
           },
+          {
+            name: "otp",
+            label: "OTP",
+            masked: true,
+          },
         ],
         bridge_url: "http://127.0.0.1:49999",
         token: "tok-i18n-test",
@@ -823,14 +871,49 @@ describe("herdr-veil dialog mod", () => {
       dlg.init(undefined, makeCx());
       await new Promise((r) => setTimeout(r, 20));
       const tree = dlg.render(makeCx());
+      expect(capturedSkinWhere).toBe(
+        "very-long-production-bastion-hostname-that-must-truncate-cleanly:~/workspace/project",
+      );
+      delete customSkins.keep;
+
       const renderedText = collectText(tree).join(" | ");
       expect(renderedText).toContain(I18N_MESSAGES.ko.trustBanner);
       expect(renderedText).toContain(I18N_MESSAGES.ko.cancel);
       expect(renderedText).toContain(I18N_MESSAGES.ko.submit);
       expect(renderedText).toContain(I18N_MESSAGES.ko.show);
+      expect(renderedText).toContain(I18N_MESSAGES.ko.kbdHintNext);
+
+      // Remote host tag must be bounded (max_w 150 + overflow_hidden) with truncated label child.
+      const hostTag = findById(tree, "veil-remote-host");
+      expect(hostTag).not.toBeNull();
+      if (hostTag) {
+        expect(getOp(hostTag, "max_w")?.[0]).toBe(150);
+        expect(getOp(hostTag, "overflow_hidden")).toBeDefined();
+        const hostTrunc = findNodes(hostTag, (n) => Boolean(getOp(n, "truncate")))[0];
+        expect(hostTrunc).toBeDefined();
+      }
+
+      // #veil-submit label and key glyph must remain opaque (zero opacity reduction on kbd child).
+      const submitBtn = findById(tree, "veil-submit");
+      expect(submitBtn).not.toBeNull();
+      if (submitBtn) {
+        const kbdChild = findNodes(
+          submitBtn,
+          (n) => collectText(n).includes("↵") && n !== submitBtn,
+        )[0];
+        expect(kbdChild).toBeDefined();
+        if (kbdChild) {
+          expect(getOp(kbdChild, "opacity")).toBeUndefined();
+        }
+      }
+
+      // Focus last field -> footer hint advances from kbdHintNext to kbdHint.
+      dlg.focusField(1, makeCx());
+      const lastFieldTree = dlg.render(makeCx());
+      expect(collectText(lastFieldTree).join(" | ")).toContain(I18N_MESSAGES.ko.kbdHint);
 
       // Clicking #veil-toggle-0 swaps eye.svg -> eye-off.svg and Show -> Hide label.
-      const toggleBtn = findById(tree, "veil-toggle-0");
+      const toggleBtn = findById(lastFieldTree, "veil-toggle-0");
       expect(toggleBtn).not.toBeNull();
       if (toggleBtn) {
         const onClick = getOp(toggleBtn, "on_click")?.[0] as
@@ -842,22 +925,30 @@ describe("herdr-veil dialog mod", () => {
       const toggledText = collectText(toggledTree).join(" | ");
       expect(toggledText).toContain(I18N_MESSAGES.ko.hide);
 
-      // Long field labels remain bounded with max_w(180) + truncate so toggle stays visible.
-      const boundedPill = findNodes(
+      // Assert exact field-label pill wrapper (contains fieldLabel directly) is max_w(180)+overflow_hidden+truncate.
+      const fieldPillWrapper = findNodes(
         toggledTree,
-        (n) => Boolean(getOp(n, "max_w")) && Boolean(getOp(n, "overflow_hidden")),
+        (n) =>
+          getOp(n, "max_w")?.[0] === 180 &&
+          Boolean(getOp(n, "overflow_hidden")) &&
+          Boolean(findNodes(n, (c) => Boolean(getOp(c, "truncate")))[0]),
       )[0];
-      expect(boundedPill).toBeDefined();
+      expect(fieldPillWrapper).toBeDefined();
 
-      // Footer left slot must stay flex+items_center inside keep's stretched h(36) footer.
-      const kbdNode = findNodes(
-        toggledTree,
-        (n) => collectText(n).includes(I18N_MESSAGES.ko.kbdHint) && Boolean(getOp(n, "flex")),
-      )[0];
-      expect(kbdNode).toBeDefined();
-      if (kbdNode) {
-        expect(getOp(kbdNode, "items_center")).toBeDefined();
+      // Footer #veil-footer-note wrapper must stay flex + items_center inside keep's stretched h(36) footer.
+      const footerNote = findById(toggledTree, "veil-footer-note");
+      expect(footerNote).not.toBeNull();
+      if (footerNote) {
+        expect(getOp(footerNote, "flex")).toBeDefined();
+        expect(getOp(footerNote, "items_center")).toBeDefined();
       }
+
+      // While state === "submitting", footer replaces shortcut hints with "sending".
+      dlg.state = "submitting";
+      const submittingTree = dlg.render(makeCx());
+      const submittingText = collectText(submittingTree).join(" | ");
+      expect(submittingText).toContain(I18N_MESSAGES.ko.sending);
+      expect(submittingText).not.toContain(I18N_MESSAGES.ko.kbdHint);
 
       // Elevated sudo request switches header/CTA strings and alert-triangle.svg icon.
       env.handoffRaw = JSON.stringify({
@@ -904,10 +995,13 @@ describe("herdr-veil dialog mod", () => {
       sudoDlg.close(makeCx());
       dlg.close(makeCx());
     } finally {
+      delete customSkins.keep;
+      resetCachedHostLocale();
       env.settingsObj = origSettings;
       env.sharedMap = origShared;
       env.layoutTree = origLayout;
       env.handoffRaw = origHandoff;
+      env.hostSettingsRaw = origHostSettingsRaw;
     }
   });
 

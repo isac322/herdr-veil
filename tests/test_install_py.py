@@ -394,6 +394,7 @@ class InstallerTests(unittest.TestCase):
                 "server.svg",
                 "shield-check.svg",
                 "x.svg",
+                "LICENSE",
             ):
                 self.assertIn(f"herdr-veil/mods/herdr-veil/icons/{icon_name}", names)
             for member in tf.getmembers():
@@ -410,11 +411,13 @@ class InstallerTests(unittest.TestCase):
             [
                 sys.executable,
                 str(REPO_ROOT / "scripts" / "package_release.py"),
+                "--target",
+                "x86_64-unknown-linux-gnu",
                 "--binary",
                 str(self.fake_bin),
                 "--ui-dir",
                 str(no_icons_ui),
-                "--output",
+                "--out",
                 str(self.root / "bad.tar.gz"),
             ],
             capture_output=True,
@@ -422,6 +425,127 @@ class InstallerTests(unittest.TestCase):
             check=False,
         )
         self.assertNotEqual(bad_pkg.returncode, 0)
+        self.assertIn("Required UI icons missing", bad_pkg.stderr)
+
+    def test_custom_icons_preserved_legacy_v011_bundle_and_atomic_icon_preflight(self) -> None:
+        # 1. Legacy v0.1.1 bundle (no icons/ directory and main.js without icons/ refs) must still install.
+        legacy_bundle = self.root / "legacy-bundle"
+        (legacy_bundle / "mods" / "herdr-veil").mkdir(parents=True)
+        (legacy_bundle / "scripts").mkdir(parents=True)
+        (legacy_bundle / "agents").mkdir(parents=True)
+        shutil.copy2(self.fake_bin, legacy_bundle / BIN_NAME)
+        (legacy_bundle / "mods" / "herdr-veil" / "main.js").write_text("// v0.1.1 mod\n", encoding="utf-8")
+        (legacy_bundle / "mods" / "herdr-veil" / "mod.json").write_text('{"name":"herdr-veil"}\n', encoding="utf-8")
+        shutil.copy2(INSTALL_PY, legacy_bundle / "scripts" / "install.py")
+        shutil.copy2(REPO_ROOT / "agents" / "SKILL.md", legacy_bundle / "agents" / "SKILL.md")
+
+        legacy_res = subprocess.run(
+            [
+                sys.executable,
+                str(legacy_bundle / "scripts" / "install.py"),
+                "--prebuilt-bin",
+                str(self.fake_bin),
+                "--bin-dir",
+                str(self.bin_dir),
+                "--app-home",
+                str(self.app_home),
+                "--yes",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(legacy_res.returncode, 0, legacy_res.stderr)
+
+        # 2. Current bundle missing icons/ fails BEFORE overwriting installed binary.
+        sentinel_bin = self.bin_dir / BIN_NAME
+        sentinel_bin.write_text("#!/bin/sh\necho keep-intact\n", encoding="utf-8")
+        broken_bundle = self.root / "broken-bundle"
+        (broken_bundle / "mods" / "herdr-veil").mkdir(parents=True)
+        (broken_bundle / "scripts").mkdir(parents=True)
+        shutil.copy2(self.fake_bin, broken_bundle / BIN_NAME)
+        shutil.copy2(REPO_ROOT / "mods" / "herdr-veil" / "main.js", broken_bundle / "mods" / "herdr-veil" / "main.js")
+        shutil.copy2(REPO_ROOT / "mods" / "herdr-veil" / "mod.json", broken_bundle / "mods" / "herdr-veil" / "mod.json")
+        shutil.copy2(INSTALL_PY, broken_bundle / "scripts" / "install.py")
+        broken_res = subprocess.run(
+            [
+                sys.executable,
+                str(broken_bundle / "scripts" / "install.py"),
+                "--bin-dir",
+                str(self.bin_dir),
+                "--app-home",
+                str(self.app_home),
+                "--yes",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(broken_res.returncode, 0)
+        self.assertIn("Missing mod icons or license", broken_res.stderr)
+        self.assertIn("keep-intact", sentinel_bin.read_text(encoding="utf-8"))
+
+        # 3. Full install + user-added custom SVG must be preserved across upgrade and manifestless uninstall.
+        ok_res = subprocess.run(
+            [
+                sys.executable,
+                str(INSTALL_PY),
+                "--ui-only",
+                "--prebuilt-bin",
+                str(self.fake_bin),
+                "--bin-dir",
+                str(self.bin_dir),
+                "--app-home",
+                str(self.app_home),
+                "--yes",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
+        custom_svg = self.app_home / "mods" / "herdr-veil" / "icons" / "user-custom.svg"
+        custom_svg.write_text("<svg/>", encoding="utf-8")
+        self.assertTrue((self.app_home / "mods" / "herdr-veil" / "icons" / "LICENSE").is_file())
+
+        upgrade_res = subprocess.run(
+            [
+                sys.executable,
+                str(INSTALL_PY),
+                "--ui-only",
+                "--prebuilt-bin",
+                str(self.fake_bin),
+                "--bin-dir",
+                str(self.bin_dir),
+                "--app-home",
+                str(self.app_home),
+                "--yes",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(upgrade_res.returncode, 0, upgrade_res.stderr)
+        self.assertTrue(custom_svg.is_file())
+
+        (self.bin_dir / ".herdr-veil-install.json").unlink()
+        un_res = subprocess.run(
+            [
+                sys.executable,
+                str(UNINSTALL_PY),
+                "--bin-dir",
+                str(self.bin_dir),
+                "--app-home",
+                str(self.app_home),
+                "--yes",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(un_res.returncode, 0, un_res.stderr)
+        self.assertTrue(custom_svg.is_file())
+        self.assertFalse((self.app_home / "mods" / "herdr-veil" / "icons" / "shield-check.svg").exists())
 
     def test_uninstall_fallback_without_manifest_removes_icons_dir(self) -> None:
         res = subprocess.run(

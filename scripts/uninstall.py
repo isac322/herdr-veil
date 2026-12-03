@@ -15,6 +15,17 @@ IS_WINDOWS = os.name == "nt" or platform.system().lower().startswith("win")
 BIN_NAME = "herdr-veil.exe" if IS_WINDOWS else "herdr-veil"
 ASKPASS_NAME = "herdr-veil-askpass.cmd" if IS_WINDOWS else "herdr-veil-askpass"
 MANIFEST_NAME = ".herdr-veil-install.json"
+BUNDLED_ICON_FILES = (
+    "alert-triangle.svg",
+    "eye-off.svg",
+    "eye.svg",
+    "key.svg",
+    "lock.svg",
+    "server.svg",
+    "shield-check.svg",
+    "x.svg",
+    "LICENSE",
+)
 
 
 def default_bin_dir() -> Path:
@@ -76,7 +87,7 @@ def main(argv: list[str] | None = None) -> int:
                 mod_dir / "main.js",
                 mod_dir / "mod.json",
                 mod_dir / "custom_skins.js",
-                *(sorted((mod_dir / "icons").glob("*.svg")) if (mod_dir / "icons").is_dir() else []),
+                *[mod_dir / "icons" / name for name in BUNDLED_ICON_FILES],
             ]
             if mod_dir
             else []

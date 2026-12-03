@@ -1,8 +1,11 @@
-import { settings as hostSettings, shared } from "herdr";
+import { appHome, home, readTextFile, shared } from "herdr";
 
 export type SupportedLocale = "en" | "ko";
 
 const VAR_RE = /\{([a-zA-Z0-9_]+)\}/g;
+const TRAILING_SLASH_RE = /[\\/]+$/;
+
+let cachedHostLocale: SupportedLocale | null | undefined;
 
 const EN = {
   trustBanner: "Memory only · Never saved on disk or shown to the agent",
@@ -19,6 +22,7 @@ const EN = {
   show: "Show",
   hide: "Hide",
   kbdHint: "Esc Cancel · ↵ Submit",
+  kbdHintNext: "Esc Cancel · ↵ Next",
   kbdHintElevated: "Esc Cancel · ↵ Authorize",
   remoteFallback: "remote",
   fieldFallback: "Field {index}",
@@ -45,6 +49,7 @@ const KO: Record<I18nKey, string> = {
   show: "보기",
   hide: "숨기기",
   kbdHint: "Esc 취소 · ↵ 전달",
+  kbdHintNext: "Esc 취소 · ↵ 다음",
   kbdHintElevated: "Esc 취소 · ↵ 승인",
   remoteFallback: "원격",
   fieldFallback: "항목 {index}",
@@ -78,7 +83,50 @@ export function normalizeLocale(raw: unknown): SupportedLocale | null {
   return null;
 }
 
-export function detectLocale(): SupportedLocale {
+function resolveHerdrSettingsPath(): string | null {
+  try {
+    if (typeof appHome === "function") {
+      const base = String(appHome() || "").replace(TRAILING_SLASH_RE, "");
+      if (base) return `${base}/settings.json`;
+    }
+    if (typeof home === "function") {
+      const h = String(home() || "").replace(TRAILING_SLASH_RE, "");
+      if (h) return `${h}/.config/herdr-app/settings.json`;
+    }
+  } catch {}
+  return null;
+}
+
+export function resetCachedHostLocale(): void {
+  cachedHostLocale = undefined;
+}
+
+export async function loadHostSettingsLocale(): Promise<SupportedLocale | null> {
+  try {
+    const path = resolveHerdrSettingsPath();
+    if (!path || typeof readTextFile !== "function") {
+      cachedHostLocale = null;
+      return null;
+    }
+    const raw = await readTextFile(path);
+    if (!raw) {
+      cachedHostLocale = null;
+      return null;
+    }
+    const parsed = JSON.parse(raw) as Record<string, unknown> | null;
+    const found = normalizeLocale(parsed?.language ?? parsed?.locale ?? parsed?.ui_language);
+    cachedHostLocale = found;
+    return found;
+  } catch {
+    cachedHostLocale = null;
+    return null;
+  }
+}
+
+export function detectLocale(opts?: {
+  hostLocale?: SupportedLocale | null;
+  systemLocale?: string | null;
+}): SupportedLocale {
   try {
     const keepSettings =
       typeof shared === "function"
@@ -88,14 +136,8 @@ export function detectLocale(): SupportedLocale {
     if (pref) return pref;
   } catch {}
 
-  try {
-    const hs =
-      typeof hostSettings === "function"
-        ? (hostSettings() as Record<string, unknown> | null | undefined)
-        : null;
-    const fromHost = normalizeLocale(hs?.language ?? hs?.locale ?? hs?.ui_language);
-    if (fromHost) return fromHost;
-  } catch {}
+  const hostPref = opts?.hostLocale !== undefined ? opts.hostLocale : (cachedHostLocale ?? null);
+  if (hostPref) return hostPref;
 
   try {
     if (typeof shared === "function") {
@@ -104,6 +146,15 @@ export function detectLocale(): SupportedLocale {
       const fromSys = normalizeLocale(shared("keep.systemLocale"));
       if (fromSys) return fromSys;
     }
+  } catch {}
+
+  try {
+    const runtimeLocale =
+      opts?.systemLocale !== undefined
+        ? opts.systemLocale
+        : Intl?.DateTimeFormat?.()?.resolvedOptions?.().locale;
+    const fromIntl = normalizeLocale(runtimeLocale);
+    if (fromIntl) return fromIntl;
   } catch {}
 
   return "en";

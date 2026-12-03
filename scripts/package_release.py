@@ -58,10 +58,14 @@ def collect_entries(
 
     icons_dir = ui_dir / "icons"
     icon_files = sorted(icons_dir.glob("*.svg")) if icons_dir.is_dir() else []
+    icons_license = icons_dir / "LICENSE"
     if not icon_files:
         raise SystemExit(f"Required UI icons missing: {icons_dir}")
+    if not icons_license.is_file():
+        raise SystemExit(f"Required UI icons license missing: {icons_license}")
     for icon_file in icon_files:
         entries.append((f"herdr-veil/mods/herdr-veil/icons/{icon_file.name}", icon_file, 0o644))
+    entries.append(("herdr-veil/mods/herdr-veil/icons/LICENSE", icons_license, 0o644))
 
     for script_name in ("install.py", "uninstall.py"):
         script_path = repo_root / "scripts" / script_name

@@ -8,20 +8,22 @@ import {
 import {
   checking,
   closeOverlay,
-  home,
-  settings as hostSettings3,
+  home as home2,
+  settings as hostSettings2,
   layout,
   notify,
   props,
-  readTextFile,
+  readTextFile as readTextFile2,
   setBadge,
   shared as shared2
 } from "herdr";
 import { customSkins } from "./custom_skins.js";
 
 // ui/i18n.ts
-import { settings as hostSettings, shared } from "herdr";
+import { appHome, home, readTextFile, shared } from "herdr";
 var VAR_RE = /\{([a-zA-Z0-9_]+)\}/g;
+var TRAILING_SLASH_RE = /[\\/]+$/;
+var cachedHostLocale;
 var EN = {
   trustBanner: "Memory only · Never saved on disk or shown to the agent",
   memoryOnly: "Memory only",
@@ -37,6 +39,7 @@ var EN = {
   show: "Show",
   hide: "Hide",
   kbdHint: "Esc Cancel · ↵ Submit",
+  kbdHintNext: "Esc Cancel · ↵ Next",
   kbdHintElevated: "Esc Cancel · ↵ Authorize",
   remoteFallback: "remote",
   fieldFallback: "Field {index}",
@@ -60,6 +63,7 @@ var KO = {
   show: "보기",
   hide: "숨기기",
   kbdHint: "Esc 취소 · ↵ 전달",
+  kbdHintNext: "Esc 취소 · ↵ 다음",
   kbdHintElevated: "Esc 취소 · ↵ 승인",
   remoteFallback: "원격",
   fieldFallback: "항목 {index}",
@@ -86,19 +90,52 @@ function normalizeLocale(raw) {
   }
   return null;
 }
-function detectLocale() {
+function resolveHerdrSettingsPath() {
+  try {
+    if (typeof appHome === "function") {
+      const base = String(appHome() || "").replace(TRAILING_SLASH_RE, "");
+      if (base)
+        return `${base}/settings.json`;
+    }
+    if (typeof home === "function") {
+      const h = String(home() || "").replace(TRAILING_SLASH_RE, "");
+      if (h)
+        return `${h}/.config/herdr-app/settings.json`;
+    }
+  } catch {}
+  return null;
+}
+async function loadHostSettingsLocale() {
+  try {
+    const path = resolveHerdrSettingsPath();
+    if (!path || typeof readTextFile !== "function") {
+      cachedHostLocale = null;
+      return null;
+    }
+    const raw = await readTextFile(path);
+    if (!raw) {
+      cachedHostLocale = null;
+      return null;
+    }
+    const parsed = JSON.parse(raw);
+    const found = normalizeLocale(parsed?.language ?? parsed?.locale ?? parsed?.ui_language);
+    cachedHostLocale = found;
+    return found;
+  } catch {
+    cachedHostLocale = null;
+    return null;
+  }
+}
+function detectLocale(opts) {
   try {
     const keepSettings = typeof shared === "function" ? shared("keep.settings") : null;
     const pref = normalizeLocale(keepSettings?.language);
     if (pref)
       return pref;
   } catch {}
-  try {
-    const hs = typeof hostSettings === "function" ? hostSettings() : null;
-    const fromHost = normalizeLocale(hs?.language ?? hs?.locale ?? hs?.ui_language);
-    if (fromHost)
-      return fromHost;
-  } catch {}
+  const hostPref = opts?.hostLocale !== undefined ? opts.hostLocale : cachedHostLocale ?? null;
+  if (hostPref)
+    return hostPref;
   try {
     if (typeof shared === "function") {
       const fromHerdr = normalizeLocale(shared("keep.herdrLanguage"));
@@ -108,6 +145,12 @@ function detectLocale() {
       if (fromSys)
         return fromSys;
     }
+  } catch {}
+  try {
+    const runtimeLocale = opts?.systemLocale !== undefined ? opts.systemLocale : Intl?.DateTimeFormat?.()?.resolvedOptions?.().locale;
+    const fromIntl = normalizeLocale(runtimeLocale);
+    if (fromIntl)
+      return fromIntl;
   } catch {}
   return "en";
 }
@@ -120,9 +163,9 @@ function t(locale, key, vars) {
 }
 
 // ui/palette.ts
-import { settings as hostSettings2, theme } from "herdr";
-var SHORT_HEX_RE = /^[0-9a-fA-F]{3}$/;
-var HEX6_RE = /^[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?$/;
+import { settings as hostSettings, theme } from "herdr";
+var SHORT_HEX_RE = /^[0-9a-fA-F]{3,4}$/;
+var HEX_LONG_RE = /^[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?$/;
 function asHexColor(raw, fallback) {
   if (typeof raw !== "string")
     return fallback;
@@ -130,26 +173,48 @@ function asHexColor(raw, fallback) {
   if (!trimmed.startsWith("#"))
     return fallback;
   const clean = trimmed.slice(1);
-  if (SHORT_HEX_RE.test(clean) || HEX6_RE.test(clean)) {
+  if (SHORT_HEX_RE.test(clean) || HEX_LONG_RE.test(clean)) {
     return trimmed;
   }
   return fallback;
 }
-function hexToRgb(hex) {
+function hexToRgba(hex) {
   const clean = String(hex || "").replace(/^#/, "");
-  const norm = clean.length === 3 ? clean.split("").map((ch) => ch + ch).join("") : clean.slice(0, 6);
-  if (norm.length !== 6)
-    return { r: 16, g: 185, b: 129 };
+  const norm = clean.length === 3 || clean.length === 4 ? clean.split("").map((ch) => ch + ch).join("") : clean;
+  if (norm.length !== 6 && norm.length !== 8) {
+    return { r: 16, g: 185, b: 129, a: 1 };
+  }
   const r = Number.parseInt(norm.slice(0, 2), 16);
   const g = Number.parseInt(norm.slice(2, 4), 16);
   const b = Number.parseInt(norm.slice(4, 6), 16);
-  if (![r, g, b].every(Number.isFinite))
-    return { r: 16, g: 185, b: 129 };
-  return { r, g, b };
+  const a = norm.length === 8 ? Number.parseInt(norm.slice(6, 8), 16) / 255 : 1;
+  if (![r, g, b, a].every(Number.isFinite)) {
+    return { r: 16, g: 185, b: 129, a: 1 };
+  }
+  return { r, g, b, a: Math.max(0, Math.min(1, a)) };
 }
 function rgbToHex({ r, g, b }) {
   const clamp = (n) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, "0");
   return `#${clamp(r)}${clamp(g)}${clamp(b)}`;
+}
+function rgbaToHex({ r, g, b, a }) {
+  const clampByte = (n) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, "0");
+  const base = `#${clampByte(r)}${clampByte(g)}${clampByte(b)}`;
+  if (a >= 0.996)
+    return base;
+  return `${base}${clampByte(a * 255)}`;
+}
+function compositeOver(fgHex, bgHex) {
+  const fg = hexToRgba(fgHex);
+  if (fg.a >= 0.996)
+    return rgbToHex(fg);
+  const bg = hexToRgba(bgHex);
+  const a = fg.a;
+  return rgbToHex({
+    r: fg.r * a + bg.r * (1 - a),
+    g: fg.g * a + bg.g * (1 - a),
+    b: fg.b * a + bg.b * (1 - a)
+  });
 }
 function rgbToHsl({ r, g, b }) {
   const rn = r / 255;
@@ -207,8 +272,8 @@ function hslToRgb({ h, s, l }) {
   };
 }
 function mixHex(aHex, bHex, weightB) {
-  const a = hexToRgb(aHex);
-  const b = hexToRgb(bHex);
+  const a = hexToRgba(aHex);
+  const b = hexToRgba(bHex);
   const w = Math.max(0, Math.min(1, weightB));
   return rgbToHex({
     r: a.r * (1 - w) + b.r * w,
@@ -216,8 +281,21 @@ function mixHex(aHex, bHex, weightB) {
     b: a.b * (1 - w) + b.b * w
   });
 }
+function deriveBorderStrong(borderHex, fgHex, isDark) {
+  const borderRgba = hexToRgba(borderHex);
+  const fgRgba = hexToRgba(fgHex);
+  if (borderRgba.a < 0.996) {
+    return rgbaToHex({
+      r: borderRgba.r * 0.85 + fgRgba.r * 0.15,
+      g: borderRgba.g * 0.85 + fgRgba.g * 0.15,
+      b: borderRgba.b * 0.85 + fgRgba.b * 0.15,
+      a: Math.min(0.6, borderRgba.a + (isDark ? 0.12 : 0.16))
+    });
+  }
+  return mixHex(borderHex, fgHex, isDark ? 0.14 : 0.18);
+}
 function relLum(hex) {
-  const { r, g, b } = hexToRgb(hex);
+  const { r, g, b } = hexToRgba(hex);
   const lin = [r, g, b].map((v) => {
     const c = v / 255;
     return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
@@ -232,89 +310,104 @@ function contrastRatio(hexA, hexB) {
   return (hi + 0.05) / (lo + 0.05);
 }
 function isHexDark(hex) {
-  const { r, g, b } = hexToRgb(hex);
+  const { r, g, b } = hexToRgba(hex);
   return 0.2126 * r + 0.7152 * g + 0.0722 * b < 140;
+}
+function opaqueHoverBg(bg, fg) {
+  const fgLight = !isHexDark(fg);
+  const primary = fgLight ? mixHex(bg, "#000000", 0.16) : mixHex(bg, "#ffffff", 0.16);
+  if (contrastRatio(primary, fg) >= 4.5)
+    return primary;
+  const secondary = isHexDark(bg) ? mixHex(bg, "#ffffff", 0.14) : mixHex(bg, "#000000", 0.14);
+  if (contrastRatio(secondary, fg) >= 4.5)
+    return secondary;
+  return bg;
 }
 function isGreenHue(hex) {
   if (!hex?.startsWith("#"))
     return false;
-  const { h, s } = rgbToHsl(hexToRgb(hex));
+  const { h, s } = rgbToHsl(hexToRgba(hex));
   return s >= 0.16 && h >= 92 && h <= 176;
 }
 function tuneForContrast(seedHex, targetBg, minRatio, preferDarker) {
-  const hsl = rgbToHsl(hexToRgb(seedHex));
-  let best = seedHex;
-  if (contrastRatio(best, targetBg) >= minRatio)
-    return best;
-  const step = preferDarker ? -0.02 : 0.02;
-  let l = hsl.l;
-  for (let i = 0;i < 45; i++) {
-    l = Math.max(0.06, Math.min(0.92, l + step));
-    const cand = rgbToHex(hslToRgb({ h: hsl.h, s: Math.min(0.82, Math.max(0.45, hsl.s)), l }));
-    best = cand;
-    if (contrastRatio(cand, targetBg) >= minRatio)
-      return cand;
-  }
-  return best;
+  if (contrastRatio(seedHex, targetBg) >= minRatio)
+    return seedHex;
+  const hsl = rgbToHsl(hexToRgba(seedHex));
+  const s = Math.min(0.82, Math.max(0.45, hsl.s));
+  const search = (darker) => {
+    const step = darker ? -0.02 : 0.02;
+    let l = hsl.l;
+    for (let i = 0;i < 48; i++) {
+      l = Math.max(0.02, Math.min(0.98, l + step));
+      const cand = rgbToHex(hslToRgb({ h: hsl.h, s, l }));
+      if (contrastRatio(cand, targetBg) >= minRatio)
+        return cand;
+    }
+    return null;
+  };
+  return search(preferDarker) ?? search(!preferDarker) ?? (contrastRatio("#051910", targetBg) >= contrastRatio("#ffffff", targetBg) ? "#051910" : "#ffffff");
 }
 function resolvePalette(tTok, hs) {
   const tok = tTok ?? {};
-  const isDark = typeof hs?.dark === "boolean" ? hs.dark : isHexDark(asHexColor(tok.background ?? tok.popover, "#09090b"));
-  const canvas = asHexColor(tok.canvas ?? tok.background, isDark ? "#08090b" : "#ffffff");
-  const chrome = asHexColor(tok.chrome, isDark ? "#0e1016" : "#f2f4f8");
-  const popover = asHexColor(tok.popover, isDark ? "#141821" : "#ffffff");
-  const raised = asHexColor(tok.raised, isDark ? "#1a202d" : "#e6eaf1");
-  const hover = asHexColor(tok.hover, isDark ? "#212838" : "#dde3ed");
+  const fallbackBgGuess = hs?.dark === false ? "#ffffff" : "#09090b";
+  const isDark = typeof hs?.dark === "boolean" ? hs.dark : isHexDark(compositeOver(asHexColor(tok.background ?? tok.popover, fallbackBgGuess), fallbackBgGuess));
+  const defaultBg = isDark ? "#08090b" : "#ffffff";
+  const appBg = compositeOver(asHexColor(tok.background, defaultBg), defaultBg);
+  const popover = compositeOver(asHexColor(tok.popover, isDark ? "#141821" : "#ffffff"), appBg);
+  const canvas = compositeOver(asHexColor(tok.canvas ?? tok.background, appBg), appBg);
+  const chrome = compositeOver(asHexColor(tok.chrome, isDark ? "#0e1016" : "#f2f4f8"), popover);
+  const raised = compositeOver(asHexColor(tok.raised, isDark ? "#1a202d" : "#e6eaf1"), popover);
+  const hover = compositeOver(asHexColor(tok.hover, isDark ? "#212838" : "#dde3ed"), popover);
   const border = asHexColor(tok.border, isDark ? "#1c212c" : "#dde2ec");
-  const fg = asHexColor(tok.foreground, isDark ? "#f3f4f6" : "#111827");
-  const muted = asHexColor(tok.muted, isDark ? "#9ca3af" : "#4b5563");
-  const dim = asHexColor(tok.dim, isDark ? "#9aa3b2" : "#525965");
-  const accent = asHexColor(tok.accent, isDark ? "#2563eb" : "#1d4ed8");
-  const accentText = asHexColor(tok.accent_text, isDark ? "#60a5fa" : "#1d4ed8");
-  const solid = asHexColor(tok.solid, fg);
-  const solidFg = asHexColor(tok.solid_foreground, isDark ? "#08090b" : "#ffffff");
-  const blocked = asHexColor(tok.blocked, isDark ? "#f59e0b" : "#b45309");
-  const danger = asHexColor(tok.ansi1, isDark ? "#f87171" : "#b91c1c");
-  const doneRaw = asHexColor(tok.done, "");
-  const ansi2Raw = asHexColor(tok.ansi2, "");
+  const fg = compositeOver(asHexColor(tok.foreground, isDark ? "#f3f4f6" : "#111827"), popover);
+  const muted = compositeOver(asHexColor(tok.muted, isDark ? "#9ca3af" : "#4b5563"), popover);
+  const dim = compositeOver(asHexColor(tok.dim, isDark ? "#9aa3b2" : "#525965"), popover);
+  const accent = compositeOver(asHexColor(tok.accent, isDark ? "#2563eb" : "#1d4ed8"), popover);
+  const accentText = compositeOver(asHexColor(tok.accent_text, isDark ? "#60a5fa" : "#1d4ed8"), popover);
+  const solid = compositeOver(asHexColor(tok.solid, fg), popover);
+  const solidFg = compositeOver(asHexColor(tok.solid_foreground, isDark ? "#08090b" : "#ffffff"), solid);
+  const blocked = compositeOver(asHexColor(tok.blocked, isDark ? "#f59e0b" : "#b45309"), popover);
+  const danger = compositeOver(asHexColor(tok.ansi1, isDark ? "#f87171" : "#b91c1c"), popover);
+  const doneToken = asHexColor(tok.done, "");
+  const doneRaw = doneToken ? compositeOver(doneToken, popover) : "";
+  const ansi2Token = asHexColor(tok.ansi2, "");
+  const ansi2Raw = ansi2Token ? compositeOver(ansi2Token, popover) : "";
   let trustSource = "fallback";
-  let seedHex = isDark ? "#34d399" : "#059669";
-  if (isGreenHue(doneRaw)) {
+  const surfaceDark = isHexDark(popover);
+  let seedHex = surfaceDark ? "#34d399" : "#059669";
+  if (doneRaw && isGreenHue(doneRaw)) {
     seedHex = doneRaw;
     trustSource = "done";
-  } else if (isGreenHue(ansi2Raw)) {
+  } else if (ansi2Raw && isGreenHue(ansi2Raw)) {
     seedHex = ansi2Raw;
     trustSource = "ansi2";
   }
-  const seedHsl = rgbToHsl(hexToRgb(seedHex));
+  const seedHsl = rgbToHsl(hexToRgba(seedHex));
   const baseH = seedHsl.h;
   const baseS = Math.max(0.48, Math.min(0.78, seedHsl.s));
   let trustPrimary = rgbToHex(hslToRgb({
     h: baseH,
     s: baseS,
-    l: isDark ? Math.max(0.56, Math.min(0.68, seedHsl.l)) : Math.min(0.36, Math.max(0.24, seedHsl.l))
+    l: surfaceDark ? Math.max(0.56, Math.min(0.68, seedHsl.l)) : Math.min(0.36, Math.max(0.24, seedHsl.l))
   }));
   let trustFg = "#ffffff";
-  if (isDark) {
-    const darkFg = "#051910";
-    if (contrastRatio(trustPrimary, darkFg) >= contrastRatio(trustPrimary, "#ffffff")) {
-      trustFg = darkFg;
-      trustPrimary = tuneForContrast(trustPrimary, darkFg, 5.2, false);
-    } else {
-      trustPrimary = tuneForContrast(trustPrimary, "#ffffff", 4.6, true);
-    }
+  const darkFg = "#051910";
+  if (contrastRatio(trustPrimary, darkFg) >= contrastRatio(trustPrimary, "#ffffff")) {
+    trustFg = darkFg;
+    trustPrimary = tuneForContrast(trustPrimary, darkFg, 5.2, false);
   } else {
     trustPrimary = tuneForContrast(trustPrimary, "#ffffff", 4.8, true);
   }
-  const trustSurface = mixHex(popover, seedHex, isDark ? 0.14 : 0.09);
-  const trustBorder = mixHex(popover, seedHex, isDark ? 0.34 : 0.28);
-  const trustText = tuneForContrast(rgbToHex(hslToRgb({ h: baseH, s: Math.max(0.5, baseS), l: isDark ? 0.68 : 0.3 })), trustSurface, 4.6, !isDark);
-  let codeBg = canvas;
+  const trustSurface = mixHex(popover, seedHex, surfaceDark ? 0.14 : 0.09);
+  const trustBorder = mixHex(popover, seedHex, surfaceDark ? 0.34 : 0.28);
+  const actualTrustSurfaceDark = isHexDark(trustSurface);
+  const trustText = tuneForContrast(rgbToHex(hslToRgb({ h: baseH, s: Math.max(0.5, baseS), l: actualTrustSurfaceDark ? 0.68 : 0.28 })), trustSurface, 4.6, !actualTrustSurfaceDark);
+  let codeBg = tok.canvas ? compositeOver(asHexColor(tok.canvas, popover), popover) : appBg;
   if (contrastRatio(codeBg, popover) < 1.08) {
-    codeBg = isDark ? mixHex(popover, "#000000", 0.32) : mixHex(popover, chrome, 0.9);
+    codeBg = isHexDark(popover) ? mixHex(popover, "#000000", 0.32) : mixHex(popover, chrome, 0.9);
   }
   if (contrastRatio(codeBg, popover) < 1.08) {
-    if (isDark) {
+    if (isHexDark(popover)) {
       codeBg = contrastRatio(mixHex(popover, "#000000", 0.45), popover) >= 1.08 ? mixHex(popover, "#000000", 0.45) : mixHex(popover, "#ffffff", 0.09);
     } else {
       codeBg = mixHex(popover, "#0f172a", 0.055);
@@ -328,10 +421,10 @@ function resolvePalette(tTok, hs) {
     popover,
     raised,
     hover,
-    input: asHexColor(tok.input, raised),
+    input: compositeOver(asHexColor(tok.input, raised), popover),
     codeBg,
     border,
-    borderStrong: mixHex(border, fg, isDark ? 0.14 : 0.18),
+    borderStrong: deriveBorderStrong(border, fg, isDark),
     floatEdge: isDark ? "#ffffff18" : "#0f172a1c",
     rimTop: isDark ? "#ffffff20" : "#ffffffeb",
     scrim: isDark ? "#020308a8" : "#0f172a4a",
@@ -344,10 +437,10 @@ function resolvePalette(tTok, hs) {
     solidFg,
     blocked,
     blockedFg,
-    blockedSurface: mixHex(popover, blocked, isDark ? 0.16 : 0.13),
-    blockedBorder: mixHex(popover, blocked, isDark ? 0.42 : 0.36),
+    blockedSurface: mixHex(popover, blocked, surfaceDark ? 0.16 : 0.13),
+    blockedBorder: mixHex(popover, blocked, surfaceDark ? 0.42 : 0.36),
     danger,
-    dangerSurface: mixHex(popover, danger, isDark ? 0.18 : 0.11),
+    dangerSurface: mixHex(popover, danger, surfaceDark ? 0.18 : 0.11),
     done: doneRaw && isGreenHue(doneRaw) ? doneRaw : seedHex,
     trustPrimary,
     trustFg,
@@ -359,7 +452,7 @@ function resolvePalette(tTok, hs) {
 }
 function derivePalette() {
   const tTok = typeof theme === "function" ? theme() : null;
-  const hs = typeof hostSettings2 === "function" ? hostSettings2() : null;
+  const hs = typeof hostSettings === "function" ? hostSettings() : null;
   return resolvePalette(tTok, hs);
 }
 
@@ -367,7 +460,7 @@ function derivePalette() {
 var HANDOFF_REL = "/.local/state/herdr-veil/ui-request.json";
 var CANCEL_REASON = "cancelled";
 var CLOSED_REASON = "closed";
-var TRAILING_SLASH_RE = /[\\/]+$/;
+var TRAILING_SLASH_RE2 = /[\\/]+$/;
 var MOD_PREFIX_SPLIT_RE = /[-_]/;
 function icon(name, size, color) {
   return svg(`mods/herdr-veil/icons/${name}.svg`).w(size).h(size).flex_none().text_color(color);
@@ -379,11 +472,11 @@ function resolveHandoffPath() {
       return p.handoff_path.trim();
     }
     if (p && typeof p.state_dir === "string" && p.state_dir.trim()) {
-      const base = p.state_dir.trim().replace(TRAILING_SLASH_RE, "");
+      const base = p.state_dir.trim().replace(TRAILING_SLASH_RE2, "");
       return `${base}/ui-request.json`;
     }
   } catch {}
-  return `${home()}${HANDOFF_REL}`;
+  return `${home2()}${HANDOFF_REL}`;
 }
 var SAMPLE = {
   req_id: "check",
@@ -407,7 +500,7 @@ function closeCurrentOverlay() {
   }
 }
 function uiSizes() {
-  const hs = typeof hostSettings3 === "function" ? hostSettings3() : null;
+  const hs = typeof hostSettings2 === "function" ? hostSettings2() : null;
   const raw = Number(hs?.ui_font_size);
   const body = Number.isFinite(raw) && raw >= 9 && raw <= 24 ? raw : 13;
   return {
@@ -489,7 +582,7 @@ function detectActiveLayoutKeys(isKeep) {
       keys.push(norm);
   };
   try {
-    const hs = typeof hostSettings3 === "function" ? hostSettings3() : null;
+    const hs = typeof hostSettings2 === "function" ? hostSettings2() : null;
     pushKey(hs?.layout);
   } catch {}
   let tree = null;
@@ -534,14 +627,26 @@ function resolveOrigin(req) {
   const isRemote = Boolean(machine);
   const who = agent || terminal || "local";
   let where = "local";
-  if (cwd) {
+  if (machine && cwd) {
+    where = `${machine}:${cwd}`;
+  } else if (cwd) {
     where = cwd;
+  } else if (machine && terminal) {
+    where = `${machine} · ${terminal}`;
   } else if (agent && terminal) {
     where = terminal;
   } else if (machine) {
     where = machine;
   }
-  return { who, where, machine, isRemote };
+  let displayWhere = "local";
+  if (cwd) {
+    displayWhere = cwd;
+  } else if (agent && terminal) {
+    displayWhere = terminal;
+  } else if (machine) {
+    displayWhere = machine;
+  }
+  return { who, where, displayWhere, machine, isRemote };
 }
 function isSudoCommand(req, cmdText) {
   const text = `${req.purpose || ""} ${cmdText || ""}`.toLowerCase();
@@ -584,7 +689,8 @@ function buildActionButton(c, sz, {
     el = el.border_1().border_color(c.borderStrong);
   }
   if (!disabled) {
-    el = el.cursor_pointer().hover((sh) => variant === "secondary" ? sh.bg(hovBg) : sh.opacity(0.9)).on_mouse_down("left", (_ev, cx) => cx.stop_propagation()).on_click((ev, cx) => {
+    const activeHovBg = variant === "secondary" ? hovBg : opaqueHoverBg(bg, fg);
+    el = el.cursor_pointer().hover((sh) => sh.bg(activeHovBg)).on_mouse_down("left", (_ev, cx) => cx.stop_propagation()).on_click((ev, cx) => {
       cx.stop_propagation();
       onClick(ev, cx);
     });
@@ -595,7 +701,7 @@ function buildActionButton(c, sz, {
   txt = variant === "secondary" ? txt.font_medium() : txt.font_semibold();
   el = el.child(txt);
   if (kbd && !disabled) {
-    el = el.child(div().text_size(sz.meta).opacity(0.72).text_color(fg).child(kbd));
+    el = el.child(div().text_size(sz.meta).text_color(fg).child(kbd));
   }
   return el;
 }
@@ -657,7 +763,10 @@ class HerdrVeilDialog extends View {
         return;
       let req = null;
       try {
-        const raw = await readTextFile(resolveHandoffPath());
+        const [raw] = await Promise.all([
+          readTextFile2(resolveHandoffPath()),
+          loadHostSettingsLocale()
+        ]);
         req = raw ? JSON.parse(raw) : null;
       } catch {
         req = null;
@@ -936,17 +1045,17 @@ class HerdrVeilDialog extends View {
     const headIcon = isElevatedAction ? "alert-triangle" : "shield-check";
     let head = h_flex().flex_none().w_full().min_w(0).bg(c.chrome).justify_between();
     head = isKeep ? head.h(36).pl(12).pr(0).items_stretch().gap(6) : head.px(14).py(10).items_center().gap(8).border_b(1).border_color(c.border);
-    const left = h_flex().flex_1().min_w(0).overflow_hidden().items_center().gap(7).child(icon(headIcon, 14, statusColor)).child(div().flex_none().text_size(sz.title).font_semibold().text_color(c.fg).child(who)).child(div().flex_1().min_w(0).overflow_hidden().text_size(sz.sub).text_color(c.muted).truncate().child(where));
-    let right = h_flex().flex_none().gap(0).items_stretch();
+    const left = h_flex().flex_1().min_w(0).overflow_hidden().items_center().gap(7).child(icon(headIcon, 14, statusColor)).child(div().flex_initial().max_w(160).truncate().text_size(sz.title).font_semibold().text_color(c.fg).child(who)).child(div().flex_1().min_w(0).overflow_hidden().text_size(sz.sub).text_color(c.muted).truncate().child(where));
+    let right = h_flex().flex_initial().min_w(0).overflow_hidden().gap(0).items_stretch();
     right = isKeep ? right.h_full() : right.items_center().gap(6);
     if (isRemote) {
       const hostLabel = machine ? `@${machine}` : t(locale, "remoteFallback");
-      const hostTag = h_flex().flex_none().items_center().gap(5).px(isKeep ? 10 : 6).when(isKeep, (el) => el.h_full()).child(icon("server", 12, c.muted)).child(div().text_size(sz.sub).font_medium().text_color(c.muted).child(hostLabel)).child(div().flex_none().w(5).h(5).rounded_full().bg(c.done));
+      const hostTag = h_flex().id("veil-remote-host").flex_initial().min_w(0).max_w(150).overflow_hidden().items_center().gap(5).px(isKeep ? 10 : 6).when(isKeep, (el) => el.h_full()).child(icon("server", 12, c.muted)).child(div().flex_1().min_w(0).truncate().text_size(sz.sub).font_medium().text_color(c.muted).child(hostLabel)).child(div().flex_none().w(5).h(5).rounded_full().bg(c.done));
       right = right.child(hostTag);
     }
     if (urgentText) {
-      const pill = div().px(7).py(2).rounded(isKeep ? 0 : 4).bg(c.blockedSurface).when(!isKeep, (el) => el.border_1().border_color(c.blockedBorder)).text_size(sz.meta).font_semibold().text_color(c.blocked).child(urgentText);
-      right = right.child(isKeep ? h_flex().h_full().items_center().pr(8).child(pill) : pill);
+      const pill = div().flex_none().px(7).py(2).rounded(isKeep ? 0 : 4).bg(c.blockedSurface).when(!isKeep, (el) => el.border_1().border_color(c.blockedBorder)).text_size(sz.meta).font_semibold().text_color(c.blocked).child(urgentText);
+      right = right.child(isKeep ? h_flex().flex_none().h_full().items_center().pr(8).child(pill) : pill);
     }
     if (isKeep) {
       right = right.child(div().id("veil-close").flex_none().w(36).h_full().bg(c.raised).flex().items_center().justify_center().cursor_pointer().tooltip(t(locale, "close")).hover((sh) => sh.bg(c.hover)).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_e, cx) => {
@@ -1033,8 +1142,18 @@ class HerdrVeilDialog extends View {
     const { isKeep, isElevatedAction } = opts;
     let foot = h_flex().flex_none().w_full().min_w(0).bg(c.chrome).justify_between();
     foot = isKeep ? foot.h(36).pl(12).pr(0).items_stretch().gap(8) : foot.px(14).py(10).items_center().gap(8).border_t(1).border_color(c.border);
-    const leftText = this.state === "empty" ? t(locale, "memoryOnly") : t(locale, isElevatedAction ? "kbdHintElevated" : "kbdHint");
-    const leftSlot = div().flex_1().min_w(0).flex().items_center().child(div().text_size(sz.meta).text_color(c.dim).child(leftText));
+    const hasMoreFields = this.inputs.length > 1 && this.focusedIdx < this.inputs.length - 1;
+    let leftText;
+    if (this.state === "empty") {
+      leftText = t(locale, "memoryOnly");
+    } else if (this.state === "submitting") {
+      leftText = t(locale, "sending");
+    } else if (hasMoreFields) {
+      leftText = t(locale, "kbdHintNext");
+    } else {
+      leftText = t(locale, isElevatedAction ? "kbdHintElevated" : "kbdHint");
+    }
+    const leftSlot = div().id("veil-footer-note").flex_1().min_w(0).flex().items_center().child(div().text_size(sz.meta).text_color(c.dim).child(leftText));
     let rightActions = h_flex().flex_none();
     rightActions = isKeep ? rightActions.h_full().gap(0).items_stretch() : rightActions.gap(8).items_center();
     if (this.state === "empty") {
@@ -1185,7 +1304,7 @@ class HerdrVeilDialog extends View {
     }
     let cardContent = v_flex().w_full().bg(c.popover).child(this.renderHeader(c, sz, locale, {
       who: origin.who,
-      where: origin.where,
+      where: origin.displayWhere,
       machine: origin.machine,
       isRemote: origin.isRemote,
       isElevatedAction,

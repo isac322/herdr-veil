@@ -25,8 +25,8 @@ import {
   shared,
 } from "herdr";
 import { customSkins } from "./custom_skins.js";
-import { detectLocale, type SupportedLocale, t } from "./i18n.ts";
-import { derivePalette } from "./palette.ts";
+import { detectLocale, loadHostSettingsLocale, type SupportedLocale, t } from "./i18n.ts";
+import { derivePalette, opaqueHoverBg } from "./palette.ts";
 import type {
   HerdrLayoutNode,
   VeilColor,
@@ -100,6 +100,7 @@ interface ActiveTimerToken {
 interface OriginSummary {
   who: string;
   where: string;
+  displayWhere: string;
   machine: string | null;
   isRemote: boolean;
 }
@@ -253,16 +254,30 @@ function resolveOrigin(req: UiHandoffDescriptor): OriginSummary {
 
   const isRemote = Boolean(machine);
   const who = agent || terminal || "local";
+
   let where = "local";
-  if (cwd) {
+  if (machine && cwd) {
+    where = `${machine}:${cwd}`;
+  } else if (cwd) {
     where = cwd;
+  } else if (machine && terminal) {
+    where = `${machine} · ${terminal}`;
   } else if (agent && terminal) {
     where = terminal;
   } else if (machine) {
     where = machine;
   }
 
-  return { who, where, machine, isRemote };
+  let displayWhere = "local";
+  if (cwd) {
+    displayWhere = cwd;
+  } else if (agent && terminal) {
+    displayWhere = terminal;
+  } else if (machine) {
+    displayWhere = machine;
+  }
+
+  return { who, where, displayWhere, machine, isRemote };
 }
 
 function isSudoCommand(req: UiHandoffDescriptor, cmdText: string): boolean {
@@ -333,9 +348,10 @@ function buildActionButton(
   }
 
   if (!disabled) {
+    const activeHovBg = variant === "secondary" ? hovBg : opaqueHoverBg(bg, fg);
     el = el
       .cursor_pointer()
-      .hover((sh) => (variant === "secondary" ? sh.bg(hovBg) : sh.opacity(0.9)))
+      .hover((sh) => sh.bg(activeHovBg))
       .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
       .on_click((ev, cx) => {
         cx.stop_propagation();
@@ -350,7 +366,7 @@ function buildActionButton(
   el = el.child(txt);
 
   if (kbd && !disabled) {
-    el = el.child(div().text_size(sz.meta).opacity(0.72).text_color(fg).child(kbd));
+    el = el.child(div().text_size(sz.meta).text_color(fg).child(kbd));
   }
   return el;
 }
@@ -437,7 +453,10 @@ export default class HerdrVeilDialog extends View {
       if (this._closed) return;
       let req: UiHandoffDescriptor | null = null;
       try {
-        const raw = await readTextFile(resolveHandoffPath());
+        const [raw] = await Promise.all([
+          readTextFile(resolveHandoffPath()),
+          loadHostSettingsLocale(),
+        ]);
         req = raw ? (JSON.parse(raw) as UiHandoffDescriptor) : null;
       } catch {
         req = null;
@@ -753,7 +772,16 @@ export default class HerdrVeilDialog extends View {
       .items_center()
       .gap(7)
       .child(icon(headIcon, 14, statusColor))
-      .child(div().flex_none().text_size(sz.title).font_semibold().text_color(c.fg).child(who))
+      .child(
+        div()
+          .flex_initial()
+          .max_w(160)
+          .truncate()
+          .text_size(sz.title)
+          .font_semibold()
+          .text_color(c.fg)
+          .child(who),
+      )
       .child(
         div()
           .flex_1()
@@ -765,25 +793,39 @@ export default class HerdrVeilDialog extends View {
           .child(where),
       );
 
-    let right = h_flex().flex_none().gap(0).items_stretch();
+    let right = h_flex().flex_initial().min_w(0).overflow_hidden().gap(0).items_stretch();
     right = isKeep ? right.h_full() : right.items_center().gap(6);
 
     if (isRemote) {
       const hostLabel = machine ? `@${machine}` : t(locale, "remoteFallback");
       const hostTag = h_flex()
-        .flex_none()
+        .id("veil-remote-host")
+        .flex_initial()
+        .min_w(0)
+        .max_w(150)
+        .overflow_hidden()
         .items_center()
         .gap(5)
         .px(isKeep ? 10 : 6)
         .when(isKeep, (el) => el.h_full())
         .child(icon("server", 12, c.muted))
-        .child(div().text_size(sz.sub).font_medium().text_color(c.muted).child(hostLabel))
+        .child(
+          div()
+            .flex_1()
+            .min_w(0)
+            .truncate()
+            .text_size(sz.sub)
+            .font_medium()
+            .text_color(c.muted)
+            .child(hostLabel),
+        )
         .child(div().flex_none().w(5).h(5).rounded_full().bg(c.done));
       right = right.child(hostTag);
     }
 
     if (urgentText) {
       const pill = div()
+        .flex_none()
         .px(7)
         .py(2)
         .rounded(isKeep ? 0 : 4)
@@ -793,7 +835,9 @@ export default class HerdrVeilDialog extends View {
         .font_semibold()
         .text_color(c.blocked)
         .child(urgentText);
-      right = right.child(isKeep ? h_flex().h_full().items_center().pr(8).child(pill) : pill);
+      right = right.child(
+        isKeep ? h_flex().flex_none().h_full().items_center().pr(8).child(pill) : pill,
+      );
     }
 
     if (isKeep) {
@@ -1136,11 +1180,19 @@ export default class HerdrVeilDialog extends View {
       ? foot.h(36).pl(12).pr(0).items_stretch().gap(8)
       : foot.px(14).py(10).items_center().gap(8).border_t(1).border_color(c.border);
 
-    const leftText =
-      this.state === "empty"
-        ? t(locale, "memoryOnly")
-        : t(locale, isElevatedAction ? "kbdHintElevated" : "kbdHint");
+    const hasMoreFields = this.inputs.length > 1 && this.focusedIdx < this.inputs.length - 1;
+    let leftText: string;
+    if (this.state === "empty") {
+      leftText = t(locale, "memoryOnly");
+    } else if (this.state === "submitting") {
+      leftText = t(locale, "sending");
+    } else if (hasMoreFields) {
+      leftText = t(locale, "kbdHintNext");
+    } else {
+      leftText = t(locale, isElevatedAction ? "kbdHintElevated" : "kbdHint");
+    }
     const leftSlot = div()
+      .id("veil-footer-note")
       .flex_1()
       .min_w(0)
       .flex()
@@ -1375,7 +1427,7 @@ export default class HerdrVeilDialog extends View {
       .child(
         this.renderHeader(c, sz, locale, {
           who: origin.who,
-          where: origin.where,
+          where: origin.displayWhere,
           machine: origin.machine,
           isRemote: origin.isRemote,
           isElevatedAction,
