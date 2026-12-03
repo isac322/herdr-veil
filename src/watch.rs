@@ -928,20 +928,45 @@ exec "$p" "$@""#;
 pub struct WatchConfig {
     pub hc: HcClient,
     pub herdr_app_bin: PathBuf,
-    pub herdr_app_bin_configured: bool,
     pub remote_veil_bin: Option<String>,
     pub state_dir: PathBuf,
     pub initial_backoff: Duration,
     pub max_backoff: Duration,
 }
 
+#[derive(Debug, Clone)]
+struct WatchRuntimeConfig {
+    config: WatchConfig,
+    explicit_herdr_app_bin: bool,
+}
+
+impl WatchRuntimeConfig {
+    fn from_env() -> Result<Self, WatchError> {
+        let explicit_herdr_app_bin = std::env::var_os(HERDR_APP_BIN_ENV)
+            .filter(|v| !v.is_empty())
+            .is_some();
+        let config = WatchConfig::from_env()?;
+        Ok(Self {
+            config,
+            explicit_herdr_app_bin,
+        })
+    }
+
+    fn from_public_config(config: WatchConfig) -> Self {
+        let explicit_herdr_app_bin = config.herdr_app_bin != Path::new("herdr-app");
+        Self {
+            config,
+            explicit_herdr_app_bin,
+        }
+    }
+}
+
 impl WatchConfig {
     /// Resolves watcher configuration from environment variables and defaults.
     pub fn from_env() -> Result<Self, WatchError> {
-        let configured_bin = std::env::var_os(HERDR_APP_BIN_ENV).filter(|v| !v.is_empty());
-        let herdr_app_bin_configured = configured_bin.is_some();
-        let herdr_app_bin =
-            configured_bin.map_or_else(|| PathBuf::from("herdr-app"), PathBuf::from);
+        let herdr_app_bin = std::env::var_os(HERDR_APP_BIN_ENV)
+            .filter(|v| !v.is_empty())
+            .map_or_else(|| PathBuf::from("herdr-app"), PathBuf::from);
         let remote_veil_bin = std::env::var(REMOTE_VEIL_BIN_ENV)
             .ok()
             .map(|v| v.trim().to_owned())
@@ -950,7 +975,6 @@ impl WatchConfig {
         Ok(Self {
             hc: HcClient::from_env(),
             herdr_app_bin,
-            herdr_app_bin_configured,
             remote_veil_bin,
             state_dir: ui_state_dir()?,
             initial_backoff: INITIAL_BACKOFF,
@@ -1312,18 +1336,12 @@ impl HostSocketFingerprint {
         }
     }
 
-    async fn host_exited(
-        &self,
-        herdr_app_bin: &Path,
-        state_dir: &Path,
-        app_home_override: Option<&Path>,
-    ) -> bool {
+    async fn host_exited(&self) -> bool {
         if !self.matches_current_metadata() {
             return true;
         }
         #[cfg(unix)]
         {
-            let _ = (herdr_app_bin, state_dir, app_home_override);
             let res = tokio::time::timeout(
                 Duration::from_millis(250),
                 tokio::net::UnixStream::connect(&self.path),
@@ -1333,7 +1351,7 @@ impl HostSocketFingerprint {
         }
         #[cfg(not(unix))]
         {
-            probe_herdr_app_window_absent(herdr_app_bin, state_dir, app_home_override).await
+            false
         }
     }
 }
@@ -1342,43 +1360,6 @@ impl HostSocketFingerprint {
 enum HostExitEvidence {
     PeerProcess(crate::os_priv::PeerProcessIdentity),
     SocketFingerprint(HostSocketFingerprint),
-}
-
-async fn probe_herdr_app_window_absent(
-    herdr_app_bin: &Path,
-    state_dir: &Path,
-    app_home_override: Option<&Path>,
-) -> bool {
-    let mut cmd = Command::new(herdr_app_bin);
-    cmd.arg("status")
-        .env(STATE_DIR_ENV, state_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    if let Some(dir) = app_home_override {
-        cmd.env("HERDR_APP_HOME", dir);
-    }
-    let Ok(mut child) = cmd.spawn() else {
-        return false;
-    };
-    let out_fut = read_bounded_stream(child.stdout.take(), HERDR_APP_CLOSE_STDIO_LIMIT);
-    let err_fut = read_bounded_stream(child.stderr.take(), HERDR_APP_CLOSE_STDIO_LIMIT);
-    let Ok((Ok(status), stdout, stderr)) = tokio::time::timeout(Duration::from_secs(2), async {
-        tokio::join!(child.wait(), out_fut, err_fut)
-    })
-    .await
-    else {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        return false;
-    };
-    if status.success() {
-        return false;
-    }
-    let stderr_s = String::from_utf8_lossy(&stderr);
-    stderr_s.lines().any(is_confirmed_no_window_diagnostic)
-        || is_confirmed_no_window_diagnostic(&extract_herdr_app_error(&stdout, &stderr))
 }
 
 /// Best-effort close of any active `mod-herdr-veil` overlay only on final daemon exit
@@ -1794,31 +1775,12 @@ impl InFlightOverlayClose {
     }
 }
 
-async fn old_host_exited_for_outcome(
-    host_evidence: Option<&HostExitEvidence>,
-    app: HerdrAppTarget<'_>,
-) -> bool {
+async fn old_host_exited_for_outcome(host_evidence: Option<&HostExitEvidence>) -> bool {
     match host_evidence {
         Some(HostExitEvidence::PeerProcess(peer)) => peer.has_exited(),
-        Some(HostExitEvidence::SocketFingerprint(fp)) => match app.transport {
-            HerdrAppTransport::DirectSocket { sock_dir } => {
-                fp.host_exited(Path::new("herdr-app"), Path::new("."), sock_dir)
-                    .await
-            }
-            HerdrAppTransport::LauncherCli {
-                bin,
-                state_dir,
-                app_home_override,
-            } => fp.host_exited(bin, state_dir, app_home_override).await,
-        },
-        None => match app.transport {
-            HerdrAppTransport::DirectSocket { .. } => false,
-            HerdrAppTransport::LauncherCli {
-                bin,
-                state_dir,
-                app_home_override,
-            } => probe_herdr_app_window_absent(bin, state_dir, app_home_override).await,
-        },
+        Some(HostExitEvidence::SocketFingerprint(fp)) => fp.host_exited().await,
+        // Preserve pending close whenever no evidence is tied to the peer that received the close.
+        None => false,
     }
 }
 
@@ -1872,17 +1834,18 @@ struct HerdrAppTarget<'a> {
 }
 
 impl<'a> HerdrAppTarget<'a> {
-    fn from_config(config: &'a WatchConfig) -> Self {
-        let transport =
-            if !config.herdr_app_bin_configured && config.herdr_app_bin == Path::new("herdr-app") {
-                HerdrAppTransport::DirectSocket { sock_dir: None }
-            } else {
-                HerdrAppTransport::LauncherCli {
-                    bin: &config.herdr_app_bin,
-                    state_dir: &config.state_dir,
-                    app_home_override: None,
-                }
-            };
+    fn from_runtime(runtime: &'a WatchRuntimeConfig) -> Self {
+        let transport = if !runtime.explicit_herdr_app_bin
+            && runtime.config.herdr_app_bin == Path::new("herdr-app")
+        {
+            HerdrAppTransport::DirectSocket { sock_dir: None }
+        } else {
+            HerdrAppTransport::LauncherCli {
+                bin: &runtime.config.herdr_app_bin,
+                state_dir: &runtime.config.state_dir,
+                app_home_override: None,
+            }
+        };
         Self {
             transport,
             close_wait_timeout: HERDR_APP_CMD_TIMEOUT,
@@ -1993,7 +1956,7 @@ where
                         _ = tokio::time::sleep_until(deadline_instant) => {
                             return PreCloseOutcome::Expired;
                         }
-                        exited = old_host_exited_for_outcome(host_evidence.as_ref(), app) => exited,
+                        exited = old_host_exited_for_outcome(host_evidence.as_ref()) => exited,
                     };
                     if deadline_instant
                         .saturating_duration_since(tokio::time::Instant::now())
@@ -2092,10 +2055,17 @@ pub async fn handle_veil_request<F>(
 where
     F: Future<Output = ()>,
 {
+    let runtime = WatchRuntimeConfig::from_public_config(config.clone());
     let mut pending_close = None;
-    let res =
-        handle_veil_request_inner(config, address, req_id, None, &mut pending_close, shutdown)
-            .await;
+    let res = handle_veil_request_inner(
+        &runtime,
+        address,
+        req_id,
+        None,
+        &mut pending_close,
+        shutdown,
+    )
+    .await;
     if let Some(in_flight) = pending_close {
         in_flight
             .shutdown_drain(HERDR_APP_SHUTDOWN_CLOSE_TIMEOUT)
@@ -2187,7 +2157,7 @@ async fn finish_aborted_request(
 }
 
 async fn handle_veil_request_inner<F>(
-    config: &WatchConfig,
+    runtime: &WatchRuntimeConfig,
     address: &TerminalAddress,
     req_id: &str,
     mut label_cleared: Option<tokio::sync::watch::Receiver<Option<bool>>>,
@@ -2197,6 +2167,7 @@ async fn handle_veil_request_inner<F>(
 where
     F: Future<Output = ()>,
 {
+    let config = &runtime.config;
     if !is_valid_req_id(req_id) {
         return Err(WatchError::Ipc(IpcError::InvalidRequestId));
     }
@@ -2251,7 +2222,7 @@ where
     // while keeping ownership of any in-flight `overlay.close` across supersession/expiry so
     // an out-of-order close cannot collide with a subsequent dialog's `mod.open`.
     match await_pre_close_before_handoff(
-        HerdrAppTarget::from_config(config),
+        HerdrAppTarget::from_runtime(runtime),
         pending_close,
         shutdown.as_mut(),
         pre_cleared.as_mut(),
@@ -2329,7 +2300,7 @@ where
         return Ok(());
     }
 
-    if let Err(err) = open_herdr_app_dialog(HerdrAppTarget::from_config(config)).await {
+    if let Err(err) = open_herdr_app_dialog(HerdrAppTarget::from_runtime(runtime)).await {
         drop(bridge);
         handoff_guard.remove_now();
         send_remote_cancel(config, machine, req_id, "herdr_app_unavailable").await;
@@ -2386,7 +2357,7 @@ where
             Ok(())
         }
         Ok((BridgeResolution::Timeout, _)) => {
-            cleanup_open_dialog_with_timeout(HerdrAppTarget::from_config(config), pending_close)
+            cleanup_open_dialog_with_timeout(HerdrAppTarget::from_runtime(runtime), pending_close)
                 .await;
             send_remote_timeout(config, machine, req_id).await;
             Ok(())
@@ -2395,13 +2366,13 @@ where
             let cleared_val = *cleared_state.lock().unwrap_or_else(|p| p.into_inner());
             if cleared_val.is_none() {
                 close_herdr_app_dialog_best_effort(
-                    HerdrAppTarget::from_config(config),
+                    HerdrAppTarget::from_runtime(runtime),
                     HERDR_APP_SHUTDOWN_CLOSE_TIMEOUT,
                 )
                 .await;
             } else {
                 cleanup_open_dialog_with_timeout(
-                    HerdrAppTarget::from_config(config),
+                    HerdrAppTarget::from_runtime(runtime),
                     pending_close,
                 )
                 .await;
@@ -2409,7 +2380,7 @@ where
             finish_aborted_request(config, machine, req_id, cleared_val).await
         }
         Err(err) => {
-            cleanup_open_dialog_with_timeout(HerdrAppTarget::from_config(config), pending_close)
+            cleanup_open_dialog_with_timeout(HerdrAppTarget::from_runtime(runtime), pending_close)
                 .await;
             send_remote_cancel(config, machine, req_id, "bridge_error").await;
             Err(err)
@@ -2423,10 +2394,21 @@ pub async fn run_watch_loop<F>(config: WatchConfig, shutdown: F) -> Result<(), W
 where
     F: Future<Output = ()>,
 {
+    run_watch_loop_with_runtime(WatchRuntimeConfig::from_public_config(config), shutdown).await
+}
+
+async fn run_watch_loop_with_runtime<F>(
+    runtime: WatchRuntimeConfig,
+    shutdown: F,
+) -> Result<(), WatchError>
+where
+    F: Future<Output = ()>,
+{
+    let config = runtime.config.clone();
     let state = Arc::new(std::sync::Mutex::new(WatchQueueState::default()));
     let notify = Arc::new(tokio::sync::Notify::new());
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    let worker_cfg = config.clone();
+    let worker_cfg = runtime;
     let worker_state = state.clone();
     let worker_notify = notify.clone();
 
@@ -2662,7 +2644,7 @@ where
 
 /// CLI entrypoint for `herdr-veil watch`.
 pub async fn run_watch() -> ExitCode {
-    let config = match WatchConfig::from_env() {
+    let runtime = match WatchRuntimeConfig::from_env() {
         Ok(cfg) => cfg,
         Err(err) => {
             eprintln!("herdr-veil watch: {err}");
@@ -2676,7 +2658,7 @@ pub async fn run_watch() -> ExitCode {
         let _ = tx.send(true);
     });
 
-    match run_watch_loop(config, async move {
+    match run_watch_loop_with_runtime(runtime, async move {
         let _ = rx.wait_for(|v| *v).await;
     })
     .await
@@ -3570,7 +3552,8 @@ exit 1
         };
         let mut pending: Option<InFlightOverlayClose> = None;
 
-        // 1. Seed AmbiguousFailure with no socket file so fallback `status` probe is used.
+        // 1. Ambiguous launcher close has no peer-exit evidence, so pending_close stays sticky
+        //    rather than calling `status` reachability (even if `status` would return an error).
         let shut1 = std::future::pending::<()>();
         tokio::pin!(shut1);
         let out1 = await_pre_close_before_handoff(
@@ -3582,15 +3565,41 @@ exit 1
         )
         .await;
         assert!(matches!(out1, PreCloseOutcome::Failed(_)));
+        assert!(pending.is_some());
 
-        // 2. Successor with a 250ms request deadline expires cleanly rather than waiting 2s
-        //    on the fallback `status` probe and returning `Failed`.
+        let shut_sticky = std::future::pending::<()>();
+        tokio::pin!(shut_sticky);
+        let out_sticky = await_pre_close_before_handoff(
+            no_sock_target,
+            &mut pending,
+            shut_sticky.as_mut(),
+            None,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        )
+        .await;
+        assert!(matches!(out_sticky, PreCloseOutcome::Failed(_)));
+        assert!(pending.is_some());
+
+        // 2. Successor with a 250ms request deadline expires cleanly while waiting on a hung
+        //    close rather than waiting for the longer close timeout.
+        let mut hung_pending: Option<InFlightOverlayClose> = None;
+        let hung_bin = root.join("hung-herdr-app");
+        fs::write(&hung_bin, "#!/bin/sh\nsleep 2\nexit 0\n").unwrap();
+        fs::set_permissions(&hung_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let hung_target = HerdrAppTarget {
+            transport: HerdrAppTransport::LauncherCli {
+                bin: &hung_bin,
+                state_dir: &state_dir,
+                app_home_override: Some(&empty_sock_home),
+            },
+            close_wait_timeout: Duration::from_secs(5),
+        };
         let shut2 = std::future::pending::<()>();
         tokio::pin!(shut2);
         let started = std::time::Instant::now();
         let out2 = await_pre_close_before_handoff(
-            no_sock_target,
-            &mut pending,
+            hung_target,
+            &mut hung_pending,
             shut2.as_mut(),
             None,
             tokio::time::Instant::now() + Duration::from_millis(250),
@@ -3599,7 +3608,7 @@ exit 1
         assert!(matches!(out2, PreCloseOutcome::Expired));
         assert!(started.elapsed() < Duration::from_secs(1));
 
-        // 3. Cancellation signal wins immediately while fallback probe is running.
+        // 3. Cancellation signal wins immediately while waiting on the in-flight close.
         let (tx, mut rx) = tokio::sync::watch::channel(None);
         let cancel_handle = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(80)).await;
@@ -3608,8 +3617,8 @@ exit 1
         let shut3 = std::future::pending::<()>();
         tokio::pin!(shut3);
         let out3 = await_pre_close_before_handoff(
-            no_sock_target,
-            &mut pending,
+            hung_target,
+            &mut hung_pending,
             shut3.as_mut(),
             Some(&mut rx),
             tokio::time::Instant::now() + Duration::from_secs(5),
@@ -3637,7 +3646,7 @@ exit 1
             }
         }
         let t0 = std::time::Instant::now();
-        assert!(!fp_real.host_exited(&app_bin, &state_dir, Some(&root)).await);
+        assert!(!fp_real.host_exited().await);
         assert!(t0.elapsed() < Duration::from_millis(750));
         drop(backlog_clients);
 
@@ -3802,33 +3811,36 @@ exit 1
         let default_cfg = WatchConfig {
             hc: HcClient::from_env(),
             herdr_app_bin: PathBuf::from("herdr-app"),
-            herdr_app_bin_configured: false,
             remote_veil_bin: None,
             state_dir: PathBuf::from("/tmp/state"),
             initial_backoff: INITIAL_BACKOFF,
             max_backoff: MAX_BACKOFF,
         };
+        let default_runtime = WatchRuntimeConfig {
+            config: default_cfg.clone(),
+            explicit_herdr_app_bin: false,
+        };
         assert!(matches!(
-            HerdrAppTarget::from_config(&default_cfg).transport,
+            HerdrAppTarget::from_runtime(&default_runtime).transport,
             HerdrAppTransport::DirectSocket { sock_dir: None }
         ));
 
-        let basename_override_cfg = WatchConfig {
-            herdr_app_bin_configured: true,
-            ..default_cfg.clone()
+        let basename_override_runtime = WatchRuntimeConfig {
+            config: default_cfg.clone(),
+            explicit_herdr_app_bin: true,
         };
         assert!(matches!(
-            HerdrAppTarget::from_config(&basename_override_cfg).transport,
+            HerdrAppTarget::from_runtime(&basename_override_runtime).transport,
             HerdrAppTransport::LauncherCli { .. }
         ));
 
         let launcher_cfg = WatchConfig {
             herdr_app_bin: PathBuf::from("/custom/bin/herdr-launcher"),
-            herdr_app_bin_configured: true,
             ..default_cfg
         };
+        let launcher_runtime = WatchRuntimeConfig::from_public_config(launcher_cfg);
         assert!(matches!(
-            HerdrAppTarget::from_config(&launcher_cfg).transport,
+            HerdrAppTarget::from_runtime(&launcher_runtime).transport,
             HerdrAppTransport::LauncherCli { .. }
         ));
     }
