@@ -226,6 +226,25 @@ def update_overlays(fn):
             json.dump(sorted(cur), f)
         return res
 
+if len(args) >= 1 and args[0] == "status":
+    smode_file = os.environ.get("HV_MOCK_STATUS_MODE_FILE", "")
+    if smode_file and os.path.exists(smode_file):
+        smode = open(smode_file, "r").read().strip()
+        if smode == "eacces":
+            sys.stderr.write("herdr-app: no Herdr window at /tmp/x.sock: Permission denied\n")
+            sys.exit(1)
+        if smode == "no_answer":
+            print(json.dumps({"error": "the window did not answer"}))
+            sys.exit(1)
+    lock_path = OVERLAYS_FILE + ".lock"
+    with open(lock_path, "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_SH)
+        with open(OVERLAYS_FILE, "r") as f:
+            cur = sorted(json.load(f))
+    mapped = ["herdr-veil" if x == "mod-herdr-veil" else x for x in cur]
+    print(json.dumps({"zoom": 1.0, "overlays": mapped}))
+    sys.exit(0)
+
 if len(args) >= 4 and args[0] == "do" and args[1] == "overlay.close" and args[2] == "--id":
     handoff_flag = os.environ.get("HV_MOCK_PRECLOSE_HANDOFF_FLAG", "")
     if handoff_flag and os.path.exists(STATE_FILE):
@@ -234,6 +253,9 @@ if len(args) >= 4 and args[0] == "do" and args[1] == "overlay.close" and args[2]
     close_mode_file = os.environ.get("HV_MOCK_CLOSE_MODE_FILE", "")
     if close_mode_file and os.path.exists(close_mode_file):
         cmode = open(close_mode_file, "r").read().strip()
+        if cmode == "hung_up":
+            sys.stderr.write("herdr-app: the window hung up\n")
+            sys.exit(1)
         if cmode == "no_answer":
             print(json.dumps({"error": "the window did not answer"}))
             sys.exit(1)
@@ -2223,12 +2245,14 @@ fn watch_e2e_queued_request_after_slow_submit_close_opens_cleanly() {
 fn watch_e2e_unacknowledged_overlay_close_aborts_without_opening_dialog() {
     let h = MockWatchHarness::new("close_ack", "submit", "ack-secret");
     let mode_file = h.root.join("close-mode.txt");
+    let status_mode_file = h.root.join("status-mode.txt");
     let calls_file = h.app_calls_file.clone();
 
     let mut watch_cmd = StdCommand::new(herdr_veil_bin());
     h.apply_env(&mut watch_cmd);
     watch_cmd
         .env("HV_MOCK_CLOSE_MODE_FILE", &mode_file)
+        .env("HV_MOCK_STATUS_MODE_FILE", &status_mode_file)
         .arg("watch")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -2371,6 +2395,117 @@ fn watch_e2e_unacknowledged_overlay_close_aborts_without_opening_dialog() {
     assert_eq!(
         String::from_utf8(out_compat.stdout).unwrap(),
         "ok=[REDACTED]\n"
+    );
+
+    // 4. Ambiguous launcher close ("the window hung up") preserves pending guard across
+    //    reachability errors, then recovers once a healthy replacement GUI reports overlays=[].
+    let calls_before_hung = fs::read_to_string(&calls_file).unwrap_or_default();
+    let close_count_before = calls_before_hung
+        .lines()
+        .filter(|l| *l == "do overlay.close --id mod-herdr-veil")
+        .count();
+    let open_count_before = calls_before_hung
+        .lines()
+        .filter(|l| l.starts_with("do mod.open"))
+        .count();
+
+    fs::write(&mode_file, "hung_up").unwrap();
+    let mut ask_hung = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut ask_hung);
+    ask_hung
+        .env("HC_TERMINAL_ID", "t97")
+        .args([
+            "ask",
+            "--purpose",
+            "Launcher Hung Up",
+            "--field",
+            "password",
+            "--timeout",
+            "10",
+            "--env",
+            "password=PW",
+            "--",
+            "true",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out_hung = ask_hung.output().unwrap();
+    assert_eq!(out_hung.status.code(), Some(1));
+
+    fs::write(&status_mode_file, "eacces").unwrap();
+    let mut ask_eacces = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut ask_eacces);
+    ask_eacces
+        .env("HC_TERMINAL_ID", "t97")
+        .args([
+            "ask",
+            "--purpose",
+            "Launcher EACCES Guard",
+            "--field",
+            "password",
+            "--timeout",
+            "10",
+            "--env",
+            "password=PW",
+            "--",
+            "true",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out_eacces = ask_eacces.output().unwrap();
+    assert_eq!(out_eacces.status.code(), Some(1));
+    let calls_after_eacces = fs::read_to_string(&calls_file).unwrap_or_default();
+    assert_eq!(
+        calls_after_eacces
+            .lines()
+            .filter(|l| *l == "do overlay.close --id mod-herdr-veil")
+            .count(),
+        close_count_before + 1,
+        "EACCES must keep guard intact without re-dispatching overlay.close:\n{calls_after_eacces}"
+    );
+    assert_eq!(
+        calls_after_eacces
+            .lines()
+            .filter(|l| l.starts_with("do mod.open"))
+            .count(),
+        open_count_before
+    );
+
+    let _ = fs::remove_file(&mode_file);
+    let _ = fs::remove_file(&status_mode_file);
+    let mut ask_recovered = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut ask_recovered);
+    ask_recovered
+        .env("HC_TERMINAL_ID", "t97")
+        .args([
+            "ask",
+            "--purpose",
+            "Launcher Healthy Replacement",
+            "--field",
+            "password",
+            "--timeout",
+            "10",
+            "--env",
+            "password=PW",
+            "--",
+            "sh",
+            "-c",
+            "printf 'recovered=%s\\n' \"$PW\"",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out_recovered = ask_recovered.output().unwrap();
+    assert!(
+        out_recovered.status.success(),
+        "launcher recovery failed: stderr={}",
+        String::from_utf8_lossy(&out_recovered.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(out_recovered.stdout).unwrap(),
+        "recovered=[REDACTED]\n"
     );
 
     watch_child.terminate();
