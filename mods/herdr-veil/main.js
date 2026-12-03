@@ -715,10 +715,6 @@ function buildActionButton(c, sz, {
   }
   return el;
 }
-function renderInputWithPlaceholder(c, sz, inputState, idx, field, locale, hasValue) {
-  const placeholderText = field?.masked === false ? field.label || field.name : t(locale, "placeholderMasked");
-  return div().relative().flex_1().min_w(0).when(!hasValue && Boolean(placeholderText), (el) => el.child(div().id(`veil-placeholder-${idx}`).absolute().inset_0().px(4).flex().items_center().text_size(sz.control).text_color(c.dim).truncate().child(placeholderText))).child(Input.new(inputState).w_full().min_w(0));
-}
 function buildFloatingCard(c, {
   id,
   width,
@@ -752,6 +748,7 @@ class HerdrVeilDialog extends View {
   _closed = false;
   _timerGen = 0;
   _activeTimers = [];
+  _loadedLocale = "en";
   handle = null;
   get error() {
     return this.errorKey ? t(detectLocale(), this.errorKey) : "";
@@ -781,8 +778,9 @@ class HerdrVeilDialog extends View {
       if (this._closed)
         return;
       loadHostSettingsLocale().then((loc) => {
-        if (!this._closed && loc)
-          c.notify();
+        if (!this._closed && loc) {
+          this.refreshUntouchedLocale(c);
+        }
       }).catch(() => {
         return;
       });
@@ -856,41 +854,71 @@ class HerdrVeilDialog extends View {
     this.remainingSecs = rem;
     return rem;
   }
-  loadRequest(req, _locale = detectLocale()) {
+  createInputState(field, idx, locale) {
+    const placeholder = field.masked === false ? field.label || field.name : t(locale, "placeholderMasked");
+    const state = InputState.new({ placeholder });
+    state.set_masked(this.revealed[idx] !== undefined ? !this.revealed[idx] : field.masked !== false);
+    state.on("focus", (_ev, c) => {
+      if (this.focusedIdx !== idx) {
+        this.focusedIdx = idx;
+        c.notify();
+      }
+    });
+    state.on("submit", (_ev, c) => {
+      if (this.state !== "form" || this.finished || this._closed)
+        return;
+      if (idx + 1 < this.inputs.length) {
+        this.focusField(idx + 1, c);
+      } else {
+        this.submit(c);
+      }
+    });
+    state.on("change", (_ev, c) => {
+      const nowNonEmpty = Boolean(state.value());
+      const emptyChanged = Boolean(this.hasValues[idx]) !== nowNonEmpty;
+      const hadErr = Boolean(this.errorKey);
+      if (emptyChanged || hadErr) {
+        this.hasValues[idx] = nowNonEmpty;
+        this.errorKey = null;
+        c.notify();
+      }
+    });
+    return state;
+  }
+  refreshUntouchedLocale(cx) {
+    if (this._closed)
+      return;
+    const effLocale = detectLocale();
+    if (effLocale === this._loadedLocale)
+      return;
+    this._loadedLocale = effLocale;
+    if (this.state === "form" && this.req) {
+      for (let i = 0;i < this.inputs.length; i++) {
+        if (this.hasValues[i])
+          continue;
+        const field = this.req.fields[i];
+        const prev = this.inputs[i];
+        if (!field || !prev)
+          continue;
+        const fresh = this.createInputState(field, i, effLocale);
+        if (this.focusedIdx === i) {
+          fresh.focus();
+        }
+        try {
+          prev.release();
+        } catch {}
+        this.inputs[i] = fresh;
+      }
+    }
+    cx?.notify();
+  }
+  loadRequest(req, locale = detectLocale()) {
     this.req = req;
     this.focusedIdx = 0;
-    this.hasValues = req.fields.map(() => false);
-    this.inputs = req.fields.map((field, idx) => {
-      const state = InputState.new({ placeholder: "" });
-      state.set_masked(field.masked !== false);
-      state.on("focus", (_ev, c) => {
-        if (this.focusedIdx !== idx) {
-          this.focusedIdx = idx;
-          c.notify();
-        }
-      });
-      state.on("submit", (_ev, c) => {
-        if (this.state !== "form" || this.finished || this._closed)
-          return;
-        if (idx + 1 < this.inputs.length) {
-          this.focusField(idx + 1, c);
-        } else {
-          this.submit(c);
-        }
-      });
-      state.on("change", (_ev, c) => {
-        const nowNonEmpty = Boolean(state.value());
-        const emptyChanged = Boolean(this.hasValues[idx]) !== nowNonEmpty;
-        const hadErr = Boolean(this.errorKey);
-        if (emptyChanged || hadErr) {
-          this.hasValues[idx] = nowNonEmpty;
-          this.errorKey = null;
-          c.notify();
-        }
-      });
-      return state;
-    });
+    this._loadedLocale = locale;
     this.revealed = req.fields.map((field) => field.masked === false);
+    this.hasValues = req.fields.map(() => false);
+    this.inputs = req.fields.map((field, idx) => this.createInputState(field, idx, locale));
     this.state = "form";
   }
   focusField(idx, cx) {
@@ -1119,7 +1147,7 @@ class HerdrVeilDialog extends View {
         const field = req.fields[idx];
         const focused = this.focusedIdx === idx;
         const labelText = field?.label || field?.name || t(locale, "fieldFallback", { index: idx + 1 });
-        const rowWrap = h_flex().w_full().bg(c.input).rounded(6).overflow_hidden().border_1().border_color(focused ? statusColor : c.borderStrong).pl(10).pr(6).py(4).gap(6).items_center().child(renderInputWithPlaceholder(c, sz, inputState, idx, field, locale, Boolean(this.hasValues[idx]))).child(h_flex().id(`veil-toggle-${idx}`).flex_none().px(8).py(3).gap(5).rounded(4).bg(c.raised).items_center().justify_center().cursor_pointer().hover((sh) => sh.bg(c.hover)).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_ev, c2) => {
+        const rowWrap = h_flex().w_full().bg(c.input).rounded(6).overflow_hidden().border_1().border_color(focused ? statusColor : c.borderStrong).pl(10).pr(6).py(4).gap(6).items_center().child(Input.new(inputState).flex_1().min_w(0)).child(h_flex().id(`veil-toggle-${idx}`).flex_none().px(8).py(3).gap(5).rounded(4).bg(c.raised).items_center().justify_center().cursor_pointer().hover((sh) => sh.bg(c.hover)).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_ev, c2) => {
           c2.stop_propagation();
           this.toggleMask(idx, c2);
         }).child(icon(this.revealed[idx] ? "eye-off" : "eye", 13, c.muted)).child(div().text_size(sz.meta).font_medium().text_color(c.fg).child(this.revealed[idx] ? t(locale, "hide") : t(locale, "show"))));
@@ -1154,7 +1182,7 @@ class HerdrVeilDialog extends View {
         if (fieldLabel) {
           band = band.child(h_flex().flex_initial().min_w(0).max_w(180).h_full().overflow_hidden().items_center().pr(6).child(div().max_w_full().truncate().px(6).py(2).bg(c.chrome).text_size(sz.meta).font_semibold().text_color(c.muted).child(fieldLabel)));
         }
-        band = band.child(h_flex().flex_1().min_w(0).items_center().child(renderInputWithPlaceholder(c, sz, inputState, idx, field, locale, Boolean(this.hasValues[idx])))).child(h_flex().id(`veil-toggle-${idx}`).flex_none().h_full().px(12).gap(5).bg(c.raised).items_center().justify_center().cursor_pointer().hover((sh) => sh.bg(c.hover)).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_ev, c2) => {
+        band = band.child(h_flex().flex_1().min_w(0).items_center().child(Input.new(inputState).flex_1().min_w(0))).child(h_flex().id(`veil-toggle-${idx}`).flex_none().h_full().px(12).gap(5).bg(c.raised).items_center().justify_center().cursor_pointer().hover((sh) => sh.bg(c.hover)).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_ev, c2) => {
           c2.stop_propagation();
           this.toggleMask(idx, c2);
         }).child(icon(this.revealed[idx] ? "eye-off" : "eye", 14, c.muted)).child(div().text_size(sz.sub).font_medium().text_color(c.fg).child(this.revealed[idx] ? t(locale, "hide") : t(locale, "show"))));
@@ -1277,7 +1305,7 @@ class HerdrVeilDialog extends View {
       slots: {
         input: (idx = 0) => {
           const inputState = this.inputs[idx];
-          return inputState ? renderInputWithPlaceholder(c, sz, inputState, idx, this.req?.fields[idx], vm.locale, Boolean(this.hasValues[idx])) : div();
+          return inputState ? Input.new(inputState).flex_1().min_w(0) : div();
         },
         backdrop: (child, opts = {}) => {
           usedCustomBackdrop = true;

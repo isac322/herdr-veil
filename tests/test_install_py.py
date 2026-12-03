@@ -792,6 +792,173 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(retry_res.returncode, 0, retry_res.stderr)
         self.assertTrue((rb_app / "mods" / "herdr-veil" / "icons" / "x.svg").is_file())
 
+    def test_legacy_relative_manifest_does_not_authorize_other_profile_icons(self) -> None:
+        profile_b = self.root / "profile-b"
+        b_app = profile_b / "app"
+        b_icons = b_app / "mods" / "herdr-veil" / "icons"
+        b_icons.mkdir(parents=True, exist_ok=True)
+        unowned_svg = b_icons / "x.svg"
+        unowned_svg.write_text("<svg>user-custom</svg>", encoding="utf-8")
+
+        self.bin_dir.mkdir(parents=True, exist_ok=True)
+        (self.bin_dir / ".herdr-veil-install.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "mode": "full",
+                    "bin_dir": str(self.bin_dir),
+                    "binary": str(self.bin_dir / BIN_NAME),
+                    "askpass_alias": str(self.bin_dir / ASKPASS_NAME),
+                    "mod_dir": "app/mods/herdr-veil",
+                    "mod_files": ["app/mods/herdr-veil/icons/x.svg"],
+                    "service_installed": False,
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(INSTALL_PY),
+                "--ui-only",
+                "--prebuilt-bin",
+                str(self.fake_bin),
+                "--bin-dir",
+                str(self.bin_dir),
+                "--app-home",
+                str(b_app),
+                "--yes",
+            ],
+            cwd=str(profile_b),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("Refusing to overwrite unowned file", res.stderr + res.stdout)
+        self.assertEqual(unowned_svg.read_text(encoding="utf-8"), "<svg>user-custom</svg>")
+
+    def test_failed_herdr_check_preserves_existing_v011_upgrade(self) -> None:
+        up_bin = self.root / "up-bin"
+        up_app = self.root / "up-app"
+        up_bin.mkdir(parents=True, exist_ok=True)
+        up_mod = up_app / "mods" / "herdr-veil"
+        up_mod.mkdir(parents=True, exist_ok=True)
+        (up_bin / BIN_NAME).write_text("old-v011-bin", encoding="utf-8")
+        (up_mod / "main.js").write_text("// v0.1.1", encoding="utf-8")
+
+        stub_dir = self.root / "up-stub-bin"
+        stub_dir.mkdir()
+        herdr_stub = stub_dir / ("herdr-app.cmd" if IS_WINDOWS else "herdr-app")
+        herdr_stub.write_text("@echo off\r\nexit /b 1\r\n" if IS_WINDOWS else "#!/bin/sh\nexit 1\n", encoding="utf-8")
+        if not IS_WINDOWS:
+            os.chmod(herdr_stub, stat.S_IRWXU)
+        env_with_stub = {**os.environ, "PATH": f"{stub_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+
+        fail_res = subprocess.run(
+            [
+                sys.executable,
+                str(INSTALL_PY),
+                "--prebuilt-bin",
+                str(self.fake_bin),
+                "--bin-dir",
+                str(up_bin),
+                "--app-home",
+                str(up_app),
+                "--yes",
+            ],
+            env=env_with_stub,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(fail_res.returncode, 0)
+        self.assertEqual((up_bin / BIN_NAME).read_text(encoding="utf-8"), "old-v011-bin")
+        self.assertEqual((up_mod / "main.js").read_text(encoding="utf-8"), "// v0.1.1")
+        self.assertFalse((up_mod / "icons").exists())
+
+        herdr_stub.write_text("@echo off\r\nexit /b 0\r\n" if IS_WINDOWS else "#!/bin/sh\nexit 0\n", encoding="utf-8")
+        ok_res = subprocess.run(
+            [
+                sys.executable,
+                str(INSTALL_PY),
+                "--prebuilt-bin",
+                str(self.fake_bin),
+                "--bin-dir",
+                str(up_bin),
+                "--app-home",
+                str(up_app),
+                "--yes",
+            ],
+            env=env_with_stub,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
+        self.assertTrue((up_mod / "icons" / "x.svg").is_file())
+        self.assertNotEqual((up_mod / "main.js").read_text(encoding="utf-8"), "// v0.1.1")
+
+    @unittest.skipIf(IS_WINDOWS, "POSIX shell stub used for service subcommand test")
+    def test_start_service_failure_writes_manifest_before_service_install(self) -> None:
+        svc_ok_flag = self.root / "svc-ok"
+        svc_bin = self.root / f"svc-{BIN_NAME}"
+        svc_bin.write_text(
+            f"#!/bin/sh\nif [ \"$1\" = \"service\" ] && [ ! -f \"{svc_ok_flag}\" ]; then\n  exit 1\nfi\nexit 0\n",
+            encoding="utf-8",
+        )
+        os.chmod(svc_bin, stat.S_IRWXU)
+
+        t_bin = self.root / "svc-bin"
+        t_app = self.root / "svc-app"
+        fail_res = subprocess.run(
+            [
+                sys.executable,
+                str(INSTALL_PY),
+                "--prebuilt-bin",
+                str(svc_bin),
+                "--bin-dir",
+                str(t_bin),
+                "--app-home",
+                str(t_app),
+                "--start-service",
+                "--yes",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(fail_res.returncode, 0)
+        manifest_path = t_bin / ".herdr-veil-install.json"
+        self.assertTrue(manifest_path.is_file())
+        manifest_before = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertFalse(manifest_before["service_installed"])
+        self.assertIn(str(t_app / "mods" / "herdr-veil" / "icons" / "x.svg"), manifest_before["mod_files"])
+
+        svc_ok_flag.write_text("ok", encoding="utf-8")
+        retry_res = subprocess.run(
+            [
+                sys.executable,
+                str(INSTALL_PY),
+                "--prebuilt-bin",
+                str(svc_bin),
+                "--bin-dir",
+                str(t_bin),
+                "--app-home",
+                str(t_app),
+                "--start-service",
+                "--yes",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(retry_res.returncode, 0, retry_res.stderr)
+        manifest_after = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertTrue(manifest_after["service_installed"])
+
     def test_uninstall_fallback_without_manifest_removes_icons_dir(self) -> None:
         res = subprocess.run(
             [

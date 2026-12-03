@@ -377,39 +377,6 @@ function buildActionButton(
   return el;
 }
 
-function renderInputWithPlaceholder(
-  c: VeilPalette,
-  sz: VeilUiSizes,
-  inputState: InputState,
-  idx: number,
-  field: FieldSpec | undefined,
-  locale: SupportedLocale,
-  hasValue: boolean,
-): NativeElement {
-  const placeholderText =
-    field?.masked === false ? field.label || field.name : t(locale, "placeholderMasked");
-  return div()
-    .relative()
-    .flex_1()
-    .min_w(0)
-    .when(!hasValue && Boolean(placeholderText), (el) =>
-      el.child(
-        div()
-          .id(`veil-placeholder-${idx}`)
-          .absolute()
-          .inset_0()
-          .px(4)
-          .flex()
-          .items_center()
-          .text_size(sz.control)
-          .text_color(c.dim)
-          .truncate()
-          .child(placeholderText),
-      ),
-    )
-    .child(Input.new(inputState).w_full().min_w(0));
-}
-
 function buildFloatingCard(
   c: VeilPalette,
   {
@@ -464,6 +431,7 @@ export default class HerdrVeilDialog extends View {
   private _closed = false;
   private _timerGen = 0;
   private _activeTimers: ActiveTimerToken[] = [];
+  private _loadedLocale: SupportedLocale = "en";
   handle: FocusHandle | null = null;
 
   get error(): string {
@@ -498,7 +466,9 @@ export default class HerdrVeilDialog extends View {
       if (this._closed) return;
       void loadHostSettingsLocale()
         .then((loc) => {
-          if (!this._closed && loc) c.notify();
+          if (!this._closed && loc) {
+            this.refreshUntouchedLocale(c);
+          }
         })
         .catch(() => undefined);
 
@@ -577,40 +547,71 @@ export default class HerdrVeilDialog extends View {
     return rem;
   }
 
-  loadRequest(req: UiHandoffDescriptor, _locale: SupportedLocale = detectLocale()): void {
+  createInputState(field: FieldSpec, idx: number, locale: SupportedLocale): InputState {
+    const placeholder =
+      field.masked === false ? field.label || field.name : t(locale, "placeholderMasked");
+    const state = InputState.new({ placeholder });
+    state.set_masked(
+      this.revealed[idx] !== undefined ? !this.revealed[idx] : field.masked !== false,
+    );
+    state.on("focus", (_ev, c) => {
+      if (this.focusedIdx !== idx) {
+        this.focusedIdx = idx;
+        c.notify();
+      }
+    });
+    state.on("submit", (_ev, c) => {
+      if (this.state !== "form" || this.finished || this._closed) return;
+      if (idx + 1 < this.inputs.length) {
+        this.focusField(idx + 1, c);
+      } else {
+        this.submit(c);
+      }
+    });
+    state.on("change", (_ev, c) => {
+      const nowNonEmpty = Boolean(state.value());
+      const emptyChanged = Boolean(this.hasValues[idx]) !== nowNonEmpty;
+      const hadErr = Boolean(this.errorKey);
+      if (emptyChanged || hadErr) {
+        this.hasValues[idx] = nowNonEmpty;
+        this.errorKey = null;
+        c.notify();
+      }
+    });
+    return state;
+  }
+
+  refreshUntouchedLocale(cx?: Context): void {
+    if (this._closed) return;
+    const effLocale = detectLocale();
+    if (effLocale === this._loadedLocale) return;
+    this._loadedLocale = effLocale;
+    if (this.state === "form" && this.req) {
+      for (let i = 0; i < this.inputs.length; i++) {
+        if (this.hasValues[i]) continue;
+        const field = this.req.fields[i];
+        const prev = this.inputs[i];
+        if (!field || !prev) continue;
+        const fresh = this.createInputState(field, i, effLocale);
+        if (this.focusedIdx === i) {
+          fresh.focus();
+        }
+        try {
+          prev.release();
+        } catch {}
+        this.inputs[i] = fresh;
+      }
+    }
+    cx?.notify();
+  }
+
+  loadRequest(req: UiHandoffDescriptor, locale: SupportedLocale = detectLocale()): void {
     this.req = req;
     this.focusedIdx = 0;
-    this.hasValues = req.fields.map(() => false);
-    this.inputs = req.fields.map((field, idx) => {
-      const state = InputState.new({ placeholder: "" });
-      state.set_masked(field.masked !== false);
-      state.on("focus", (_ev, c) => {
-        if (this.focusedIdx !== idx) {
-          this.focusedIdx = idx;
-          c.notify();
-        }
-      });
-      state.on("submit", (_ev, c) => {
-        if (this.state !== "form" || this.finished || this._closed) return;
-        if (idx + 1 < this.inputs.length) {
-          this.focusField(idx + 1, c);
-        } else {
-          this.submit(c);
-        }
-      });
-      state.on("change", (_ev, c) => {
-        const nowNonEmpty = Boolean(state.value());
-        const emptyChanged = Boolean(this.hasValues[idx]) !== nowNonEmpty;
-        const hadErr = Boolean(this.errorKey);
-        if (emptyChanged || hadErr) {
-          this.hasValues[idx] = nowNonEmpty;
-          this.errorKey = null;
-          c.notify();
-        }
-      });
-      return state;
-    });
+    this._loadedLocale = locale;
     this.revealed = req.fields.map((field) => field.masked === false);
+    this.hasValues = req.fields.map(() => false);
+    this.inputs = req.fields.map((field, idx) => this.createInputState(field, idx, locale));
     this.state = "form";
   }
 
@@ -1044,17 +1045,7 @@ export default class HerdrVeilDialog extends View {
             .py(4)
             .gap(6)
             .items_center()
-            .child(
-              renderInputWithPlaceholder(
-                c,
-                sz,
-                inputState,
-                idx,
-                field,
-                locale,
-                Boolean(this.hasValues[idx]),
-              ),
-            )
+            .child(Input.new(inputState).flex_1().min_w(0))
             .child(
               h_flex()
                 .id(`veil-toggle-${idx}`)
@@ -1181,17 +1172,7 @@ export default class HerdrVeilDialog extends View {
                 .flex_1()
                 .min_w(0)
                 .items_center()
-                .child(
-                  renderInputWithPlaceholder(
-                    c,
-                    sz,
-                    inputState,
-                    idx,
-                    field,
-                    locale,
-                    Boolean(this.hasValues[idx]),
-                  ),
-                ),
+                .child(Input.new(inputState).flex_1().min_w(0)),
             )
             .child(
               h_flex()
@@ -1429,17 +1410,7 @@ export default class HerdrVeilDialog extends View {
       slots: {
         input: (idx = 0) => {
           const inputState = this.inputs[idx];
-          return inputState
-            ? renderInputWithPlaceholder(
-                c,
-                sz,
-                inputState,
-                idx,
-                this.req?.fields[idx],
-                vm.locale,
-                Boolean(this.hasValues[idx]),
-              )
-            : div();
+          return inputState ? Input.new(inputState).flex_1().min_w(0) : div();
         },
         backdrop: (child, opts = {}) => {
           usedCustomBackdrop = true;

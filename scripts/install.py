@@ -450,15 +450,10 @@ def main(argv: list[str] | None = None) -> int:
                 loaded_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
                 if isinstance(loaded_manifest, dict):
                     prev_manifest = loaded_manifest
-                    prev_mod_dir_raw = loaded_manifest.get("mod_dir")
-                    prev_mod_dir_path = Path(prev_mod_dir_raw) if prev_mod_dir_raw else None
                     for raw_path in loaded_manifest.get("mod_files", []):
                         owned_path = Path(raw_path)
-                        if not owned_path.is_absolute() and prev_mod_dir_path is not None:
-                            try:
-                                owned_path = mod_dest / owned_path.relative_to(prev_mod_dir_path)
-                            except ValueError:
-                                pass
+                        if not owned_path.is_absolute():
+                            continue
                         if owned_path.parent == icons_dst or owned_path.parent.resolve() == icons_dst.resolve():
                             prev_owned_icons.add(owned_path)
                             prev_owned_icon_keys.add(owned_path.resolve())
@@ -507,6 +502,34 @@ def main(argv: list[str] | None = None) -> int:
                         f"Refusing to overwrite unowned file: {dst_item}; move or remove it before installing."
                     )
 
+        herdr_app = shutil.which("herdr-app") if install_ui else None
+        if install_ui and herdr_app:
+            if args.dry_run:
+                print(f"[dry-run] Would stage and run: {herdr_app} check <staged-mod>")
+            else:
+                with tempfile.TemporaryDirectory(prefix="herdr-veil-stage-") as stage_tmp:
+                    staged_mod = Path(stage_tmp) / "herdr-veil"
+                    staged_mod.mkdir(parents=True, exist_ok=True)
+                    for fname in ("main.js", "mod.json"):
+                        shutil.copy2(mod_src / fname, staged_mod / fname)
+                    skins_dst_existing = mod_dest / "custom_skins.js"
+                    skins_src_bundle = mod_src / "custom_skins.js"
+                    if skins_dst_existing.is_file():
+                        shutil.copy2(skins_dst_existing, staged_mod / "custom_skins.js")
+                    elif skins_src_bundle.is_file():
+                        shutil.copy2(skins_src_bundle, staged_mod / "custom_skins.js")
+                    if staged_icon_files or staged_icons_license is not None:
+                        staged_icons_dir = staged_mod / "icons"
+                        staged_icons_dir.mkdir(parents=True, exist_ok=True)
+                        for src_item in [
+                            *staged_icon_files,
+                            *([staged_icons_license] if staged_icons_license is not None else []),
+                        ]:
+                            shutil.copy2(src_item, staged_icons_dir / src_item.name)
+                    res = subprocess.run([herdr_app, "check", str(staged_mod)], check=False)
+                    if res.returncode != 0:
+                        raise SystemExit(f"`herdr-app check {staged_mod}` failed with exit {res.returncode}")
+
         if args.dry_run:
             print(f"[dry-run] Would atomically install {src_bin} -> {dest_bin}")
         else:
@@ -519,7 +542,6 @@ def main(argv: list[str] | None = None) -> int:
         install_askpass_alias(dest_bin, askpass_alias, args.dry_run)
 
         mod_files_installed: list[str] = []
-        newly_created_ui_files: list[Path] = []
         if install_ui:
             for fname in ("main.js", "mod.json"):
                 src_file = mod_src / fname
@@ -527,11 +549,8 @@ def main(argv: list[str] | None = None) -> int:
                 if args.dry_run:
                     print(f"[dry-run] Would copy {src_file} -> {dst_file}")
                 else:
-                    existed = dst_file.exists() or dst_file.is_symlink()
                     mod_dest.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(src_file, dst_file)
-                    if not existed:
-                        newly_created_ui_files.append(dst_file)
                 mod_files_installed.append(str(dst_file))
 
             skins_src = mod_src / "custom_skins.js"
@@ -548,7 +567,6 @@ def main(argv: list[str] | None = None) -> int:
                     else:
                         mod_dest.mkdir(parents=True, exist_ok=True)
                         shutil.copy2(skins_src, skins_dst)
-                        newly_created_ui_files.append(skins_dst)
                 mod_files_installed.append(str(skins_dst))
 
             if args.release and args.dry_run:
@@ -568,44 +586,14 @@ def main(argv: list[str] | None = None) -> int:
                     if args.dry_run:
                         print(f"[dry-run] Would copy {src_item} -> {dst_icon}")
                     else:
-                        existed = dst_icon.exists() or dst_icon.is_symlink()
                         shutil.copy2(src_item, dst_icon)
-                        if not existed:
-                            newly_created_ui_files.append(dst_icon)
                     mod_files_installed.append(str(dst_icon))
             elif prev_owned_icons and not args.dry_run:
                 for stale_icon in sorted(prev_owned_icons):
                     if stale_icon.is_file() or stale_icon.is_symlink():
                         stale_icon.unlink()
 
-            herdr_app = shutil.which("herdr-app")
-            if herdr_app:
-                if args.dry_run:
-                    print(f"[dry-run] Would run: {herdr_app} check {mod_dest}")
-                else:
-                    res = subprocess.run([herdr_app, "check", str(mod_dest)], check=False)
-                    if res.returncode != 0:
-                        for created in reversed(newly_created_ui_files):
-                            try:
-                                if created.exists() or created.is_symlink():
-                                    created.unlink()
-                            except OSError:
-                                pass
-                        for maybe_empty in (icons_dst, mod_dest):
-                            try:
-                                maybe_empty.rmdir()
-                            except OSError:
-                                pass
-                        raise SystemExit(f"`herdr-app check {mod_dest}` failed with exit {res.returncode}")
-
         service_installed = False
-        if install_ui and args.start_service:
-            if args.dry_run:
-                print(f"[dry-run] Would run: {dest_bin} service install")
-            else:
-                subprocess.run([str(dest_bin), "service", "install"], check=True)
-                service_installed = True
-
         preserved_mod_dir: str | None = None
         if not install_ui and prev_manifest:
             prev_files = [
@@ -616,8 +604,7 @@ def main(argv: list[str] | None = None) -> int:
             if prev_files or prev_manifest.get("mod_dir"):
                 preserved_mod_dir = prev_manifest.get("mod_dir")
                 mod_files_installed = prev_files
-                if not service_installed:
-                    service_installed = bool(prev_manifest.get("service_installed"))
+                service_installed = bool(prev_manifest.get("service_installed"))
 
         manifest = {
             "version": 1,
@@ -633,7 +620,18 @@ def main(argv: list[str] | None = None) -> int:
         if args.dry_run:
             print(f"[dry-run] Would write manifest: {manifest_path}")
         else:
+            manifest_path.parent.mkdir(parents=True, exist_ok=True)
             manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+        if install_ui and args.start_service:
+            if args.dry_run:
+                print(f"[dry-run] Would run: {dest_bin} service install")
+            else:
+                subprocess.run([str(dest_bin), "service", "install"], check=True)
+                manifest["service_installed"] = True
+                manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+        if not args.dry_run:
             print(f"Installed herdr-veil binary to {dest_bin}")
             if install_ui:
                 print(f"Installed Herdr.app mod to {mod_dest}")

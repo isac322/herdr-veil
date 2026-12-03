@@ -966,32 +966,38 @@ describe("herdr-veil dialog mod", () => {
       dlgLate.init(undefined, makeCx());
       await new Promise((r) => setTimeout(r, 15));
       expect(dlgLate.state).toBe("form");
+      const initialInput0 = dlgLate.inputs[0];
+      expect((dlgLate.inputs[1] as unknown as MockInputState).opts.placeholder).toBe(
+        I18N_MESSAGES.en.placeholderMasked,
+      );
       (dlgLate.inputs[0] as unknown as MockInputState).set_value("typed-secret");
       dlgLate.submit(makeCx());
       const enText = collectText(dlgLate.render(makeCx())).join(" | ");
       expect(enText).toContain(I18N_MESSAGES.en.submit);
-      expect(enText).toContain(I18N_MESSAGES.en.placeholderMasked);
       expect(enText).toContain(I18N_MESSAGES.en.requiredError);
 
       resolveGate();
       await new Promise((r) => setTimeout(r, 15));
+      expect(dlgLate.inputs[0]).toBe(initialInput0);
       expect(dlgLate.inputs[0]?.value()).toBe("typed-secret");
+      expect((dlgLate.inputs[1] as unknown as MockInputState).opts.placeholder).toBe(
+        I18N_MESSAGES.ko.placeholderMasked,
+      );
       const koLateText = collectText(dlgLate.render(makeCx())).join(" | ");
       expect(koLateText).toContain(I18N_MESSAGES.ko.submit);
-      expect(koLateText).toContain(I18N_MESSAGES.ko.placeholderMasked);
       expect(koLateText).toContain(I18N_MESSAGES.ko.requiredError);
       dlgLate.close(makeCx());
       env.hostSettingsGate = null;
       env.hostSettingsRaw = null;
       resetCachedHostLocale();
 
-      // Custom skins using slots.input(0) preserve placeholder rendering without calling InputState.value() during render.
+      // Custom skins using slots.input(0) receive native Input with placeholder without calling InputState.value() during render.
       let capturedSkinWhere = "";
-      let skinSlotPlaceholderPresent = false;
+      let skinSlotIsNativeInput = false;
       customSkins.keep = (ctx: VeilSkinContext) => {
         capturedSkinWhere = ctx.vm.where;
-        const slotEl = ctx.slots.input(0);
-        skinSlotPlaceholderPresent = Boolean(findById(slotEl, "veil-placeholder-0"));
+        const slotEl = ctx.slots.input(0) as unknown as RecordedNode;
+        skinSlotIsNativeInput = slotEl.__kind === "input";
         return null;
       };
       env.sharedMap = { "keep.settings": { language: "ko" } };
@@ -1030,7 +1036,10 @@ describe("herdr-veil dialog mod", () => {
       const readsBeforeRender = env.stats.valueReads;
       const tree = dlg.render(makeCx());
       expect(env.stats.valueReads).toBe(readsBeforeRender);
-      expect(skinSlotPlaceholderPresent).toBe(true);
+      expect(skinSlotIsNativeInput).toBe(true);
+      expect((dlg.inputs[0] as unknown as MockInputState).opts.placeholder).toBe(
+        I18N_MESSAGES.ko.placeholderMasked,
+      );
       expect(capturedSkinWhere).toBe(
         "very-long-production-bastion-hostname-that-must-truncate-cleanly:~/workspace/project",
       );
