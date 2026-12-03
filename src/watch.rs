@@ -1136,12 +1136,35 @@ fn extract_herdr_app_error(stdout: &[u8], stderr: &[u8]) -> String {
     String::from_utf8_lossy(stdout).trim().to_owned()
 }
 
+fn strip_exact_diagnostic_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    text.strip_prefix(prefix)
+        .filter(|rest| rest.is_empty() || rest.starts_with(':') || rest.starts_with(';'))
+}
+
 fn matches_unsupported_overlay_close_diagnostic(text: &str) -> bool {
-    let lower = text.trim().to_ascii_lowercase();
-    lower.contains("unknown command \"overlay.close\"")
-        || lower.contains("unknown command 'overlay.close'")
-        || lower.contains("unknown command overlay.close")
-        || lower.contains("overlay.close: unknown argument")
+    let trimmed = text.trim();
+    let normalized = trimmed
+        .strip_prefix("herdr-app:")
+        .map(str::trim_start)
+        .unwrap_or(trimmed);
+    let lower = normalized.to_ascii_lowercase();
+
+    if strip_exact_diagnostic_prefix(&lower, r#"unknown command "overlay.close""#).is_some()
+        || strip_exact_diagnostic_prefix(&lower, "unknown command 'overlay.close'").is_some()
+        || strip_exact_diagnostic_prefix(&lower, "unknown command overlay.close").is_some()
+    {
+        return true;
+    }
+
+    if let Some(rest) = lower
+        .strip_prefix("overlay.close: unknown argument(s):")
+        .or_else(|| lower.strip_prefix("overlay.close: unknown argument:"))
+    {
+        let arg_list = rest.split(';').next().unwrap_or("").trim();
+        return arg_list == "id";
+    }
+
+    false
 }
 
 fn is_unsupported_overlay_close_error(stdout: &[u8], stderr: &[u8]) -> bool {
@@ -1158,95 +1181,108 @@ fn is_unsupported_overlay_close_error(stdout: &[u8], stderr: &[u8]) -> bool {
         .any(matches_unsupported_overlay_close_diagnostic)
 }
 
-/// Closes any active `mod-herdr-veil` overlay in `herdr-app` (idempotent when absent).
-/// When `require_ack` is true (pre-close before publishing/opening a dialog), non-zero exits
-/// fail unless `herdr-app` explicitly reports `overlay.close` is unsupported on an older build.
-/// When `require_ack` is false (best-effort non-UI exit cleanup), non-zero exits are ignored.
-async fn close_herdr_app_dialog(
+fn is_confirmed_overlay_close_rejection(stdout: &[u8], stderr: &[u8]) -> bool {
+    if let Ok(serde_json::Value::Object(map)) = serde_json::from_slice::<serde_json::Value>(stdout)
+        && map
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .is_some()
+    {
+        return true;
+    }
+    let detail = extract_herdr_app_error(stdout, stderr).to_ascii_lowercase();
+    detail.starts_with("no herdr window at ")
+}
+
+/// Best-effort close of any active `mod-herdr-veil` overlay on non-UI exit paths
+/// (`Timeout`, `WatchError::Shutdown`, or bridge errors).
+async fn close_herdr_app_dialog_best_effort(
     herdr_app_bin: &Path,
     state_dir: &Path,
     timeout: Duration,
-    require_ack: bool,
 ) -> Result<(), WatchError> {
     let mut cmd = Command::new(herdr_app_bin);
     cmd.args(["do", "overlay.close", "--id", HERDR_VEIL_OVERLAY_ID])
         .env(STATE_DIR_ENV, state_dir)
         .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    if let Ok(mut child) = cmd.spawn()
+        && tokio::time::timeout(timeout, child.wait()).await.is_err()
+    {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return Err(WatchError::HerdrAppFailed(
+            "timed out closing herdr-veil overlay".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+enum AckCloseOutcome {
+    Ok,
+    ConfirmedFailure(String),
+    AmbiguousFailure(String),
+}
+
+async fn run_acknowledged_overlay_close(herdr_app_bin: &Path, state_dir: &Path) -> AckCloseOutcome {
+    let mut cmd = Command::new(herdr_app_bin);
+    cmd.args(["do", "overlay.close", "--id", HERDR_VEIL_OVERLAY_ID])
+        .env(STATE_DIR_ENV, state_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    if !require_ack {
-        cmd.stdout(Stdio::null()).stderr(Stdio::null());
-        if let Ok(mut child) = cmd.spawn()
-            && tokio::time::timeout(timeout, child.wait()).await.is_err()
-        {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            return Err(WatchError::HerdrAppFailed(
-                "timed out closing herdr-veil overlay".into(),
-            ));
-        }
-        return Ok(());
-    }
-
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| WatchError::HerdrAppFailed(err.to_string()))?;
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => return AckCloseOutcome::ConfirmedFailure(err.to_string()),
+    };
     let out_fut = read_bounded_stream(child.stdout.take(), HERDR_APP_CLOSE_STDIO_LIMIT);
     let err_fut = read_bounded_stream(child.stderr.take(), HERDR_APP_CLOSE_STDIO_LIMIT);
-    let wait_res = tokio::time::timeout(timeout, async {
-        tokio::join!(child.wait(), out_fut, err_fut)
-    })
-    .await;
-    let (status_res, stdout, stderr) = match wait_res {
-        Ok(tuple) => tuple,
-        Err(_) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            return Err(WatchError::HerdrAppFailed(
-                "timed out closing herdr-veil overlay".into(),
-            ));
-        }
+    let (status_res, stdout, stderr) = tokio::join!(child.wait(), out_fut, err_fut);
+    let status = match status_res {
+        Ok(status) => status,
+        Err(err) => return AckCloseOutcome::AmbiguousFailure(err.to_string()),
     };
-    let status = status_res.map_err(|err| WatchError::HerdrAppFailed(err.to_string()))?;
     if status.success() || is_unsupported_overlay_close_error(&stdout, &stderr) {
-        return Ok(());
+        return AckCloseOutcome::Ok;
     }
     let detail = extract_herdr_app_error(&stdout, &stderr);
-    Err(WatchError::HerdrAppFailed(format!(
-        "overlay.close exit {:?}: {detail}",
-        status.code()
-    )))
+    let msg = format!("overlay.close exit {:?}: {detail}", status.code());
+    if is_confirmed_overlay_close_rejection(&stdout, &stderr) {
+        AckCloseOutcome::ConfirmedFailure(msg)
+    } else {
+        AckCloseOutcome::AmbiguousFailure(msg)
+    }
 }
 
 struct InFlightOverlayClose {
-    rx: tokio::sync::watch::Receiver<Option<Result<(), String>>>,
+    rx: tokio::sync::watch::Receiver<Option<AckCloseOutcome>>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl InFlightOverlayClose {
-    fn spawn(herdr_app_bin: PathBuf, state_dir: PathBuf, timeout: Duration) -> Self {
+    fn spawn(herdr_app_bin: PathBuf, state_dir: PathBuf) -> Self {
         let (tx, rx) = tokio::sync::watch::channel(None);
         let task = tokio::spawn(async move {
-            let res = close_herdr_app_dialog(&herdr_app_bin, &state_dir, timeout, true)
-                .await
-                .map_err(|err| err.to_string());
-            let _ = tx.send(Some(res));
+            let outcome = run_acknowledged_overlay_close(&herdr_app_bin, &state_dir).await;
+            let _ = tx.send(Some(outcome));
         });
         Self { rx, task }
     }
 
-    async fn settle(&mut self) -> Result<(), WatchError> {
-        if self.rx.borrow().is_none() {
-            let _ = self.rx.wait_for(|val| val.is_some()).await;
-        }
-        match self.rx.borrow().as_ref() {
-            Some(Ok(())) => Ok(()),
-            Some(Err(msg)) => Err(WatchError::HerdrAppFailed(msg.clone())),
-            None => Err(WatchError::HerdrAppFailed(
+    async fn wait_settled(&mut self) -> AckCloseOutcome {
+        if self.rx.borrow().is_none() && self.rx.wait_for(|val| val.is_some()).await.is_err() {
+            return AckCloseOutcome::AmbiguousFailure(
                 "overlay close task exited without result".into(),
-            )),
+            );
         }
+        self.rx.borrow().clone().unwrap_or_else(|| {
+            AckCloseOutcome::AmbiguousFailure("overlay close task exited without result".into())
+        })
     }
 
     async fn shutdown_drain(mut self, timeout: Duration) {
@@ -1270,6 +1306,7 @@ async fn await_pre_close_before_handoff<F>(
     mut shutdown: Pin<&mut F>,
     mut pre_cleared: Option<&mut tokio::sync::watch::Receiver<Option<bool>>>,
     deadline_instant: tokio::time::Instant,
+    close_wait_timeout: Duration,
 ) -> PreCloseOutcome
 where
     F: Future<Output = ()>,
@@ -1280,10 +1317,10 @@ where
             *pending_close = Some(InFlightOverlayClose::spawn(
                 herdr_app_bin.to_path_buf(),
                 state_dir.to_path_buf(),
-                HERDR_APP_CMD_TIMEOUT,
             ));
         }
-        let settled = {
+        let wait_deadline = tokio::time::Instant::now() + close_wait_timeout;
+        let outcome = {
             let Some(in_flight) = pending_close.as_mut() else {
                 unreachable!("pending_close populated above");
             };
@@ -1295,21 +1332,42 @@ where
                 _ = tokio::time::sleep_until(deadline_instant) => {
                     return PreCloseOutcome::Expired;
                 }
-                res = in_flight.settle() => res,
+                _ = tokio::time::sleep_until(wait_deadline) => {
+                    return PreCloseOutcome::Failed(WatchError::HerdrAppFailed(
+                        "timed out closing herdr-veil overlay".into(),
+                    ));
+                }
+                res = in_flight.wait_settled() => res,
             }
         };
-        *pending_close = None;
         if deadline_instant
             .saturating_duration_since(tokio::time::Instant::now())
             .is_zero()
         {
+            match outcome {
+                AckCloseOutcome::Ok | AckCloseOutcome::ConfirmedFailure(_) => {
+                    *pending_close = None;
+                }
+                AckCloseOutcome::AmbiguousFailure(_) => {}
+            }
             return PreCloseOutcome::Expired;
         }
-        if let Err(err) = settled {
-            return PreCloseOutcome::Failed(err);
-        }
-        if !is_carried {
-            return PreCloseOutcome::Ready;
+        match outcome {
+            AckCloseOutcome::Ok => {
+                *pending_close = None;
+                if !is_carried {
+                    return PreCloseOutcome::Ready;
+                }
+            }
+            AckCloseOutcome::ConfirmedFailure(msg) => {
+                *pending_close = None;
+                if !is_carried {
+                    return PreCloseOutcome::Failed(WatchError::HerdrAppFailed(msg));
+                }
+            }
+            AckCloseOutcome::AmbiguousFailure(msg) => {
+                return PreCloseOutcome::Failed(WatchError::HerdrAppFailed(msg));
+            }
         }
     }
 }
@@ -1510,6 +1568,7 @@ where
         shutdown.as_mut(),
         pre_cleared.as_mut(),
         deadline_instant,
+        HERDR_APP_CMD_TIMEOUT,
     )
     .await
     {
@@ -1640,11 +1699,10 @@ where
             Ok(())
         }
         Ok((BridgeResolution::Timeout, _)) => {
-            let _ = close_herdr_app_dialog(
+            let _ = close_herdr_app_dialog_best_effort(
                 &config.herdr_app_bin,
                 &config.state_dir,
                 HERDR_APP_CMD_TIMEOUT,
-                false,
             )
             .await;
             send_remote_timeout(config, machine, req_id).await;
@@ -1657,21 +1715,19 @@ where
             } else {
                 HERDR_APP_CMD_TIMEOUT
             };
-            let _ = close_herdr_app_dialog(
+            let _ = close_herdr_app_dialog_best_effort(
                 &config.herdr_app_bin,
                 &config.state_dir,
                 close_timeout,
-                false,
             )
             .await;
             finish_aborted_request(config, machine, req_id, cleared_val).await
         }
         Err(err) => {
-            let _ = close_herdr_app_dialog(
+            let _ = close_herdr_app_dialog_best_effort(
                 &config.herdr_app_bin,
                 &config.state_dir,
                 HERDR_APP_CMD_TIMEOUT,
-                false,
             )
             .await;
             send_remote_cancel(config, machine, req_id, "bridge_error").await;
@@ -2404,6 +2460,24 @@ mod tests {
             br#"{"error":"the window did not answer"}"#,
             b"wrapper warning: unknown command \"overlay.close\""
         ));
+        // App-home paths containing diagnostic words must not match connection errors.
+        assert!(!is_unsupported_overlay_close_error(
+            b"",
+            b"no Herdr window at /tmp/unknown command overlay.close archive/herdr-app.sock: Connection refused"
+        ));
+        // Extra suffix tokens or unknown arguments other than `id` must be rejected.
+        assert!(!is_unsupported_overlay_close_error(
+            b"",
+            b"error: unknown command overlay.close archive"
+        ));
+        assert!(!is_unsupported_overlay_close_error(
+            br#"{"error":"overlay.close: unknown argument(s): bogus; valid arguments: id"}"#,
+            b""
+        ));
+        assert!(!is_unsupported_overlay_close_error(
+            br#"{"error":"overlay.close: unknown argument(s): id, extra; valid arguments: none"}"#,
+            b""
+        ));
         // Separated substrings across lines must not match as an unsupported-command diagnostic.
         assert!(!is_unsupported_overlay_close_error(
             b"",
@@ -2417,5 +2491,112 @@ mod tests {
             b"",
             b"the window hung up"
         ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn await_pre_close_retains_ambiguous_close_and_recovers_only_after_settlement() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = std::env::temp_dir().join(format!("hv-preclose-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let state_dir = root.join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let release = root.join("release");
+        let calls = root.join("calls.log");
+        let app_bin = root.join("fake-herdr-app");
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+printf 'call\n' >> '{calls}'
+if [ ! -f '{release}' ]; then
+  i=0
+  while [ ! -f '{release}' ] && [ "$i" -lt 200 ]; do
+    sleep 0.02
+    i=$((i + 1))
+  done
+fi
+exit 0
+"#,
+            calls = calls.display(),
+            release = release.display(),
+        );
+        fs::write(&app_bin, script).unwrap();
+        fs::set_permissions(&app_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut pending: Option<InFlightOverlayClose> = None;
+
+        // 1. Local 120ms close timeout must fail WITHOUT killing the child or clearing `pending`.
+        let shut1 = std::future::pending::<()>();
+        tokio::pin!(shut1);
+        let out1 = await_pre_close_before_handoff(
+            &app_bin,
+            &state_dir,
+            &mut pending,
+            shut1.as_mut(),
+            None,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            Duration::from_millis(350),
+        )
+        .await;
+        match out1 {
+            PreCloseOutcome::Failed(err) => assert!(
+                err.to_string().contains("timed out closing"),
+                "unexpected failure before timeout: {err}"
+            ),
+            PreCloseOutcome::Ready => panic!("expected Failed(timeout), got Ready"),
+            PreCloseOutcome::Expired => panic!("expected Failed(timeout), got Expired"),
+            PreCloseOutcome::Aborted(_) => panic!("expected Failed(timeout), got Aborted"),
+        }
+        assert!(
+            pending.is_some(),
+            "pending_close must stay owned after timeout"
+        );
+
+        // 2. Successor while child is STILL hung also fails and still keeps `pending` owned.
+        let shut2 = std::future::pending::<()>();
+        tokio::pin!(shut2);
+        let out2 = await_pre_close_before_handoff(
+            &app_bin,
+            &state_dir,
+            &mut pending,
+            shut2.as_mut(),
+            None,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            Duration::from_millis(250),
+        )
+        .await;
+        match out2 {
+            PreCloseOutcome::Failed(err) => assert!(
+                err.to_string().contains("timed out closing"),
+                "unexpected successor failure: {err}"
+            ),
+            PreCloseOutcome::Ready => panic!("expected Failed(timeout), got Ready"),
+            PreCloseOutcome::Expired => panic!("expected Failed(timeout), got Expired"),
+            PreCloseOutcome::Aborted(_) => panic!("expected Failed(timeout), got Aborted"),
+        }
+        assert!(pending.is_some());
+        assert_eq!(fs::read_to_string(&calls).unwrap().lines().count(), 1);
+
+        // 3. Once the hung child settles cleanly, the next request runs a fresh close and succeeds.
+        fs::write(&release, "1").unwrap();
+        let shut3 = std::future::pending::<()>();
+        tokio::pin!(shut3);
+        let out3 = await_pre_close_before_handoff(
+            &app_bin,
+            &state_dir,
+            &mut pending,
+            shut3.as_mut(),
+            None,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(matches!(out3, PreCloseOutcome::Ready));
+        assert!(pending.is_none());
+        assert_eq!(fs::read_to_string(&calls).unwrap().lines().count(), 2);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

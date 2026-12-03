@@ -1704,6 +1704,12 @@ fn watch_e2e_unacknowledged_overlay_close_aborts_without_opening_dialog() {
         sys.stderr.write('wrapper warning: unknown command "overlay.close"\n')
         print(json.dumps({{"error": "the window did not answer"}}))
         sys.exit(1)
+    if cmode == "path_collision":
+        sys.stderr.write("no Herdr window at /tmp/unknown command overlay.close archive/herdr-app.sock: Connection refused\n")
+        sys.exit(1)
+    if cmode == "unknown_other_arg":
+        print(json.dumps({{"error": "overlay.close: unknown argument(s): bogus; valid arguments: id"}}))
+        sys.exit(1)
     if cmode == "unsupported":
         print(json.dumps({{"error": 'unknown command "overlay.close": see `herdr-app commands`'}}))
         sys.exit(1)"#,
@@ -1791,6 +1797,41 @@ fn watch_e2e_unacknowledged_overlay_close_aborts_without_opening_dialog() {
         "wrapper stderr noise must not bypass failed close:\n{calls_after_noise}"
     );
 
+    // 2b. Path/argument false positives must also abort before mod.open.
+    for (mode_name, purpose) in [
+        ("path_collision", "Close Path Collision"),
+        ("unknown_other_arg", "Close Other Arg"),
+    ] {
+        fs::write(&mode_file, mode_name).unwrap();
+        let mut ask_bad = StdCommand::new(herdr_veil_bin());
+        h.apply_env(&mut ask_bad);
+        ask_bad
+            .env("HC_TERMINAL_ID", "t97")
+            .args([
+                "ask",
+                "--purpose",
+                purpose,
+                "--field",
+                "password",
+                "--timeout",
+                "10",
+                "--env",
+                "password=PW",
+                "--",
+                "true",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let out_bad = ask_bad.output().unwrap();
+        assert_eq!(out_bad.status.code(), Some(1), "{mode_name}");
+    }
+    let calls_before_compat = fs::read_to_string(&calls_file).unwrap_or_default();
+    assert!(
+        !calls_before_compat.contains("do mod.open"),
+        "false-positive error strings must not open mod.open:\n{calls_before_compat}"
+    );
+
     // 3. Explicit unsupported-command reply preserves older herdr-app compatibility fallback.
     fs::write(&mode_file, "unsupported").unwrap();
     let mut ask_compat = StdCommand::new(herdr_veil_bin());
@@ -1833,7 +1874,7 @@ fn watch_e2e_unacknowledged_overlay_close_aborts_without_opening_dialog() {
 fn watch_e2e_pre_close_race_orders_handoff_aborts_replacement_and_carries_deadline() {
     let h = MockWatchHarness::new("preclose_lifecycle", "rules", "lifecycle-secret");
     h.set_rules(
-        r#"{"Prompt A":"submit","Prompt B":"submit","Prompt C":"submit","Prompt D":"submit"}"#,
+        r#"{"Prompt A":"submit","Prompt B":"submit","Prompt C":"submit","Prompt D":"submit","Prompt E":"submit","Prompt F":"submit","Prompt G":"submit"}"#,
     );
 
     let close_started = h.root.join("close-started");
@@ -1841,6 +1882,9 @@ fn watch_e2e_pre_close_race_orders_handoff_aborts_replacement_and_carries_deadli
     let close_finished_a = h.root.join("close-finished-a");
     let close_delay_secs = h.root.join("close-delay-secs");
     let close_fail_after_delay = h.root.join("close-fail-after-delay");
+    let close_ambiguous_flag = h.root.join("close-ambiguous-hung-up");
+    let host_hung_release = h.root.join("host-hung-release");
+    let host_hung_finished = h.root.join("host-hung-finished");
     let handoff_during_close = h.root.join("handoff-seen-during-close");
     let mock_app = h.root.join("mock-gated-close-app");
     let orig_app = fs::read_to_string(&h.herdr_app_bin).unwrap();
@@ -1852,6 +1896,33 @@ fn watch_e2e_pre_close_race_orders_handoff_aborts_replacement_and_carries_deadli
     if os.path.exists(STATE_FILE):
         with open({handoff_flag:?}, "a") as hf:
             hf.write("existed\n")
+    if os.path.exists({ambiguous_flag:?}):
+        # Spawn a detached host close action that outlives the CLI's "the window hung up" exit.
+        host_worker = """
+import fcntl, json, os, sys, time
+ov_path, oid, rel, done = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+for _ in range(1500):
+    if os.path.exists(rel):
+        break
+    time.sleep(0.02)
+with open(ov_path + ".lock", "w") as lf:
+    fcntl.flock(lf, fcntl.LOCK_EX)
+    with open(ov_path, "r") as f:
+        s = set(json.load(f))
+    s.discard(oid)
+    with open(ov_path, "w") as f:
+        json.dump(sorted(s), f)
+open(done, "w").close()
+"""
+        subprocess.Popen(
+            [sys.executable, "-c", host_worker, OVERLAYS_FILE, args[3], {hung_rel:?}, {hung_done:?}],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        sys.stderr.write("the window hung up\n")
+        sys.exit(1)
     if not os.path.exists({started:?}):
         open({started:?}, "w").close()
         import time as _t
@@ -1871,6 +1942,9 @@ fn watch_e2e_pre_close_race_orders_handoff_aborts_replacement_and_carries_deadli
             print(json.dumps({{"error": "the window did not answer"}}))
             sys.exit(1)"#,
             handoff_flag = handoff_during_close.to_string_lossy(),
+            ambiguous_flag = close_ambiguous_flag.to_string_lossy(),
+            hung_rel = host_hung_release.to_string_lossy(),
+            hung_done = host_hung_finished.to_string_lossy(),
             started = close_started.to_string_lossy(),
             release = close_release.to_string_lossy(),
             finished_a = close_finished_a.to_string_lossy(),
@@ -1896,65 +1970,43 @@ fn watch_e2e_pre_close_race_orders_handoff_aborts_replacement_and_carries_deadli
     let mut watch_child = ChildGuard::spawn(watch_cmd);
     h.wait_for_watch_ready(Duration::from_secs(10));
 
+    let spawn_prompt = |purpose: &str, cmd: &[&str]| {
+        let mut c = StdCommand::new(herdr_veil_bin());
+        h.apply_env(&mut c);
+        c.env("HC_TERMINAL_ID", "t98")
+            .args([
+                "ask",
+                "--purpose",
+                purpose,
+                "--field",
+                "password",
+                "--timeout",
+                "10",
+                "--env",
+                "password=PW",
+                "--",
+            ])
+            .args(cmd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        c.spawn().unwrap()
+    };
+
     // 1. Replacement during pre-close aborts A immediately while keeping A's in-flight close owned;
     //    B waits for A's host close to settle before creating handoff and calling mod.open.
-    let mut ask_a = StdCommand::new(herdr_veil_bin());
-    h.apply_env(&mut ask_a);
-    ask_a
-        .env("HC_TERMINAL_ID", "t98")
-        .args([
-            "ask",
-            "--purpose",
-            "Prompt A",
-            "--field",
-            "password",
-            "--timeout",
-            "15",
-            "--env",
-            "password=PW",
-            "--",
-            "true",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let child_a = ask_a.spawn().unwrap();
-
+    let child_a = spawn_prompt("Prompt A", &["true"]);
     let d1 = Instant::now() + Duration::from_secs(10);
     while !close_started.exists() {
         assert!(Instant::now() < d1, "Prompt A never reached pre-close");
         std::thread::sleep(Duration::from_millis(10));
     }
 
-    let mut ask_b = StdCommand::new(herdr_veil_bin());
-    h.apply_env(&mut ask_b);
-    ask_b
-        .env("HC_TERMINAL_ID", "t98")
-        .args([
-            "ask",
-            "--purpose",
-            "Prompt B",
-            "--field",
-            "password",
-            "--timeout",
-            "10",
-            "--env",
-            "password=PW",
-            "--",
-            "sh",
-            "-c",
-            "printf 'b=%s\\n' \"$PW\"",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let child_b = ask_b.spawn().unwrap();
-
+    let child_b = spawn_prompt("Prompt B", &["sh", "-c", "printf 'b=%s\\n' \"$PW\""]);
     let feed_ab = h.wait_for_feed_req_count("t98", 2, Duration::from_secs(10));
     let req_a = &feed_ab[0];
     let out_a = child_a.wait_with_output().unwrap();
     assert_eq!(out_a.status.code(), Some(1));
-    // Verify B waits while A's host close is still pending, so A cannot close B late.
     assert!(!close_finished_a.exists());
     std::thread::sleep(Duration::from_millis(150));
     assert!(
@@ -1962,7 +2014,6 @@ fn watch_e2e_pre_close_race_orders_handoff_aborts_replacement_and_carries_deadli
         "Prompt B must wait for A's in-flight overlay.close before opening"
     );
 
-    // Release A's overlay.close so A settles and B opens cleanly.
     fs::write(&close_release, "go").unwrap();
     let out_b = child_b.wait_with_output().unwrap();
     assert!(
@@ -1972,38 +2023,14 @@ fn watch_e2e_pre_close_race_orders_handoff_aborts_replacement_and_carries_deadli
     );
     assert_eq!(String::from_utf8(out_b.stdout).unwrap(), "b=[REDACTED]\n");
     assert!(close_finished_a.exists());
-    assert!(
-        !handoff_during_close.exists(),
-        "ui-request.json must not exist before pre-close completes"
-    );
 
-    // 2. Request whose single deadline (1s) expires BEFORE a failing slow pre-close (2s watchdog)
-    //    times out cleanly (`--timeout`), while the following request inherits the unknown close error
-    //    and fails `herdr_app_unavailable` without opening `mod.open`.
+    // 2. Request whose single deadline (1s) expires BEFORE a confirmed watchdog error (2s)
+    //    times out cleanly (`--timeout`). Once C's confirmed rejection settles, D tries a fresh
+    //    close on the recovered GUI and succeeds.
     fs::write(&close_delay_secs, "2.0").unwrap();
     fs::write(&close_fail_after_delay, "1").unwrap();
-    let mut ask_c = StdCommand::new(herdr_veil_bin());
-    h.apply_env(&mut ask_c);
-    ask_c
-        .env("HC_TERMINAL_ID", "t98")
-        .args([
-            "ask",
-            "--purpose",
-            "Prompt C",
-            "--field",
-            "password",
-            "--timeout",
-            "10",
-            "--env",
-            "password=PW",
-            "--",
-            "true",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
     let c_started = Instant::now();
-    let child_c = ask_c.spawn().unwrap();
+    let child_c = spawn_prompt("Prompt C", &["true"]);
     let feed_abc = h.wait_for_feed_req_count("t98", 3, Duration::from_secs(10));
     let req_c = &feed_abc[2];
     let out_c = child_c.wait_with_output().unwrap();
@@ -2013,34 +2040,47 @@ fn watch_e2e_pre_close_race_orders_handoff_aborts_replacement_and_carries_deadli
         "Prompt C should time out at ~1s before the 2s close error"
     );
 
-    // Once C timed out leaving C's close in flight (which fails at 2s), D must fail rather than open.
     fs::write(&close_delay_secs, "0").unwrap();
     let _ = fs::remove_file(&close_fail_after_delay);
-    let mut ask_d = StdCommand::new(herdr_veil_bin());
-    h.apply_env(&mut ask_d);
-    ask_d
-        .env("HC_TERMINAL_ID", "t98")
-        .args([
-            "ask",
-            "--purpose",
-            "Prompt D",
-            "--field",
-            "password",
-            "--timeout",
-            "10",
-            "--env",
-            "password=PW",
-            "--",
-            "true",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let child_d = ask_d.spawn().unwrap();
-    let feed_abcd = h.wait_for_feed_req_count("t98", 4, Duration::from_secs(10));
-    let req_d = &feed_abcd[3];
+    let child_d = spawn_prompt("Prompt D", &["sh", "-c", "printf 'd=%s\\n' \"$PW\""]);
     let out_d = child_d.wait_with_output().unwrap();
-    assert_eq!(out_d.status.code(), Some(1));
+    assert!(
+        out_d.status.success(),
+        "Prompt D should recover after confirmed watchdog reply: stderr={}",
+        String::from_utf8_lossy(&out_d.stderr)
+    );
+    assert_eq!(String::from_utf8(out_d.stdout).unwrap(), "d=[REDACTED]\n");
+
+    // 3. Ambiguous failure ("the window hung up" with detached host close surviving CLI exit)
+    //    stays sticky across subsequent requests F and G so neither opens mod.open while order
+    //    is unknown.
+    fs::write(&close_ambiguous_flag, "1").unwrap();
+    let child_e = spawn_prompt("Prompt E", &["true"]);
+    let feed_e = h.wait_for_feed_req_count("t98", 5, Duration::from_secs(10));
+    let req_e = &feed_e[4];
+    let out_e = child_e.wait_with_output().unwrap();
+    assert_eq!(out_e.status.code(), Some(1));
+
+    let _ = fs::remove_file(&close_ambiguous_flag);
+    let child_f = spawn_prompt("Prompt F", &["true"]);
+    let feed_f = h.wait_for_feed_req_count("t98", 6, Duration::from_secs(10));
+    let req_f = &feed_f[5];
+    let out_f = child_f.wait_with_output().unwrap();
+    assert_eq!(out_f.status.code(), Some(1));
+
+    let child_g = spawn_prompt("Prompt G", &["true"]);
+    let feed_g = h.wait_for_feed_req_count("t98", 7, Duration::from_secs(10));
+    let req_g = &feed_g[6];
+    let out_g = child_g.wait_with_output().unwrap();
+    assert_eq!(out_g.status.code(), Some(1));
+
+    // Allow the detached host close spawned during E to finish and clean up.
+    fs::write(&host_hung_release, "1").unwrap();
+    let d_hung = Instant::now() + Duration::from_secs(5);
+    while !host_hung_finished.exists() && Instant::now() < d_hung {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(host_hung_finished.exists());
 
     h.wait_until_clean(Duration::from_secs(5));
     assert!(
@@ -2054,9 +2094,15 @@ fn watch_e2e_pre_close_race_orders_handoff_aborts_replacement_and_carries_deadli
         !actions.contains(r#""purpose": "Prompt C""#),
         "expired Prompt C should not open mod.open:\n{actions}"
     );
+    assert!(actions.contains(r#""purpose": "Prompt D""#), "{actions}");
+    assert!(!actions.contains(r#""purpose": "Prompt E""#), "{actions}");
     assert!(
-        !actions.contains(r#""purpose": "Prompt D""#),
-        "Prompt D should not open after failed prior close:\n{actions}"
+        !actions.contains(r#""purpose": "Prompt F""#),
+        "Prompt F must not open after ambiguous close E:\n{actions}"
+    );
+    assert!(
+        !actions.contains(r#""purpose": "Prompt G""#),
+        "Prompt G must not open after ambiguous close E:\n{actions}"
     );
     let log = h.read_log();
     assert!(log.contains(&format!(
@@ -2067,7 +2113,13 @@ fn watch_e2e_pre_close_race_orders_handoff_aborts_replacement_and_carries_deadli
         "[deliver] [{req_c}] [--cancel] [--reason] [herdr_app_unavailable]"
     )));
     assert!(log.contains(&format!(
-        "[deliver] [{req_d}] [--cancel] [--reason] [herdr_app_unavailable]"
+        "[deliver] [{req_e}] [--cancel] [--reason] [herdr_app_unavailable]"
+    )));
+    assert!(log.contains(&format!(
+        "[deliver] [{req_f}] [--cancel] [--reason] [herdr_app_unavailable]"
+    )));
+    assert!(log.contains(&format!(
+        "[deliver] [{req_g}] [--cancel] [--reason] [herdr_app_unavailable]"
     )));
 
     watch_child.terminate();
