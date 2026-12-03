@@ -510,18 +510,39 @@ def main(argv: list[str] | None = None) -> int:
                 with tempfile.TemporaryDirectory(prefix="herdr-veil-stage-") as stage_tmp:
                     staged_mod = Path(stage_tmp) / "herdr-veil"
                     staged_mod.mkdir(parents=True, exist_ok=True)
+                    if mod_dest.is_dir():
+                        for existing_entry in sorted(mod_dest.iterdir()):
+                            if existing_entry.name in {"main.js", "mod.json", "icons"}:
+                                continue
+                            if not existing_entry.exists():
+                                continue
+                            staged_entry = staged_mod / existing_entry.name
+                            if existing_entry.is_dir():
+                                shutil.copytree(existing_entry, staged_entry)
+                            elif existing_entry.is_file():
+                                shutil.copy2(existing_entry, staged_entry)
                     for fname in ("main.js", "mod.json"):
                         shutil.copy2(mod_src / fname, staged_mod / fname)
-                    skins_dst_existing = mod_dest / "custom_skins.js"
                     skins_src_bundle = mod_src / "custom_skins.js"
-                    if skins_dst_existing.is_file():
-                        shutil.copy2(skins_dst_existing, staged_mod / "custom_skins.js")
-                    elif skins_src_bundle.is_file():
+                    if not (staged_mod / "custom_skins.js").exists() and skins_src_bundle.is_file():
                         shutil.copy2(skins_src_bundle, staged_mod / "custom_skins.js")
-                    if staged_icon_files or staged_icons_license is not None:
+
+                    custom_icons: list[Path] = []
+                    if icons_dst.is_dir():
+                        for existing_icon in sorted(icons_dst.iterdir()):
+                            if not existing_icon.exists() or not existing_icon.is_file():
+                                continue
+                            if (
+                                existing_icon in prev_owned_icons
+                                or existing_icon.resolve() in prev_owned_icon_keys
+                            ):
+                                continue
+                            custom_icons.append(existing_icon)
+                    if custom_icons or staged_icon_files or staged_icons_license is not None:
                         staged_icons_dir = staged_mod / "icons"
                         staged_icons_dir.mkdir(parents=True, exist_ok=True)
                         for src_item in [
+                            *custom_icons,
                             *staged_icon_files,
                             *([staged_icons_license] if staged_icons_license is not None else []),
                         ]:
@@ -593,7 +614,7 @@ def main(argv: list[str] | None = None) -> int:
                     if stale_icon.is_file() or stale_icon.is_symlink():
                         stale_icon.unlink()
 
-        service_installed = False
+        service_installed = bool(prev_manifest.get("service_installed")) if prev_manifest else False
         preserved_mod_dir: str | None = None
         if not install_ui and prev_manifest:
             prev_files = [
@@ -604,7 +625,6 @@ def main(argv: list[str] | None = None) -> int:
             if prev_files or prev_manifest.get("mod_dir"):
                 preserved_mod_dir = prev_manifest.get("mod_dir")
                 mod_files_installed = prev_files
-                service_installed = bool(prev_manifest.get("service_installed"))
 
         manifest = {
             "version": 1,

@@ -112,6 +112,10 @@ class MockInputState {
     this.focused = true;
     this.handlers.focus?.({}, makeCx());
   }
+  blur() {
+    this.focused = false;
+    this.handlers.blur?.({}, makeCx());
+  }
   on(evt: string, fn: (ev: unknown, cx: AsyncContext) => void) {
     this.handlers[evt] = fn;
   }
@@ -980,13 +984,55 @@ describe("herdr-veil dialog mod", () => {
       await new Promise((r) => setTimeout(r, 15));
       expect(dlgLate.inputs[0]).toBe(initialInput0);
       expect(dlgLate.inputs[0]?.value()).toBe("typed-secret");
+      // submit() focused empty inputs[1], so replacement waits until inputs[1] blurs to protect active IME.
       expect((dlgLate.inputs[1] as unknown as MockInputState).opts.placeholder).toBe(
-        I18N_MESSAGES.ko.placeholderMasked,
+        I18N_MESSAGES.en.placeholderMasked,
       );
       const koLateText = collectText(dlgLate.render(makeCx())).join(" | ");
       expect(koLateText).toContain(I18N_MESSAGES.ko.submit);
       expect(koLateText).toContain(I18N_MESSAGES.ko.requiredError);
+
+      (dlgLate.inputs[1] as unknown as MockInputState).blur();
+      expect((dlgLate.inputs[1] as unknown as MockInputState).opts.placeholder).toBe(
+        I18N_MESSAGES.ko.placeholderMasked,
+      );
+
+      // Clearing previously populated unfocused inputs[0] updates its pending placeholder to Korean immediately.
+      (dlgLate.inputs[0] as unknown as MockInputState).set_value("");
+      expect((dlgLate.inputs[0] as unknown as MockInputState).opts.placeholder).toBe(
+        I18N_MESSAGES.ko.placeholderMasked,
+      );
       dlgLate.close(makeCx());
+      env.hostSettingsGate = null;
+      env.hostSettingsRaw = null;
+      resetCachedHostLocale();
+
+      // Focused empty input (e.g., active IME composition before Change) is NOT replaced until blurred.
+      let resolveImeGate!: () => void;
+      env.hostSettingsGate = new Promise((r) => {
+        resolveImeGate = r;
+      });
+      env.hostSettingsRaw = JSON.stringify({ language: "ko" });
+      const dlgIme = new HerdrVeilDialog();
+      dlgIme.init(undefined, makeCx());
+      await new Promise((r) => setTimeout(r, 15));
+      expect(dlgIme.state).toBe("form");
+      const initialIme0 = dlgIme.inputs[0];
+      (initialIme0 as unknown as MockInputState).focus();
+      resolveImeGate();
+      await new Promise((r) => setTimeout(r, 15));
+      expect(dlgIme.inputs[0]).toBe(initialIme0);
+      expect((dlgIme.inputs[0] as unknown as MockInputState).opts.placeholder).toBe(
+        I18N_MESSAGES.en.placeholderMasked,
+      );
+      expect((dlgIme.inputs[1] as unknown as MockInputState).opts.placeholder).toBe(
+        I18N_MESSAGES.ko.placeholderMasked,
+      );
+      (dlgIme.inputs[0] as unknown as MockInputState).blur();
+      expect((dlgIme.inputs[0] as unknown as MockInputState).opts.placeholder).toBe(
+        I18N_MESSAGES.ko.placeholderMasked,
+      );
+      dlgIme.close(makeCx());
       env.hostSettingsGate = null;
       env.hostSettingsRaw = null;
       resetCachedHostLocale();

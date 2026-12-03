@@ -741,6 +741,8 @@ class HerdrVeilDialog extends View {
   inputs = [];
   revealed = [];
   hasValues = [];
+  inputLocales = [];
+  inputFocused = [];
   focusedIdx = 0;
   remainingSecs = null;
   errorKey = null;
@@ -748,7 +750,6 @@ class HerdrVeilDialog extends View {
   _closed = false;
   _timerGen = 0;
   _activeTimers = [];
-  _loadedLocale = "en";
   handle = null;
   get error() {
     return this.errorKey ? t(detectLocale(), this.errorKey) : "";
@@ -759,6 +760,8 @@ class HerdrVeilDialog extends View {
     this.inputs = [];
     this.revealed = [];
     this.hasValues = [];
+    this.inputLocales = [];
+    this.inputFocused = [];
     this.focusedIdx = 0;
     this.remainingSecs = null;
     this.errorKey = null;
@@ -806,8 +809,10 @@ class HerdrVeilDialog extends View {
       c.notify();
       setBadge("1");
       this.scheduleAfter(c, 80, () => {
-        if (!this._closed)
-          this.inputs[0]?.focus();
+        if (!this._closed && this.inputs[0]) {
+          this.inputFocused[0] = true;
+          this.inputs[0].focus();
+        }
       });
       if (req.deadline_ms) {
         this.scheduleCountdownTick(c);
@@ -859,14 +864,34 @@ class HerdrVeilDialog extends View {
     const state = InputState.new({ placeholder });
     state.set_masked(this.revealed[idx] !== undefined ? !this.revealed[idx] : field.masked !== false);
     state.on("focus", (_ev, c) => {
-      if (this.focusedIdx !== idx) {
+      if (this.inputs[idx] !== state)
+        return;
+      const prevFocused = this.focusedIdx;
+      let changed = !this.inputFocused[idx];
+      this.inputFocused[idx] = true;
+      if (prevFocused !== idx) {
         this.focusedIdx = idx;
+        if (prevFocused >= 0 && prevFocused < this.inputs.length) {
+          this.inputFocused[prevFocused] = false;
+          this.syncInputLocaleIfSafe(prevFocused);
+        }
+        changed = true;
+      }
+      if (changed)
+        c.notify();
+    });
+    state.on("blur", (_ev, c) => {
+      if (this.inputs[idx] !== state)
+        return;
+      this.inputFocused[idx] = false;
+      if (this.syncInputLocaleIfSafe(idx)) {
         c.notify();
       }
     });
     state.on("submit", (_ev, c) => {
-      if (this.state !== "form" || this.finished || this._closed)
+      if (this.inputs[idx] !== state || this.state !== "form" || this.finished || this._closed) {
         return;
+      }
       if (idx + 1 < this.inputs.length) {
         this.focusField(idx + 1, c);
       } else {
@@ -874,50 +899,65 @@ class HerdrVeilDialog extends View {
       }
     });
     state.on("change", (_ev, c) => {
+      if (this.inputs[idx] !== state)
+        return;
       const nowNonEmpty = Boolean(state.value());
       const emptyChanged = Boolean(this.hasValues[idx]) !== nowNonEmpty;
       const hadErr = Boolean(this.errorKey);
+      let replaced = false;
       if (emptyChanged || hadErr) {
         this.hasValues[idx] = nowNonEmpty;
         this.errorKey = null;
+      }
+      if (!nowNonEmpty && !this.inputFocused[idx]) {
+        replaced = this.syncInputLocaleIfSafe(idx);
+      }
+      if (emptyChanged || hadErr || replaced) {
         c.notify();
       }
     });
     return state;
   }
+  syncInputLocaleIfSafe(idx, targetLocale = detectLocale()) {
+    if (this._closed || this.state !== "form" || !this.req)
+      return false;
+    if (this.inputLocales[idx] === targetLocale)
+      return false;
+    if (this.inputFocused[idx] || this.hasValues[idx])
+      return false;
+    const field = this.req.fields[idx];
+    const prev = this.inputs[idx];
+    if (!field || !prev)
+      return false;
+    if (prev.value()) {
+      this.hasValues[idx] = true;
+      return false;
+    }
+    const fresh = this.createInputState(field, idx, targetLocale);
+    this.inputs[idx] = fresh;
+    this.inputLocales[idx] = targetLocale;
+    this.inputFocused[idx] = false;
+    try {
+      prev.release();
+    } catch {}
+    return true;
+  }
   refreshUntouchedLocale(cx) {
     if (this._closed)
       return;
     const effLocale = detectLocale();
-    if (effLocale === this._loadedLocale)
-      return;
-    this._loadedLocale = effLocale;
-    if (this.state === "form" && this.req) {
-      for (let i = 0;i < this.inputs.length; i++) {
-        if (this.hasValues[i])
-          continue;
-        const field = this.req.fields[i];
-        const prev = this.inputs[i];
-        if (!field || !prev)
-          continue;
-        const fresh = this.createInputState(field, i, effLocale);
-        if (this.focusedIdx === i) {
-          fresh.focus();
-        }
-        try {
-          prev.release();
-        } catch {}
-        this.inputs[i] = fresh;
-      }
+    for (let i = 0;i < this.inputs.length; i++) {
+      this.syncInputLocaleIfSafe(i, effLocale);
     }
     cx?.notify();
   }
   loadRequest(req, locale = detectLocale()) {
     this.req = req;
     this.focusedIdx = 0;
-    this._loadedLocale = locale;
     this.revealed = req.fields.map((field) => field.masked === false);
     this.hasValues = req.fields.map(() => false);
+    this.inputLocales = req.fields.map(() => locale);
+    this.inputFocused = req.fields.map(() => false);
     this.inputs = req.fields.map((field, idx) => this.createInputState(field, idx, locale));
     this.state = "form";
   }
@@ -925,7 +965,13 @@ class HerdrVeilDialog extends View {
     if (this.inputs.length === 0)
       return;
     const bounded = (idx % this.inputs.length + this.inputs.length) % this.inputs.length;
+    const prevFocused = this.focusedIdx;
+    if (prevFocused !== bounded && prevFocused >= 0 && prevFocused < this.inputs.length) {
+      this.inputFocused[prevFocused] = false;
+      this.syncInputLocaleIfSafe(prevFocused);
+    }
     this.focusedIdx = bounded;
+    this.inputFocused[bounded] = true;
     this.inputs[bounded]?.focus();
     cx?.notify();
   }
@@ -939,10 +985,14 @@ class HerdrVeilDialog extends View {
   }
   clearInputs() {
     this.hasValues = this.inputs.map(() => false);
-    for (const s of this.inputs) {
+    for (let i = 0;i < this.inputs.length; i++) {
+      const s = this.inputs[i];
+      if (!s)
+        continue;
       try {
         s.set_value("");
       } catch {}
+      this.syncInputLocaleIfSafe(i);
     }
   }
   postCancelBeacon(reason) {

@@ -848,6 +848,8 @@ class InstallerTests(unittest.TestCase):
         up_mod.mkdir(parents=True, exist_ok=True)
         (up_bin / BIN_NAME).write_text("old-v011-bin", encoding="utf-8")
         (up_mod / "main.js").write_text("// v0.1.1", encoding="utf-8")
+        (up_mod / "custom_skins.js").write_text("import './skin-helper.js';\nexport const customSkins = {};\n", encoding="utf-8")
+        (up_mod / "skin-helper.js").write_text("export const helper = true;\n", encoding="utf-8")
 
         stub_dir = self.root / "up-stub-bin"
         stub_dir.mkdir()
@@ -879,7 +881,12 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual((up_mod / "main.js").read_text(encoding="utf-8"), "// v0.1.1")
         self.assertFalse((up_mod / "icons").exists())
 
-        herdr_stub.write_text("@echo off\r\nexit /b 0\r\n" if IS_WINDOWS else "#!/bin/sh\nexit 0\n", encoding="utf-8")
+        herdr_stub.write_text(
+            "@echo off\r\nif not exist \"%~2\\skin-helper.js\" exit /b 2\r\nif not exist \"%~2\\custom_skins.js\" exit /b 3\r\nexit /b 0\r\n"
+            if IS_WINDOWS
+            else "#!/bin/sh\n[ -f \"$2/skin-helper.js\" ] && [ -f \"$2/custom_skins.js\" ]\n",
+            encoding="utf-8",
+        )
         ok_res = subprocess.run(
             [
                 sys.executable,
@@ -899,6 +906,7 @@ class InstallerTests(unittest.TestCase):
         )
         self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
         self.assertTrue((up_mod / "icons" / "x.svg").is_file())
+        self.assertTrue((up_mod / "skin-helper.js").is_file())
         self.assertNotEqual((up_mod / "main.js").read_text(encoding="utf-8"), "// v0.1.1")
 
     @unittest.skipIf(IS_WINDOWS, "POSIX shell stub used for service subcommand test")
@@ -935,7 +943,10 @@ class InstallerTests(unittest.TestCase):
         self.assertTrue(manifest_path.is_file())
         manifest_before = json.loads(manifest_path.read_text(encoding="utf-8"))
         self.assertFalse(manifest_before["service_installed"])
-        self.assertIn(str(t_app / "mods" / "herdr-veil" / "icons" / "x.svg"), manifest_before["mod_files"])
+        self.assertIn(
+            str(t_app.resolve() / "mods" / "herdr-veil" / "icons" / "x.svg"),
+            manifest_before["mod_files"],
+        )
 
         svc_ok_flag.write_text("ok", encoding="utf-8")
         retry_res = subprocess.run(
@@ -958,6 +969,29 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(retry_res.returncode, 0, retry_res.stderr)
         manifest_after = json.loads(manifest_path.read_text(encoding="utf-8"))
         self.assertTrue(manifest_after["service_installed"])
+
+        # Re-running --start-service when previously installed must preserve service_installed=True if service install fails.
+        svc_ok_flag.unlink()
+        upgrade_fail_res = subprocess.run(
+            [
+                sys.executable,
+                str(INSTALL_PY),
+                "--prebuilt-bin",
+                str(svc_bin),
+                "--bin-dir",
+                str(t_bin),
+                "--app-home",
+                str(t_app),
+                "--start-service",
+                "--yes",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(upgrade_fail_res.returncode, 0)
+        manifest_upgrade_fail = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertTrue(manifest_upgrade_fail["service_installed"])
 
     def test_uninstall_fallback_without_manifest_removes_icons_dir(self) -> None:
         res = subprocess.run(
