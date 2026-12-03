@@ -421,6 +421,7 @@ sys.exit(proc.returncode)
     fn apply_env(&self, cmd: &mut StdCommand) {
         cmd.env("HERDR_VEIL_HC_BIN", &self.hc_bin)
             .env(HERDR_APP_BIN_ENV, &self.herdr_app_bin)
+            .env("HERDR_APP_HOME", self.root.join("herdr-app-home"))
             .env(REMOTE_VEIL_BIN_ENV, herdr_veil_bin())
             .env("HERDR_VEIL_RUNTIME_DIR", &self.runtime_dir)
             .env(STATE_DIR_ENV, &self.state_dir);
@@ -1880,7 +1881,17 @@ fn watch_e2e_pre_close_race_orders_handoff_aborts_replacement_and_carries_deadli
     let app_home = h.root.join("herdr-app-home");
     fs::create_dir_all(&app_home).unwrap();
     let sock_path = app_home.join("herdr-app.sock");
-    let mut host_listener = Some(std::os::unix::net::UnixListener::bind(&sock_path).unwrap());
+    let sock_ready_file = h.root.join("sock-server-ready");
+
+    struct SocketServerGuard(Option<std::process::Child>);
+    impl Drop for SocketServerGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
 
     let close_started = h.root.join("close-started");
     let close_release = h.root.join("close-release");
@@ -2084,9 +2095,99 @@ sys.exit(proc.returncode)
     );
     assert_eq!(String::from_utf8(out_d.stdout).unwrap(), "d=[REDACTED]\n");
 
-    // 3. Ambiguous failure ("the window hung up" with detached host close surviving CLI exit)
-    //    stays sticky across successors F and G while the old host socket stays alive, then H
-    //    recovers once the old host exits and a new host socket replaces it.
+    // 3. Ambiguous failure ("the window hung up" with detached host close outliving hangup)
+    //    via direct control socket captures H1's peer PID, stays sticky across successors F and G
+    //    while H1 stays alive (even after chmod), then H recovers once H1 exits and H2 starts.
+    let spawn_control_server = || {
+        let _ = fs::remove_file(&sock_ready_file);
+        let server_py = r#"
+import fcntl, json, os, socket, subprocess, sys, time
+sock_path, ov_path, amb_flag, rel_path, done_path, ready_path = sys.argv[1:7]
+try:
+    os.unlink(sock_path)
+except FileNotFoundError:
+    pass
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(16)
+srv.settimeout(0.05)
+with open(ready_path, "w") as f:
+    f.write("ready\n")
+while True:
+    try:
+        conn, _ = srv.accept()
+    except TimeoutError:
+        continue
+    with conn:
+        data = b""
+        while b"\n" not in data:
+            chunk = conn.recv(1024)
+            if not chunk:
+                break
+            data += chunk
+        if os.path.exists(amb_flag):
+            host_worker = """
+import fcntl, json, os, sys, time
+ov_p, oid, r_p, d_p = sys.argv[1:5]
+for _ in range(1500):
+    if os.path.exists(r_p):
+        break
+    time.sleep(0.02)
+with open(ov_p + ".lock", "w") as lf:
+    fcntl.flock(lf, fcntl.LOCK_EX)
+    with open(ov_p, "r") as f:
+        s = set(json.load(f))
+    s.discard(oid)
+    with open(ov_p, "w") as f:
+        json.dump(sorted(s), f)
+open(d_p, "w").close()
+"""
+            subprocess.Popen(
+                [sys.executable, "-c", host_worker, ov_path, "mod-herdr-veil", rel_path, done_path],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            # Hang up without writing a JSON reply while server PID stays alive.
+        else:
+            with open(ov_path + ".lock", "w") as lf:
+                fcntl.flock(lf, fcntl.LOCK_EX)
+                with open(ov_path, "r") as f:
+                    s = set(json.load(f))
+                s.discard("mod-herdr-veil")
+                with open(ov_path, "w") as f:
+                    json.dump(sorted(s), f)
+            conn.sendall(b'{"ok":true}\n')
+"#;
+        let child = StdCommand::new("python3")
+            .args([
+                "-c",
+                server_py,
+                &sock_path.to_string_lossy(),
+                &h.overlays_file.to_string_lossy(),
+                &close_ambiguous_flag.to_string_lossy(),
+                &host_hung_release.to_string_lossy(),
+                &host_hung_finished.to_string_lossy(),
+                &sock_ready_file.to_string_lossy(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn control server");
+        let d_srv = Instant::now() + Duration::from_secs(5);
+        while !sock_ready_file.exists() && Instant::now() < d_srv {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            sock_ready_file.exists(),
+            "control server never bound socket"
+        );
+        SocketServerGuard(Some(child))
+    };
+
+    let mut host_server = Some(spawn_control_server());
     fs::write(&close_ambiguous_flag, "1").unwrap();
     let child_e = spawn_prompt("Prompt E", &["true"]);
     let feed_e = h.wait_for_feed_req_count("t98", 5, Duration::from_secs(10));
@@ -2109,16 +2210,15 @@ sys.exit(proc.returncode)
     let out_g = child_g.wait_with_output().unwrap();
     assert_eq!(out_g.status.code(), Some(1));
 
-    // Allow the detached host close spawned during E to finish, stop old host, and restart socket.
+    // Allow the detached host close spawned during E to finish, stop old host H1, and start H2.
     fs::write(&host_hung_release, "1").unwrap();
     let d_hung = Instant::now() + Duration::from_secs(5);
     while !host_hung_finished.exists() && Instant::now() < d_hung {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(host_hung_finished.exists());
-    drop(host_listener.take());
-    let _ = fs::remove_file(&sock_path);
-    host_listener = Some(std::os::unix::net::UnixListener::bind(&sock_path).unwrap());
+    drop(host_server.take());
+    host_server = Some(spawn_control_server());
 
     let child_h = spawn_prompt("Prompt H", &["sh", "-c", "printf 'h=%s\\n' \"$PW\""]);
     let out_h = child_h.wait_with_output().unwrap();
@@ -2130,7 +2230,7 @@ sys.exit(proc.returncode)
     assert_eq!(String::from_utf8(out_h.stdout).unwrap(), "h=[REDACTED]\n");
 
     // 4. Post-dialog timeout cleanup returning an ambiguous close also blocks successor J while the
-    //    current host socket stays alive, then K recovers after the host restarts cleanly.
+    //    current host H2 stays alive, then K recovers after H2 exits and H3 starts.
     let child_i = spawn_prompt("Prompt I", &["true"]);
     h.wait_for_action(r#""purpose": "Prompt I""#, Duration::from_secs(10));
     let _ = fs::remove_file(&host_hung_finished);
@@ -2154,9 +2254,8 @@ sys.exit(proc.returncode)
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(host_hung_finished.exists());
-    drop(host_listener.take());
-    let _ = fs::remove_file(&sock_path);
-    let _restarted_host = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+    drop(host_server.take());
+    let _restarted_host = spawn_control_server();
 
     let child_k = spawn_prompt("Prompt K", &["sh", "-c", "printf 'k=%s\\n' \"$PW\""]);
     let out_k = child_k.wait_with_output().unwrap();

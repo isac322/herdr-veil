@@ -1212,9 +1212,9 @@ fn is_confirmed_overlay_close_rejection(stdout: &[u8], stderr: &[u8]) -> bool {
     is_confirmed_no_window_diagnostic(&detail)
 }
 
-fn resolve_herdr_app_socket_path(app_home_override: Option<&Path>) -> Option<PathBuf> {
+fn resolve_herdr_app_socket_path(app_home_override: Option<&Path>) -> PathBuf {
     if let Some(dir) = app_home_override {
-        return Some(dir.join("herdr-app.sock"));
+        return dir.join("herdr-app.sock");
     }
     let env_dir = |k: &str| {
         std::env::var_os(k)
@@ -1222,17 +1222,16 @@ fn resolve_herdr_app_socket_path(app_home_override: Option<&Path>) -> Option<Pat
             .map(PathBuf::from)
     };
     if let Some(app_home) = env_dir("HERDR_APP_HOME") {
-        return Some(app_home.join("herdr-app.sock"));
+        return app_home.join("herdr-app.sock");
     }
     if let Some(xdg) = env_dir("XDG_CONFIG_HOME") {
-        return Some(xdg.join("herdr-app").join("herdr-app.sock"));
+        return xdg.join("herdr-app").join("herdr-app.sock");
     }
-    let home = env_dir("HOME").or_else(|| env_dir("USERPROFILE"))?;
-    Some(
-        home.join(".config")
-            .join("herdr-app")
-            .join("herdr-app.sock"),
-    )
+    // Matches `herdr-app` `mods::os_home()` (`std::env::home_dir()`).
+    let home = std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+    home.join(".config")
+        .join("herdr-app")
+        .join("herdr-app.sock")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1246,9 +1245,40 @@ struct HostSocketFingerprint {
     modified: Option<SystemTime>,
 }
 
+#[cfg(unix)]
+fn unix_probe_connect_proves_exit(
+    res: Result<io::Result<tokio::net::UnixStream>, tokio::time::error::Elapsed>,
+) -> bool {
+    // On Linux, `EAGAIN` (`WouldBlock`) reports a full accept backlog, so `ConnectionRefused` /
+    // `NotFound` prove no live listener owns the socket. On macOS/BSD, `connect()` returns
+    // `ECONNREFUSED` even when a live listener's accept queue is full, so only `NotFound`
+    // (`ENOENT`) can prove exit without a peer PID.
+    #[cfg(target_os = "linux")]
+    {
+        matches!(
+            res,
+            Ok(Err(err))
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                )
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        matches!(
+            res,
+            Ok(Err(err)) if err.kind() == io::ErrorKind::NotFound
+        )
+    }
+}
+
 impl HostSocketFingerprint {
     fn capture(app_home_override: Option<&Path>) -> Option<Self> {
-        let path = resolve_herdr_app_socket_path(app_home_override)?;
+        Self::capture_at_path(resolve_herdr_app_socket_path(app_home_override))
+    }
+
+    fn capture_at_path(path: PathBuf) -> Option<Self> {
         let meta = fs::metadata(&path).ok()?;
         #[cfg(unix)]
         {
@@ -1295,22 +1325,24 @@ impl HostSocketFingerprint {
         #[cfg(unix)]
         {
             let _ = (herdr_app_bin, state_dir, app_home_override);
-            // Non-blocking cancellable connect bounded to 250ms: ECONNREFUSED/ENOENT proves the
-            // listener closed; Ok or backlog-timeout proves a live listener still owns this socket.
-            matches!(
-                tokio::time::timeout(
-                    Duration::from_millis(250),
-                    tokio::net::UnixStream::connect(&self.path),
-                )
-                .await,
-                Ok(Err(_))
+            let res = tokio::time::timeout(
+                Duration::from_millis(250),
+                tokio::net::UnixStream::connect(&self.path),
             )
+            .await;
+            unix_probe_connect_proves_exit(res)
         }
         #[cfg(not(unix))]
         {
             probe_herdr_app_window_absent(herdr_app_bin, state_dir, app_home_override).await
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HostExitEvidence {
+    PeerProcess(crate::os_priv::PeerProcessIdentity),
+    SocketFingerprint(HostSocketFingerprint),
 }
 
 async fn probe_herdr_app_window_absent(
@@ -1376,17 +1408,202 @@ async fn close_herdr_app_dialog_best_effort(
     Ok(())
 }
 
+const HERDR_APP_CONTROL_READ_TIMEOUT: Duration = Duration::from_secs(35);
+
 #[derive(Clone, Debug)]
 enum AckCloseOutcome {
     Ok,
     ConfirmedFailure(String),
     AmbiguousFailure {
         msg: String,
-        host_fp: Option<HostSocketFingerprint>,
+        host_evidence: Option<HostExitEvidence>,
     },
 }
 
-async fn run_acknowledged_overlay_close(
+fn classify_control_socket_reply(
+    reply_result: Result<String, String>,
+    host_evidence: Option<HostExitEvidence>,
+) -> AckCloseOutcome {
+    let line = match reply_result {
+        Ok(line) => line,
+        Err(detail) => {
+            return AckCloseOutcome::AmbiguousFailure {
+                msg: format!("overlay.close: {detail}"),
+                host_evidence,
+            };
+        }
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+        return AckCloseOutcome::AmbiguousFailure {
+            msg: format!("overlay.close malformed reply: {}", line.trim()),
+            host_evidence,
+        };
+    };
+    let Some(err_val) = val.get("error") else {
+        return AckCloseOutcome::Ok;
+    };
+    let err_str = err_val
+        .as_str()
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| err_val.to_string());
+    if is_unsupported_overlay_close_error(b"", err_str.as_bytes()) {
+        AckCloseOutcome::Ok
+    } else if is_confirmed_overlay_close_rejection(b"", err_str.as_bytes()) {
+        AckCloseOutcome::ConfirmedFailure(format!("herdr-app: {err_str}"))
+    } else {
+        AckCloseOutcome::AmbiguousFailure {
+            msg: format!("overlay.close error: {err_str}"),
+            host_evidence,
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn read_control_socket_line(stream: &mut tokio::net::UnixStream) -> Result<String, String> {
+    let mut buf = Vec::with_capacity(256);
+    let mut chunk = [0u8; 1024];
+    loop {
+        let n = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|err| format!("socket read failed: {err}"))?;
+        if n == 0 {
+            return Err("the window hung up".to_owned());
+        }
+        let slice = &chunk[..n];
+        if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
+            if buf.len() + pos > HERDR_APP_CLOSE_STDIO_LIMIT {
+                return Err("overlay.close reply exceeded size limit".to_owned());
+            }
+            buf.extend_from_slice(&slice[..pos]);
+            return Ok(String::from_utf8_lossy(&buf).into_owned());
+        }
+        if buf.len() + slice.len() > HERDR_APP_CLOSE_STDIO_LIMIT {
+            return Err("overlay.close reply exceeded size limit".to_owned());
+        }
+        buf.extend_from_slice(slice);
+    }
+}
+
+async fn try_direct_overlay_close(sock_path: &Path) -> Option<AckCloseOutcome> {
+    let cmd_line = format!(
+        "{}\n",
+        serde_json::json!({
+            "do": "overlay.close",
+            "args": { "id": HERDR_VEIL_OVERLAY_ID }
+        })
+    );
+    #[cfg(unix)]
+    {
+        let connect_deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+        let mut stream = loop {
+            match tokio::net::UnixStream::connect(sock_path).await {
+                Ok(stream) => break stream,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    if tokio::time::Instant::now() >= connect_deadline {
+                        return Some(AckCloseOutcome::ConfirmedFailure(
+                            "overlay.close connect would block (accept queue full)".into(),
+                        ));
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    return None;
+                }
+                Err(err) => {
+                    return Some(AckCloseOutcome::ConfirmedFailure(format!(
+                        "no Herdr window at {}: {err}",
+                        sock_path.display()
+                    )));
+                }
+            }
+        };
+
+        // Capture peer process identity directly from this connected socket BEFORE sending
+        // `overlay.close`, eliminating races from restarts before connect or exit before cleanup.
+        let peer_pid = stream
+            .peer_cred()
+            .ok()
+            .and_then(|cred| cred.pid())
+            .filter(|&pid| pid > 0);
+        let evidence = match peer_pid {
+            Some(pid) => Some(HostExitEvidence::PeerProcess(
+                crate::os_priv::PeerProcessIdentity::capture_unix_peer(pid),
+            )),
+            None => HostSocketFingerprint::capture_at_path(sock_path.to_path_buf())
+                .map(HostExitEvidence::SocketFingerprint),
+        };
+
+        let exchange = async {
+            stream
+                .write_all(cmd_line.as_bytes())
+                .await
+                .map_err(|err| format!("socket write failed: {err}"))?;
+            stream
+                .flush()
+                .await
+                .map_err(|err| format!("socket flush failed: {err}"))?;
+            read_control_socket_line(&mut stream).await
+        };
+        let reply = match tokio::time::timeout(HERDR_APP_CONTROL_READ_TIMEOUT, exchange).await {
+            Ok(res) => res,
+            Err(_) => Err("the window did not answer".to_owned()),
+        };
+        Some(classify_control_socket_reply(reply, evidence))
+    }
+    #[cfg(windows)]
+    {
+        let sock_owned = sock_path.to_path_buf();
+        let line_bytes = cmd_line.into_bytes();
+        let outcome = tokio::task::spawn_blocking(move || {
+            crate::os_priv::win_af_unix_send_line(
+                &sock_owned,
+                &line_bytes,
+                HERDR_APP_CONTROL_READ_TIMEOUT,
+            )
+        })
+        .await;
+        match outcome {
+            Ok(crate::os_priv::WinControlSocketOutcome::NoWindow) => None,
+            Ok(crate::os_priv::WinControlSocketOutcome::WouldBlock) => {
+                Some(AckCloseOutcome::ConfirmedFailure(
+                    "overlay.close connect would block (accept queue full)".into(),
+                ))
+            }
+            Ok(crate::os_priv::WinControlSocketOutcome::Replied { peer, line }) => {
+                let evidence = peer.map(HostExitEvidence::PeerProcess).or_else(|| {
+                    HostSocketFingerprint::capture_at_path(sock_path.to_path_buf())
+                        .map(HostExitEvidence::SocketFingerprint)
+                });
+                Some(classify_control_socket_reply(Ok(line), evidence))
+            }
+            Ok(crate::os_priv::WinControlSocketOutcome::HungUpOrFailed { peer, detail }) => {
+                let evidence = peer.map(HostExitEvidence::PeerProcess).or_else(|| {
+                    HostSocketFingerprint::capture_at_path(sock_path.to_path_buf())
+                        .map(HostExitEvidence::SocketFingerprint)
+                });
+                Some(classify_control_socket_reply(Err(detail), evidence))
+            }
+            Err(err) => Some(AckCloseOutcome::AmbiguousFailure {
+                msg: format!("overlay.close socket task error: {err}"),
+                host_evidence: HostSocketFingerprint::capture_at_path(sock_path.to_path_buf())
+                    .map(HostExitEvidence::SocketFingerprint),
+            }),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (sock_path, cmd_line);
+        None
+    }
+}
+
+async fn run_acknowledged_overlay_close_via_cli(
     herdr_app_bin: &Path,
     state_dir: &Path,
     app_home_override: Option<&Path>,
@@ -1414,7 +1631,8 @@ async fn run_acknowledged_overlay_close(
         Err(err) => {
             return AckCloseOutcome::AmbiguousFailure {
                 msg: err.to_string(),
-                host_fp: HostSocketFingerprint::capture(app_home_override),
+                host_evidence: HostSocketFingerprint::capture(app_home_override)
+                    .map(HostExitEvidence::SocketFingerprint),
             };
         }
     };
@@ -1426,13 +1644,24 @@ async fn run_acknowledged_overlay_close(
     if is_confirmed_overlay_close_rejection(&stdout, &stderr) {
         AckCloseOutcome::ConfirmedFailure(msg)
     } else {
-        // Capture socket fingerprint AFTER the close client finishes so restarts that occur
-        // between `spawn()` and `connect()` attribute the in-flight close to the newer peer.
         AckCloseOutcome::AmbiguousFailure {
             msg,
-            host_fp: HostSocketFingerprint::capture(app_home_override),
+            host_evidence: HostSocketFingerprint::capture(app_home_override)
+                .map(HostExitEvidence::SocketFingerprint),
         }
     }
+}
+
+async fn run_acknowledged_overlay_close(
+    herdr_app_bin: &Path,
+    state_dir: &Path,
+    app_home_override: Option<&Path>,
+) -> AckCloseOutcome {
+    let sock_path = resolve_herdr_app_socket_path(app_home_override);
+    if let Some(outcome) = try_direct_overlay_close(&sock_path).await {
+        return outcome;
+    }
+    run_acknowledged_overlay_close_via_cli(herdr_app_bin, state_dir, app_home_override).await
 }
 
 struct InFlightOverlayClose {
@@ -1461,7 +1690,7 @@ impl InFlightOverlayClose {
         if self.rx.borrow().is_none() && self.rx.wait_for(|val| val.is_some()).await.is_err() {
             return AckCloseOutcome::AmbiguousFailure {
                 msg: "overlay close task exited without result".into(),
-                host_fp: None,
+                host_evidence: None,
             };
         }
         self.rx
@@ -1469,7 +1698,7 @@ impl InFlightOverlayClose {
             .clone()
             .unwrap_or_else(|| AckCloseOutcome::AmbiguousFailure {
                 msg: "overlay close task exited without result".into(),
-                host_fp: None,
+                host_evidence: None,
             })
     }
 
@@ -1481,15 +1710,17 @@ impl InFlightOverlayClose {
 }
 
 async fn old_host_exited_for_outcome(
-    host_fp: Option<&HostSocketFingerprint>,
+    host_evidence: Option<&HostExitEvidence>,
     app: HerdrAppTarget<'_>,
 ) -> bool {
-    if let Some(fp) = host_fp {
-        return fp
-            .host_exited(app.bin, app.state_dir, app.app_home_override)
-            .await;
+    match host_evidence {
+        Some(HostExitEvidence::PeerProcess(peer)) => peer.has_exited(),
+        Some(HostExitEvidence::SocketFingerprint(fp)) => {
+            fp.host_exited(app.bin, app.state_dir, app.app_home_override)
+                .await
+        }
+        None => probe_herdr_app_window_absent(app.bin, app.state_dir, app.app_home_override).await,
     }
-    probe_herdr_app_window_absent(app.bin, app.state_dir, app.app_home_override).await
 }
 
 #[derive(Clone, Copy)]
@@ -1612,7 +1843,7 @@ where
                     return PreCloseOutcome::Failed(WatchError::HerdrAppFailed(msg));
                 }
             }
-            AckCloseOutcome::AmbiguousFailure { msg, host_fp } => {
+            AckCloseOutcome::AmbiguousFailure { msg, host_evidence } => {
                 if is_carried {
                     let exited = tokio::select! {
                         biased;
@@ -1622,7 +1853,7 @@ where
                         _ = tokio::time::sleep_until(deadline_instant) => {
                             return PreCloseOutcome::Expired;
                         }
-                        exited = old_host_exited_for_outcome(host_fp.as_ref(), app) => exited,
+                        exited = old_host_exited_for_outcome(host_evidence.as_ref(), app) => exited,
                     };
                     if deadline_instant
                         .saturating_duration_since(tokio::time::Instant::now())
@@ -2855,6 +3086,10 @@ exit 0
             PreCloseOutcome::Aborted(_) => panic!("expected Failed(timeout), got Aborted"),
         }
         assert!(pending.is_some());
+        let calls_deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while !calls.exists() && std::time::Instant::now() < calls_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(fs::read_to_string(&calls).unwrap().lines().count(), 1);
 
         // 3. Once the hung child settles cleanly, the next request runs a fresh close and succeeds.
@@ -2877,10 +3112,99 @@ exit 0
     }
 
     #[cfg(unix)]
+    struct TestChildGuard(Option<std::process::Child>);
+
+    #[cfg(unix)]
+    impl Drop for TestChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn spawn_mock_control_host(
+        sock_path: &Path,
+        mode_file: &Path,
+        ready_file: &Path,
+    ) -> TestChildGuard {
+        let _ = fs::remove_file(ready_file);
+        let server_py = r#"
+import json, os, socket, sys, time
+sock_path, mode_path, ready_path = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    os.unlink(sock_path)
+except FileNotFoundError:
+    pass
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(16)
+srv.settimeout(0.05)
+with open(ready_path, "w") as f:
+    f.write("ready\n")
+while True:
+    try:
+        conn, _ = srv.accept()
+    except TimeoutError:
+        continue
+    with conn:
+        data = b""
+        while b"\n" not in data:
+            chunk = conn.recv(1024)
+            if not chunk:
+                break
+            data += chunk
+        mode = open(mode_path).read().strip() if os.path.exists(mode_path) else "ok"
+        if mode == "ok":
+            conn.sendall(b'{"ok":true}\n')
+        elif mode == "timeout":
+            conn.sendall(b'{"error":"the window did not answer"}\n')
+        elif mode == "hangup":
+            pass
+        elif mode.startswith("handoff_then_exit:"):
+            # Unlink + wait for external/child H2 marker while keeping conn open, then hangup & exit!
+            marker = mode.split(":", 1)[1]
+            try:
+                os.unlink(sock_path)
+            except FileNotFoundError:
+                pass
+            open(marker + ".need_h2", "w").close()
+            deadline = time.monotonic() + 5.0
+            while not os.path.exists(marker + ".h2_ready") and time.monotonic() < deadline:
+                time.sleep(0.01)
+            conn.close()
+            os._exit(0)
+"#;
+        let child = std::process::Command::new("python3")
+            .args([
+                "-c",
+                server_py,
+                &sock_path.to_string_lossy(),
+                &mode_file.to_string_lossy(),
+                &ready_file.to_string_lossy(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn mock control host");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !ready_file.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            ready_file.exists(),
+            "mock control host failed to bind socket"
+        );
+        TestChildGuard(Some(child))
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn await_pre_close_and_post_cleanup_recover_only_after_old_host_exits() {
         use std::os::unix::fs::PermissionsExt as _;
-        use std::os::unix::net::UnixListener;
 
         let root = std::env::temp_dir().join(format!("hv-host-recovery-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -2889,24 +3213,12 @@ exit 0
         fs::create_dir_all(&state_dir).unwrap();
         let sock_path = root.join("herdr-app.sock");
         let mode_file = root.join("mode.txt");
-        let app_bin = root.join("fake-herdr-app");
-        let script = format!(
-            r#"#!/bin/sh
-set -eu
-mode="$(cat '{mode}')"
-if [ "$mode" = "hung_up" ]; then
-  echo "the window hung up" >&2
-  exit 1
-fi
-exit 0
-"#,
-            mode = mode_file.display(),
-        );
-        fs::write(&app_bin, script).unwrap();
-        fs::set_permissions(&app_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let ready_file = root.join("ready.txt");
+        // Fallback binary fails immediately if ever reached while socket exists.
+        let app_bin = root.join("missing-cli-fallback");
 
-        let old_listener = UnixListener::bind(&sock_path).unwrap();
-        fs::write(&mode_file, "hung_up").unwrap();
+        fs::write(&mode_file, "hangup").unwrap();
+        let mut host1 = Some(spawn_mock_control_host(&sock_path, &mode_file, &ready_file));
         let mut pending: Option<InFlightOverlayClose> = None;
         let target = HerdrAppTarget {
             bin: &app_bin,
@@ -2915,7 +3227,7 @@ exit 0
             close_wait_timeout: Duration::from_secs(2),
         };
 
-        // 1. Terminal ambiguous failure during pre-close while old host socket is listening.
+        // 1. Terminal ambiguous failure during pre-close while old host peer H1 is running.
         let shut1 = std::future::pending::<()>();
         tokio::pin!(shut1);
         let out1 = await_pre_close_before_handoff(
@@ -2929,8 +3241,7 @@ exit 0
         assert!(matches!(out1, PreCloseOutcome::Failed(_)));
         assert!(pending.is_some());
 
-        // 2. While the same old host socket is still alive (even after chmod changing ctime),
-        //    a successor must remain blocked.
+        // 2. While H1 is still alive (even after chmod + mode=ok), successor remains blocked.
         fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
         fs::write(&mode_file, "ok").unwrap();
         let shut2 = std::future::pending::<()>();
@@ -2946,10 +3257,9 @@ exit 0
         assert!(matches!(out2, PreCloseOutcome::Failed(_)));
         assert!(pending.is_some());
 
-        // 3. Once the old host exits and a new host socket replaces `herdr-app.sock`, recovery succeeds.
-        drop(old_listener);
-        let _ = fs::remove_file(&sock_path);
-        let new_listener = UnixListener::bind(&sock_path).unwrap();
+        // 3. Once H1 exits and H2 (new PID) binds `herdr-app.sock`, recovery succeeds.
+        drop(host1.take());
+        let mut host2 = Some(spawn_mock_control_host(&sock_path, &mode_file, &ready_file));
         let shut3 = std::future::pending::<()>();
         tokio::pin!(shut3);
         let out3 = await_pre_close_before_handoff(
@@ -2963,8 +3273,9 @@ exit 0
         assert!(matches!(out3, PreCloseOutcome::Ready));
         assert!(pending.is_none());
 
-        // 4. Post-dialog cleanup retaining an ambiguous close also blocks until the host exits.
-        fs::write(&mode_file, "hung_up").unwrap();
+        // 4. Post-dialog cleanup retaining an ambiguous close ("the window did not answer")
+        //    also blocks until H2 exits and H3 starts.
+        fs::write(&mode_file, "timeout").unwrap();
         cleanup_open_dialog_with_timeout(target, &mut pending).await;
         assert!(pending.is_some());
 
@@ -2981,9 +3292,8 @@ exit 0
         .await;
         assert!(matches!(out4, PreCloseOutcome::Failed(_)));
 
-        drop(new_listener);
-        let _ = fs::remove_file(&sock_path);
-        let _restarted = UnixListener::bind(&sock_path).unwrap();
+        drop(host2.take());
+        let _host3 = spawn_mock_control_host(&sock_path, &mode_file, &ready_file);
         let shut5 = std::future::pending::<()>();
         tokio::pin!(shut5);
         let out5 = await_pre_close_before_handoff(
@@ -3082,93 +3392,102 @@ exit 1
         assert!(matches!(out3, PreCloseOutcome::Aborted(Some(true))));
         let _ = cancel_handle.await;
 
-        // 4. Non-blocking AF_UNIX probe must return false promptly even if accept backlog is untouched.
-        let sock_path = root.join("backlog-herdr-app.sock");
-        let _unaccepted = UnixListener::bind(&sock_path).unwrap();
-        let fp = HostSocketFingerprint::capture(Some(&root));
-        // Bind explicit socket name `herdr-app.sock` to test HostSocketFingerprint directly.
-        drop(fp);
+        // 4. Fill the AF_UNIX accept backlog until `WouldBlock`/cap, then verify
+        //    `HostSocketFingerprint::host_exited` treats a busy listener as indeterminate (`false`).
         let real_sock = root.join("herdr-app.sock");
         let _unaccepted_real = UnixListener::bind(&real_sock).unwrap();
         let fp_real = HostSocketFingerprint::capture(Some(&root)).unwrap();
+        let mut backlog_clients = Vec::new();
+        for _ in 0..256 {
+            match tokio::time::timeout(
+                Duration::from_millis(25),
+                tokio::net::UnixStream::connect(&real_sock),
+            )
+            .await
+            {
+                Ok(Ok(stream)) => backlog_clients.push(stream),
+                Ok(Err(err)) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Ok(Err(_)) | Err(_) => break,
+            }
+        }
         let t0 = std::time::Instant::now();
         assert!(!fp_real.host_exited(&app_bin, &state_dir, Some(&root)).await);
         assert!(t0.elapsed() < Duration::from_millis(750));
+        drop(backlog_clients);
+
+        // 5. Classifier keeps `WouldBlock` and `PermissionDenied` false across all Unix targets,
+        //    accepts `NotFound` everywhere, and accepts `ConnectionRefused` only on Linux (where
+        //    a full accept backlog reports `EAGAIN`/`WouldBlock` instead of `ECONNREFUSED`).
+        assert!(!unix_probe_connect_proves_exit(Ok(Err(io::Error::from(
+            io::ErrorKind::WouldBlock
+        )))));
+        assert!(!unix_probe_connect_proves_exit(Ok(Err(io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )))));
+        #[cfg(target_os = "linux")]
+        assert!(unix_probe_connect_proves_exit(Ok(Err(io::Error::from(
+            io::ErrorKind::ConnectionRefused
+        )))));
+        #[cfg(not(target_os = "linux"))]
+        assert!(!unix_probe_connect_proves_exit(Ok(Err(io::Error::from(
+            io::ErrorKind::ConnectionRefused
+        )))));
+        assert!(unix_probe_connect_proves_exit(Ok(Err(io::Error::from(
+            io::ErrorKind::NotFound
+        )))));
 
         let _ = fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn await_pre_close_restart_before_connect_tracks_active_peer() {
-        use std::os::unix::fs::PermissionsExt as _;
-        use std::os::unix::net::UnixListener;
-
-        let root = std::env::temp_dir().join(format!("hv-restart-race-{}", std::process::id()));
+    async fn await_pre_close_reverse_handoff_tracks_peer_not_rebound_host() {
+        let root = std::env::temp_dir().join(format!("hv-reverse-race-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let state_dir = root.join("state");
         fs::create_dir_all(&state_dir).unwrap();
         let sock_path = root.join("herdr-app.sock");
-        let rebind_done = root.join("rebind-done");
         let mode_file = root.join("mode.txt");
-        let app_bin = root.join("fake-herdr-app");
+        let ready_file = root.join("ready.txt");
+        let marker = root.join("handoff");
+        let app_bin = root.join("missing-cli-fallback");
 
-        // Old host binds BEFORE `spawn()`, then a restart replaces `herdr-app.sock` inside the
-        // close command (after `spawn()`, before close completes) so the new peer stays alive.
-        let old_listener = UnixListener::bind(&sock_path).unwrap();
-        let rebind_thread = std::thread::spawn({
-            let sock_path = sock_path.clone();
-            let rebind_done = rebind_done.clone();
-            let old_listener = old_listener;
-            move || {
-                // Wait for close script to signal it started, then replace old_listener -> new_listener.
-                let start_flag = sock_path.with_file_name("cli-started");
-                let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                while !start_flag.exists() && std::time::Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                drop(old_listener);
-                let _ = fs::remove_file(&sock_path);
-                let new_listener = UnixListener::bind(&sock_path).unwrap();
-                fs::write(&rebind_done, "1").unwrap();
-                new_listener
+        // H1 receives A's close, unlinks `herdr-app.sock`, waits for H2 to bind `herdr-app.sock`,
+        // and ONLY THEN hangs up A's socket and exits. H2 is already bound BEFORE A's read sees EOF.
+        fs::write(
+            &mode_file,
+            format!("handoff_then_exit:{}", marker.display()),
+        )
+        .unwrap();
+        let mut host1 = Some(spawn_mock_control_host(&sock_path, &mode_file, &ready_file));
+
+        let marker_clone = marker.clone();
+        let sock_clone = sock_path.clone();
+        let mode_clone = mode_file.clone();
+        let ready_h2 = root.join("ready-h2.txt");
+        let h2_spawner = std::thread::spawn(move || {
+            let need = PathBuf::from(format!("{}.need_h2", marker_clone.display()));
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !need.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
             }
+            assert!(need.exists(), "H1 never unlinked for H2");
+            fs::write(&mode_clone, "ok").unwrap();
+            let host2 = spawn_mock_control_host(&sock_clone, &mode_clone, &ready_h2);
+            fs::write(format!("{}.h2_ready", marker_clone.display()), "1").unwrap();
+            host2
         });
-
-        let script = format!(
-            r#"#!/bin/sh
-set -eu
-mode="$(cat '{mode}')"
-if [ "$mode" = "hung_up_after_restart" ]; then
-  touch '{started}'
-  i=0
-  while [ ! -f '{rebound}' ] && [ "$i" -lt 200 ]; do
-    sleep 0.01
-    i=$((i + 1))
-  done
-  echo "the window hung up" >&2
-  exit 1
-fi
-exit 0
-"#,
-            mode = mode_file.display(),
-            started = root.join("cli-started").display(),
-            rebound = rebind_done.display(),
-        );
-        fs::write(&app_bin, script).unwrap();
-        fs::set_permissions(&app_bin, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::write(&mode_file, "hung_up_after_restart").unwrap();
 
         let target = HerdrAppTarget {
             bin: &app_bin,
             state_dir: &state_dir,
             app_home_override: Some(&root),
-            close_wait_timeout: Duration::from_secs(2),
+            close_wait_timeout: Duration::from_secs(5),
         };
         let mut pending: Option<InFlightOverlayClose> = None;
 
-        // 1. A experiences restart-before-connect and fails ambiguously while the new peer stays alive.
+        // 1. A fails ambiguously when H1 hangs up after H2 is already listening on `herdr-app.sock`.
         let shut1 = std::future::pending::<()>();
         tokio::pin!(shut1);
         let out1 = await_pre_close_before_handoff(
@@ -3180,10 +3499,15 @@ exit 0
         )
         .await;
         assert!(matches!(out1, PreCloseOutcome::Failed(_)));
-        let new_listener = rebind_thread.join().unwrap();
+        let _host2 = h2_spawner.join().unwrap();
+        if let Some(mut h1) = host1.as_mut().and_then(|g| g.0.take()) {
+            let status = h1.wait().unwrap();
+            assert!(status.success());
+        }
+        drop(host1.take());
 
-        // 2. Successor while the restarted peer (which handled A) is STILL live must stay blocked.
-        fs::write(&mode_file, "ok").unwrap();
+        // 2. Successor sees H1 (the peer on the connection that sent A's close) already exited,
+        //    clears `pending`, sends close cleanly to healthy H2, and proceeds immediately.
         let shut2 = std::future::pending::<()>();
         tokio::pin!(shut2);
         let out2 = await_pre_close_before_handoff(
@@ -3195,27 +3519,35 @@ exit 0
         )
         .await;
         assert!(
-            matches!(out2, PreCloseOutcome::Failed(_)),
-            "must stay blocked while the restarted peer that received A is alive"
+            matches!(out2, PreCloseOutcome::Ready),
+            "healthy replacement H2 must not be blocked by exited peer H1"
         );
-
-        // 3. Only after THAT peer exits and a third host binds does recovery succeed.
-        drop(new_listener);
-        let _ = fs::remove_file(&sock_path);
-        let _third = UnixListener::bind(&sock_path).unwrap();
-        let shut3 = std::future::pending::<()>();
-        tokio::pin!(shut3);
-        let out3 = await_pre_close_before_handoff(
-            target,
-            &mut pending,
-            shut3.as_mut(),
-            None,
-            tokio::time::Instant::now() + Duration::from_secs(5),
-        )
-        .await;
-        assert!(matches!(out3, PreCloseOutcome::Ready));
         assert!(pending.is_none());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_herdr_app_socket_path_uses_std_home_fallback() {
+        let override_dir = PathBuf::from("/tmp/custom-app-home");
+        assert_eq!(
+            resolve_herdr_app_socket_path(Some(&override_dir)),
+            override_dir.join("herdr-app.sock")
+        );
+        // When no override or env override is active, fallback matches `std::env::home_dir()`.
+        if std::env::var_os("HERDR_APP_HOME")
+            .filter(|v| !v.is_empty())
+            .is_none()
+            && std::env::var_os("XDG_CONFIG_HOME")
+                .filter(|v| !v.is_empty())
+                .is_none()
+        {
+            let expected = std::env::home_dir()
+                .unwrap_or_else(|| PathBuf::from("/"))
+                .join(".config")
+                .join("herdr-app")
+                .join("herdr-app.sock");
+            assert_eq!(resolve_herdr_app_socket_path(None), expected);
+        }
     }
 }

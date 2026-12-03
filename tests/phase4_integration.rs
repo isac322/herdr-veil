@@ -207,6 +207,7 @@ subprocess.Popen(
     fn apply_env(&self, cmd: &mut StdCommand) {
         cmd.env("HERDR_VEIL_HC_BIN", &self.hc_bin)
             .env(HERDR_APP_BIN_ENV, &self.herdr_app_bin)
+            .env("HERDR_APP_HOME", self.root.join("herdr-app-home"))
             .env(REMOTE_VEIL_BIN_ENV, herdr_veil_bin())
             .env("HERDR_VEIL_RUNTIME_DIR", &self.runtime_dir)
             .env(STATE_DIR_ENV, &self.state_dir)
