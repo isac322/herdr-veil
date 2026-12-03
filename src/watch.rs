@@ -1368,11 +1368,6 @@ impl HostSocketFingerprint {
 enum HostExitEvidence {
     PeerProcess(crate::os_priv::PeerProcessIdentity),
     SocketFingerprint(HostSocketFingerprint),
-    LauncherStatus {
-        bin: PathBuf,
-        state_dir: PathBuf,
-        app_home_override: Option<PathBuf>,
-    },
 }
 
 /// Best-effort close of any active `mod-herdr-veil` overlay only on final daemon exit
@@ -1668,12 +1663,6 @@ async fn run_acknowledged_overlay_close_via_cli(
     state_dir: &Path,
     app_home_override: Option<&Path>,
 ) -> AckCloseOutcome {
-    let launcher_evidence = || HostExitEvidence::LauncherStatus {
-        bin: herdr_app_bin.to_path_buf(),
-        state_dir: state_dir.to_path_buf(),
-        app_home_override: app_home_override.map(Path::to_path_buf),
-    };
-
     let mut cmd = Command::new(herdr_app_bin);
     cmd.args(["do", "overlay.close", "--id", HERDR_VEIL_OVERLAY_ID])
         .env(STATE_DIR_ENV, state_dir)
@@ -1692,12 +1681,15 @@ async fn run_acknowledged_overlay_close_via_cli(
     let out_fut = read_bounded_stream(child.stdout.take(), HERDR_APP_CLOSE_STDIO_LIMIT);
     let err_fut = read_bounded_stream(child.stderr.take(), HERDR_APP_CLOSE_STDIO_LIMIT);
     let (status_res, stdout, stderr) = tokio::join!(child.wait(), out_fut, err_fut);
+    // An opaque launcher executable provides no host PID or command-settlement oracle across CLI
+    // replies (even `status` with `overlays: []` can come from the same live GUI before a paused
+    // handler enqueues the old close), so ambiguous launcher failures fail closed with `None`.
     let status = match status_res {
         Ok(status) => status,
         Err(err) => {
             return AckCloseOutcome::AmbiguousFailure {
                 msg: err.to_string(),
-                host_evidence: Some(launcher_evidence()),
+                host_evidence: None,
             };
         }
     };
@@ -1711,7 +1703,7 @@ async fn run_acknowledged_overlay_close_via_cli(
     } else {
         AckCloseOutcome::AmbiguousFailure {
             msg,
-            host_evidence: Some(launcher_evidence()),
+            host_evidence: None,
         }
     }
 }
@@ -1794,66 +1786,10 @@ impl InFlightOverlayClose {
     }
 }
 
-async fn launcher_status_confirms_overlay_absent(
-    herdr_app_bin: &Path,
-    state_dir: &Path,
-    app_home_override: Option<&Path>,
-) -> bool {
-    let mut cmd = Command::new(herdr_app_bin);
-    cmd.arg("status")
-        .env(STATE_DIR_ENV, state_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    if let Some(dir) = app_home_override {
-        cmd.env("HERDR_APP_HOME", dir);
-    }
-    let Ok(mut child) = cmd.spawn() else {
-        return false;
-    };
-    let out_fut = read_bounded_stream(child.stdout.take(), HERDR_APP_CLOSE_STDIO_LIMIT);
-    let wait_and_read = async { tokio::join!(child.wait(), out_fut) };
-    let Ok((status_res, stdout)) =
-        tokio::time::timeout(HERDR_APP_SHUTDOWN_CLOSE_TIMEOUT, wait_and_read).await
-    else {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        return false;
-    };
-    let Ok(status) = status_res else {
-        return false;
-    };
-    if !status.success() {
-        return false;
-    }
-    let Ok(serde_json::Value::Object(map)) = serde_json::from_slice::<serde_json::Value>(&stdout)
-    else {
-        return false;
-    };
-    if map.contains_key("error") {
-        return false;
-    }
-    let Some(overlays) = map.get("overlays").and_then(serde_json::Value::as_array) else {
-        return false;
-    };
-    !overlays
-        .iter()
-        .any(|entry| matches!(entry.as_str(), Some("herdr-veil" | HERDR_VEIL_OVERLAY_ID)))
-}
-
 async fn old_host_exited_for_outcome(host_evidence: Option<&HostExitEvidence>) -> bool {
     match host_evidence {
         Some(HostExitEvidence::PeerProcess(peer)) => peer.has_exited(),
         Some(HostExitEvidence::SocketFingerprint(fp)) => fp.host_exited().await,
-        Some(HostExitEvidence::LauncherStatus {
-            bin,
-            state_dir,
-            app_home_override,
-        }) => {
-            launcher_status_confirms_overlay_absent(bin, state_dir, app_home_override.as_deref())
-                .await
-        }
         // Preserve pending close whenever no evidence is tied to the peer that received the close.
         None => false,
     }
@@ -3941,11 +3877,11 @@ exit 1
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn await_pre_close_launcher_ambiguous_close_keeps_guard_until_healthy_replacement() {
+    async fn await_pre_close_launcher_ambiguous_close_retains_guard_across_empty_status() {
         use std::os::unix::fs::PermissionsExt as _;
 
         let root =
-            std::env::temp_dir().join(format!("hv-launcher-recovery-test-{}", std::process::id()));
+            std::env::temp_dir().join(format!("hv-launcher-guard-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let state_dir = root.join("state");
@@ -4017,7 +3953,7 @@ exit 2
         };
         let mut pending: Option<InFlightOverlayClose> = None;
 
-        // 1. Ambiguous launcher hangup keeps `pending` owned with LauncherStatus evidence.
+        // 1. Ambiguous launcher hangup keeps `pending` owned.
         fs::write(&close_mode, "hung_up").unwrap();
         let shut1 = std::future::pending::<()>();
         tokio::pin!(shut1);
@@ -4032,8 +3968,10 @@ exit 2
         assert!(matches!(out1, PreCloseOutcome::Failed(_)));
         assert!(pending.is_some());
 
-        // 2. Reachability error, still-open overlay, and JSON status error all keep `pending` intact.
-        for smode in ["eacces", "open", "err_json"] {
+        // 2. Without host/command settlement evidence, every status response — including an empty
+        //    overlay list (`clear`) on a live GUI — keeps A's pending close intact.
+        fs::write(&close_mode, "ok").unwrap();
+        for smode in ["eacces", "open", "err_json", "clear"] {
             fs::write(&status_mode, smode).unwrap();
             let shut = std::future::pending::<()>();
             tokio::pin!(shut);
@@ -4047,28 +3985,11 @@ exit 2
             .await;
             assert!(
                 matches!(out, PreCloseOutcome::Failed(_)),
-                "status mode {smode} must preserve guard"
+                "status mode {smode} must preserve guard without host-exit evidence"
             );
             assert!(pending.is_some());
             assert_eq!(fs::read_to_string(&close_calls).unwrap().lines().count(), 1);
         }
-
-        // 3. Once healthy replacement reports overlays=[], guard clears and fresh pre-close succeeds.
-        fs::write(&status_mode, "clear").unwrap();
-        fs::write(&close_mode, "ok").unwrap();
-        let shut3 = std::future::pending::<()>();
-        tokio::pin!(shut3);
-        let out3 = await_pre_close_before_handoff(
-            target,
-            &mut pending,
-            shut3.as_mut(),
-            None,
-            tokio::time::Instant::now() + Duration::from_secs(5),
-        )
-        .await;
-        assert!(matches!(out3, PreCloseOutcome::Ready));
-        assert!(pending.is_none());
-        assert_eq!(fs::read_to_string(&close_calls).unwrap().lines().count(), 2);
 
         let _ = fs::remove_dir_all(&root);
     }

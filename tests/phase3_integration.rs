@@ -2398,7 +2398,7 @@ fn watch_e2e_unacknowledged_overlay_close_aborts_without_opening_dialog() {
     );
 
     // 4. Ambiguous launcher close ("the window hung up") preserves pending guard across
-    //    reachability errors, then recovers once a healthy replacement GUI reports overlays=[].
+    //    reachability errors and empty `status` replies alike (no host-exit/settlement proof).
     let calls_before_hung = fs::read_to_string(&calls_file).unwrap_or_default();
     let close_count_before = calls_before_hung
         .lines()
@@ -2456,33 +2456,17 @@ fn watch_e2e_unacknowledged_overlay_close_aborts_without_opening_dialog() {
         .stderr(Stdio::piped());
     let out_eacces = ask_eacces.output().unwrap();
     assert_eq!(out_eacces.status.code(), Some(1));
-    let calls_after_eacces = fs::read_to_string(&calls_file).unwrap_or_default();
-    assert_eq!(
-        calls_after_eacces
-            .lines()
-            .filter(|l| *l == "do overlay.close --id mod-herdr-veil")
-            .count(),
-        close_count_before + 1,
-        "EACCES must keep guard intact without re-dispatching overlay.close:\n{calls_after_eacces}"
-    );
-    assert_eq!(
-        calls_after_eacces
-            .lines()
-            .filter(|l| l.starts_with("do mod.open"))
-            .count(),
-        open_count_before
-    );
 
     let _ = fs::remove_file(&mode_file);
     let _ = fs::remove_file(&status_mode_file);
-    let mut ask_recovered = StdCommand::new(herdr_veil_bin());
-    h.apply_env(&mut ask_recovered);
-    ask_recovered
+    let mut ask_still_guarded = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut ask_still_guarded);
+    ask_still_guarded
         .env("HC_TERMINAL_ID", "t97")
         .args([
             "ask",
             "--purpose",
-            "Launcher Healthy Replacement",
+            "Launcher Empty Status Still Guarded",
             "--field",
             "password",
             "--timeout",
@@ -2490,22 +2474,29 @@ fn watch_e2e_unacknowledged_overlay_close_aborts_without_opening_dialog() {
             "--env",
             "password=PW",
             "--",
-            "sh",
-            "-c",
-            "printf 'recovered=%s\\n' \"$PW\"",
+            "true",
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let out_recovered = ask_recovered.output().unwrap();
-    assert!(
-        out_recovered.status.success(),
-        "launcher recovery failed: stderr={}",
-        String::from_utf8_lossy(&out_recovered.stderr)
+    let out_still_guarded = ask_still_guarded.output().unwrap();
+    assert_eq!(out_still_guarded.status.code(), Some(1));
+
+    let calls_after_guarded = fs::read_to_string(&calls_file).unwrap_or_default();
+    assert_eq!(
+        calls_after_guarded
+            .lines()
+            .filter(|l| *l == "do overlay.close --id mod-herdr-veil")
+            .count(),
+        close_count_before + 1,
+        "ambiguous launcher close must keep guard intact without re-dispatching overlay.close:\n{calls_after_guarded}"
     );
     assert_eq!(
-        String::from_utf8(out_recovered.stdout).unwrap(),
-        "recovered=[REDACTED]\n"
+        calls_after_guarded
+            .lines()
+            .filter(|l| l.starts_with("do mod.open"))
+            .count(),
+        open_count_before
     );
 
     watch_child.terminate();
