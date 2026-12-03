@@ -2105,7 +2105,7 @@ sys.exit(proc.returncode)
     h.apply_env(&mut watch_direct_cmd);
     watch_direct_cmd
         .env("HERDR_APP_HOME", &app_home)
-        .env(HERDR_APP_BIN_ENV, "herdr-app")
+        .env_remove(HERDR_APP_BIN_ENV)
         .env(REMOTE_VEIL_BIN_ENV, &remote_override)
         .arg("watch")
         .stdin(Stdio::null())

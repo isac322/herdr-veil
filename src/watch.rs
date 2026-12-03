@@ -928,6 +928,7 @@ exec "$p" "$@""#;
 pub struct WatchConfig {
     pub hc: HcClient,
     pub herdr_app_bin: PathBuf,
+    pub herdr_app_bin_configured: bool,
     pub remote_veil_bin: Option<String>,
     pub state_dir: PathBuf,
     pub initial_backoff: Duration,
@@ -937,9 +938,10 @@ pub struct WatchConfig {
 impl WatchConfig {
     /// Resolves watcher configuration from environment variables and defaults.
     pub fn from_env() -> Result<Self, WatchError> {
-        let herdr_app_bin = std::env::var_os(HERDR_APP_BIN_ENV)
-            .filter(|v| !v.is_empty())
-            .map_or_else(|| PathBuf::from("herdr-app"), PathBuf::from);
+        let configured_bin = std::env::var_os(HERDR_APP_BIN_ENV).filter(|v| !v.is_empty());
+        let herdr_app_bin_configured = configured_bin.is_some();
+        let herdr_app_bin =
+            configured_bin.map_or_else(|| PathBuf::from("herdr-app"), PathBuf::from);
         let remote_veil_bin = std::env::var(REMOTE_VEIL_BIN_ENV)
             .ok()
             .map(|v| v.trim().to_owned())
@@ -948,6 +950,7 @@ impl WatchConfig {
         Ok(Self {
             hc: HcClient::from_env(),
             herdr_app_bin,
+            herdr_app_bin_configured,
             remote_veil_bin,
             state_dir: ui_state_dir()?,
             initial_backoff: INITIAL_BACKOFF,
@@ -1546,6 +1549,7 @@ async fn try_direct_control_command(
     {
         let _ = cancel;
         let sock_display = sock_path.display().to_string();
+        let mut captured_evidence: Option<HostExitEvidence> = None;
         let fut = async {
             let connect_deadline =
                 tokio::time::Instant::now() + timeout.min(Duration::from_millis(200));
@@ -1580,6 +1584,7 @@ async fn try_direct_control_command(
                 None => HostSocketFingerprint::capture_at_path(sock_path.to_path_buf())
                     .map(HostExitEvidence::SocketFingerprint),
             };
+            captured_evidence = host_evidence.clone();
 
             if let Err(err) = stream.write_all(cmd_line.as_bytes()).await {
                 return DirectSocketResult::HungUpOrFailed {
@@ -1604,11 +1609,12 @@ async fn try_direct_control_command(
                 },
             }
         };
-        match tokio::time::timeout(timeout, fut).await {
+        let timeout_res = tokio::time::timeout(timeout, fut).await;
+        match timeout_res {
             Ok(res) => res,
             Err(_) => DirectSocketResult::HungUpOrFailed {
                 detail: "timed out waiting for control socket reply".to_owned(),
-                host_evidence: None,
+                host_evidence: captured_evidence,
             },
         }
     }
@@ -1867,15 +1873,16 @@ struct HerdrAppTarget<'a> {
 
 impl<'a> HerdrAppTarget<'a> {
     fn from_config(config: &'a WatchConfig) -> Self {
-        let transport = if config.herdr_app_bin == Path::new("herdr-app") {
-            HerdrAppTransport::DirectSocket { sock_dir: None }
-        } else {
-            HerdrAppTransport::LauncherCli {
-                bin: &config.herdr_app_bin,
-                state_dir: &config.state_dir,
-                app_home_override: None,
-            }
-        };
+        let transport =
+            if !config.herdr_app_bin_configured && config.herdr_app_bin == Path::new("herdr-app") {
+                HerdrAppTransport::DirectSocket { sock_dir: None }
+            } else {
+                HerdrAppTransport::LauncherCli {
+                    bin: &config.herdr_app_bin,
+                    state_dir: &config.state_dir,
+                    app_home_override: None,
+                }
+            };
         Self {
             transport,
             close_wait_timeout: HERDR_APP_CMD_TIMEOUT,
@@ -3346,6 +3353,8 @@ while True:
             conn.sendall(b'{"error":"the window did not answer"}\n')
         elif mode == "hangup":
             pass
+        elif mode == "silent":
+            time.sleep(2.0)
         elif mode.startswith("handoff_then_exit:"):
             # Unlink + wait for external/child H2 marker while keeping conn open, then hangup & exit!
             marker = mode.split(":", 1)[1]
@@ -3793,6 +3802,7 @@ exit 1
         let default_cfg = WatchConfig {
             hc: HcClient::from_env(),
             herdr_app_bin: PathBuf::from("herdr-app"),
+            herdr_app_bin_configured: false,
             remote_veil_bin: None,
             state_dir: PathBuf::from("/tmp/state"),
             initial_backoff: INITIAL_BACKOFF,
@@ -3803,13 +3813,58 @@ exit 1
             HerdrAppTransport::DirectSocket { sock_dir: None }
         ));
 
+        let basename_override_cfg = WatchConfig {
+            herdr_app_bin_configured: true,
+            ..default_cfg.clone()
+        };
+        assert!(matches!(
+            HerdrAppTarget::from_config(&basename_override_cfg).transport,
+            HerdrAppTransport::LauncherCli { .. }
+        ));
+
         let launcher_cfg = WatchConfig {
             herdr_app_bin: PathBuf::from("/custom/bin/herdr-launcher"),
+            herdr_app_bin_configured: true,
             ..default_cfg
         };
         assert!(matches!(
             HerdrAppTarget::from_config(&launcher_cfg).transport,
             HerdrAppTransport::LauncherCli { .. }
         ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn direct_socket_exchange_timeout_preserves_peer_identity() {
+        let root =
+            std::env::temp_dir().join(format!("hv-sock-timeout-peer-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let sock_path = root.join("herdr-app.sock");
+        let mode_file = root.join("mode.txt");
+        let ready_file = root.join("ready.txt");
+
+        fs::write(&mode_file, "silent").unwrap();
+        let mut host = Some(spawn_mock_control_host(&sock_path, &mode_file, &ready_file));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let res = try_direct_control_command(
+            &sock_path,
+            "{\"do\":\"overlay.close\",\"args\":{\"id\":\"mod-herdr-veil\"}}\n",
+            Duration::from_millis(150),
+            &cancel,
+        )
+        .await;
+        let peer = match res {
+            DirectSocketResult::HungUpOrFailed {
+                host_evidence: Some(HostExitEvidence::PeerProcess(peer)),
+                ..
+            } => peer,
+            other => panic!("expected HungUpOrFailed with PeerProcess, got {other:?}"),
+        };
+        assert!(!peer.has_exited());
+        drop(host.take());
+        assert!(peer.has_exited());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

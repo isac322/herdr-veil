@@ -2632,6 +2632,8 @@ mod windows_peer {
             );
             assert_eq!(unsafe { listen(srv.0, 4) }, 0);
 
+            let (req_seen_tx, req_seen_rx) = std::sync::mpsc::channel::<()>();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
             let srv_fd = srv.0;
             let srv_thread = std::thread::spawn(move || {
                 // Conn 1: return JSON reply immediately.
@@ -2642,12 +2644,21 @@ mod windows_peer {
                 let reply = b"{\"ok\":true}\n";
                 let _ =
                     unsafe { send(c1.0, reply.as_ptr(), i32::try_from(reply.len()).unwrap(), 0) };
+                drop(c1);
 
-                // Conn 2: accept and stay silent until client closes after cancel.
+                // Conn 2: read full request, notify test, and keep `c2` open until client cancels.
                 let c2 = OwnedSocket(unsafe { accept(srv_fd, ptr::null_mut(), ptr::null_mut()) });
                 assert_ne!(c2.0, INVALID_SOCKET);
-                let mut tmp = [0u8; 64];
-                let _ = unsafe { recv(c2.0, tmp.as_mut_ptr(), 64, 0) };
+                let mut tmp = [0u8; 256];
+                let mut seen = Vec::new();
+                while !seen.contains(&b'\n') {
+                    let n = unsafe { recv(c2.0, tmp.as_mut_ptr(), 256, 0) };
+                    assert!(n > 0);
+                    seen.extend_from_slice(&tmp[..usize::try_from(n).unwrap()]);
+                }
+                let _ = req_seen_tx.send(());
+                let _ = release_rx.recv();
+                drop(c2);
             });
 
             // 1. Live reply captures peer PID cleanly.
@@ -2667,11 +2678,14 @@ mod windows_peer {
                 _ => panic!("expected Replied from Winsock AF_UNIX server"),
             }
 
-            // 2. Cancelling stops a hung silent read promptly without waiting 5s.
+            // 2. Cancelling stops a hung silent read promptly without waiting 5s, while `c2` stays open.
             let cancel2 = Arc::new(AtomicBool::new(false));
             let cancel2_trigger = Arc::clone(&cancel2);
             let canceller = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(80));
+                req_seen_rx
+                    .recv()
+                    .expect("server should observe Conn 2 request");
+                std::thread::sleep(Duration::from_millis(50));
                 cancel2_trigger.store(true, Ordering::Release);
             });
             let t0 = Instant::now();
@@ -2682,11 +2696,15 @@ mod windows_peer {
                 &cancel2,
             );
             assert!(t0.elapsed() < Duration::from_secs(1));
-            assert!(matches!(
-                out2,
-                WinControlSocketOutcome::HungUpOrFailed { peer: Some(_), .. }
-            ));
+            match out2 {
+                WinControlSocketOutcome::HungUpOrFailed {
+                    peer: Some(_),
+                    detail,
+                } => assert_eq!(detail, "overlay.close cancelled"),
+                _ => panic!("expected cancellation outcome with captured peer"),
+            }
 
+            let _ = release_tx.send(());
             canceller.join().unwrap();
             srv_thread.join().unwrap();
             drop(srv);
