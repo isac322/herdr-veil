@@ -1136,22 +1136,26 @@ fn extract_herdr_app_error(stdout: &[u8], stderr: &[u8]) -> String {
     String::from_utf8_lossy(stdout).trim().to_owned()
 }
 
+fn matches_unsupported_overlay_close_diagnostic(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    lower.contains("unknown command \"overlay.close\"")
+        || lower.contains("unknown command 'overlay.close'")
+        || lower.contains("unknown command overlay.close")
+        || lower.contains("overlay.close: unknown argument")
+}
+
 fn is_unsupported_overlay_close_error(stdout: &[u8], stderr: &[u8]) -> bool {
-    let detail = extract_herdr_app_error(stdout, stderr).to_ascii_lowercase();
-    let raw_combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(stdout),
-        String::from_utf8_lossy(stderr)
-    )
-    .to_ascii_lowercase();
-    for text in [&detail, &raw_combined] {
-        if (text.contains("unknown command") && text.contains("overlay.close"))
-            || text.contains("overlay.close: unknown argument")
-        {
-            return true;
-        }
+    if let Ok(serde_json::Value::Object(map)) = serde_json::from_slice::<serde_json::Value>(stdout)
+        && let Some(err) = map.get("error").and_then(serde_json::Value::as_str)
+    {
+        return matches_unsupported_overlay_close_diagnostic(err);
     }
-    false
+    let stdout_s = String::from_utf8_lossy(stdout);
+    let stderr_s = String::from_utf8_lossy(stderr);
+    stdout_s
+        .lines()
+        .chain(stderr_s.lines())
+        .any(matches_unsupported_overlay_close_diagnostic)
 }
 
 /// Closes any active `mod-herdr-veil` overlay in `herdr-app` (idempotent when absent).
@@ -1215,6 +1219,101 @@ async fn close_herdr_app_dialog(
     )))
 }
 
+struct InFlightOverlayClose {
+    rx: tokio::sync::watch::Receiver<Option<Result<(), String>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl InFlightOverlayClose {
+    fn spawn(herdr_app_bin: PathBuf, state_dir: PathBuf, timeout: Duration) -> Self {
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let task = tokio::spawn(async move {
+            let res = close_herdr_app_dialog(&herdr_app_bin, &state_dir, timeout, true)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(Some(res));
+        });
+        Self { rx, task }
+    }
+
+    async fn settle(&mut self) -> Result<(), WatchError> {
+        if self.rx.borrow().is_none() {
+            let _ = self.rx.wait_for(|val| val.is_some()).await;
+        }
+        match self.rx.borrow().as_ref() {
+            Some(Ok(())) => Ok(()),
+            Some(Err(msg)) => Err(WatchError::HerdrAppFailed(msg.clone())),
+            None => Err(WatchError::HerdrAppFailed(
+                "overlay close task exited without result".into(),
+            )),
+        }
+    }
+
+    async fn shutdown_drain(mut self, timeout: Duration) {
+        if tokio::time::timeout(timeout, &mut self.task).await.is_err() {
+            self.task.abort();
+        }
+    }
+}
+
+enum PreCloseOutcome {
+    Ready,
+    Expired,
+    Aborted(Option<bool>),
+    Failed(WatchError),
+}
+
+async fn await_pre_close_before_handoff<F>(
+    herdr_app_bin: &Path,
+    state_dir: &Path,
+    pending_close: &mut Option<InFlightOverlayClose>,
+    mut shutdown: Pin<&mut F>,
+    mut pre_cleared: Option<&mut tokio::sync::watch::Receiver<Option<bool>>>,
+    deadline_instant: tokio::time::Instant,
+) -> PreCloseOutcome
+where
+    F: Future<Output = ()>,
+{
+    loop {
+        let is_carried = pending_close.is_some();
+        if !is_carried {
+            *pending_close = Some(InFlightOverlayClose::spawn(
+                herdr_app_bin.to_path_buf(),
+                state_dir.to_path_buf(),
+                HERDR_APP_CMD_TIMEOUT,
+            ));
+        }
+        let settled = {
+            let Some(in_flight) = pending_close.as_mut() else {
+                unreachable!("pending_close populated above");
+            };
+            tokio::select! {
+                biased;
+                cleared_val = wait_for_cancel_signal(shutdown.as_mut(), pre_cleared.as_deref_mut()) => {
+                    return PreCloseOutcome::Aborted(cleared_val);
+                }
+                _ = tokio::time::sleep_until(deadline_instant) => {
+                    return PreCloseOutcome::Expired;
+                }
+                res = in_flight.settle() => res,
+            }
+        };
+        *pending_close = None;
+        if deadline_instant
+            .saturating_duration_since(tokio::time::Instant::now())
+            .is_zero()
+        {
+            return PreCloseOutcome::Expired;
+        }
+        if let Err(err) = settled {
+            return PreCloseOutcome::Failed(err);
+        }
+        if !is_carried {
+            return PreCloseOutcome::Ready;
+        }
+    }
+}
+
 async fn open_herdr_app_dialog(herdr_app_bin: &Path, state_dir: &Path) -> Result<(), WatchError> {
     let mut cmd = Command::new(herdr_app_bin);
     cmd.args(["do", "mod.open", "--name", "herdr-veil"])
@@ -1246,7 +1345,16 @@ pub async fn handle_veil_request<F>(
 where
     F: Future<Output = ()>,
 {
-    handle_veil_request_inner(config, address, req_id, None, shutdown).await
+    let mut pending_close = None;
+    let res =
+        handle_veil_request_inner(config, address, req_id, None, &mut pending_close, shutdown)
+            .await;
+    if let Some(in_flight) = pending_close {
+        in_flight
+            .shutdown_drain(HERDR_APP_SHUTDOWN_CLOSE_TIMEOUT)
+            .await;
+    }
+    res
 }
 
 #[derive(Default)]
@@ -1336,6 +1444,7 @@ async fn handle_veil_request_inner<F>(
     address: &TerminalAddress,
     req_id: &str,
     mut label_cleared: Option<tokio::sync::watch::Receiver<Option<bool>>>,
+    pending_close: &mut Option<InFlightOverlayClose>,
     shutdown: F,
 ) -> Result<(), WatchError>
 where
@@ -1392,23 +1501,30 @@ where
     }
 
     // Close any active or loading `mod-herdr-veil` overlay BEFORE publishing `ui-request.json`
-    // so a closing/manual overlay cannot read the new descriptor and cancel it, and remain
-    // responsive to replacement/clear/shutdown while waiting on the window acknowledgement.
-    let pre_close_res = tokio::select! {
-        biased;
-        cleared_val = wait_for_cancel_signal(shutdown.as_mut(), pre_cleared.as_mut()) => {
+    // while keeping ownership of any in-flight `overlay.close` across supersession/expiry so
+    // an out-of-order close cannot collide with a subsequent dialog's `mod.open`.
+    match await_pre_close_before_handoff(
+        &config.herdr_app_bin,
+        &config.state_dir,
+        pending_close,
+        shutdown.as_mut(),
+        pre_cleared.as_mut(),
+        deadline_instant,
+    )
+    .await
+    {
+        PreCloseOutcome::Ready => {}
+        PreCloseOutcome::Expired => {
+            send_remote_timeout(config, machine, req_id).await;
+            return Ok(());
+        }
+        PreCloseOutcome::Aborted(cleared_val) => {
             return finish_aborted_request(config, machine, req_id, cleared_val).await;
         }
-        res = close_herdr_app_dialog(
-            &config.herdr_app_bin,
-            &config.state_dir,
-            HERDR_APP_CMD_TIMEOUT,
-            true,
-        ) => res,
-    };
-    if let Err(err) = pre_close_res {
-        send_remote_cancel(config, machine, req_id, "herdr_app_unavailable").await;
-        return Err(err);
+        PreCloseOutcome::Failed(err) => {
+            send_remote_cancel(config, machine, req_id, "herdr_app_unavailable").await;
+            return Err(err);
+        }
     }
 
     // Recheck cancellation and single request deadline after pre-close wait before handoff.
@@ -1579,6 +1695,7 @@ where
 
     let worker = tokio::spawn(async move {
         let mut worker_stop = stop_rx;
+        let mut pending_close: Option<InFlightOverlayClose> = None;
         loop {
             let next_job = {
                 let mut guard = worker_state.lock().unwrap_or_else(|p| p.into_inner());
@@ -1613,6 +1730,7 @@ where
                 &address,
                 &req_id,
                 Some(cancel_rx),
+                &mut pending_close,
                 async move {
                     let _ = dialog_stop.wait_for(|v| *v).await;
                 },
@@ -1661,6 +1779,11 @@ where
             if let Err(err) = res {
                 eprintln!("herdr-veil watch: request {req_id} on {address} failed: {err}");
             }
+        }
+        if let Some(in_flight) = pending_close.take() {
+            in_flight
+                .shutdown_drain(HERDR_APP_SHUTDOWN_CLOSE_TIMEOUT)
+                .await;
         }
     });
 
@@ -2275,6 +2398,16 @@ mod tests {
         assert!(!is_unsupported_overlay_close_error(
             br#"{"error":"the window did not answer"}"#,
             b""
+        ));
+        // Wrapper noise on stderr must not mask a structured JSON window error on stdout.
+        assert!(!is_unsupported_overlay_close_error(
+            br#"{"error":"the window did not answer"}"#,
+            b"wrapper warning: unknown command \"overlay.close\""
+        ));
+        // Separated substrings across lines must not match as an unsupported-command diagnostic.
+        assert!(!is_unsupported_overlay_close_error(
+            b"",
+            b"wrapper error: unknown command \"other\"\nwhile closing overlay.close"
         ));
         assert!(!is_unsupported_overlay_close_error(
             b"",

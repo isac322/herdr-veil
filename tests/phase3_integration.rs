@@ -1442,6 +1442,7 @@ fn watch_e2e_pre_dialog_replacement_aborts_without_opening_or_retrying_old() {
 
     let meta_started = h.root.join("meta-a-started");
     let meta_release = h.root.join("meta-a-release");
+    let meta_auto_released = h.root.join("meta-a-auto-released");
     let slow_hc = h.root.join("hc-slow-meta");
     let orig_hc = fs::read_to_string(&h.hc_bin).unwrap();
     let patched = orig_hc.replace(
@@ -1450,7 +1451,11 @@ fn watch_e2e_pre_dialog_replacement_aborts_without_opening_or_retrying_old() {
             r#"    if [ "${{2:-}}" = "meta" ] && [ ! -f "{started}" ]; then
       touch "{started}"
       i=0
-      while [ ! -f "{release}" ] && [ "$i" -lt 150 ]; do
+      while [ ! -f "{release}" ]; do
+        if [ "$i" -ge 1500 ]; then
+          touch "{auto_released}"
+          exit 1
+        fi
         sleep 0.02
         i=$((i + 1))
       done
@@ -1462,6 +1467,7 @@ fn watch_e2e_pre_dialog_replacement_aborts_without_opening_or_retrying_old() {
     fi"#,
             started = meta_started.display(),
             release = meta_release.display(),
+            auto_released = meta_auto_released.display(),
         ),
     );
     fs::write(&slow_hc, patched).unwrap();
@@ -1540,6 +1546,10 @@ fn watch_e2e_pre_dialog_replacement_aborts_without_opening_or_retrying_old() {
     // proving replacement cancels the in-flight setup without waiting on meta.
     let out_a = child_a.wait_with_output().unwrap();
     assert_eq!(out_a.status.code(), Some(1));
+    assert!(
+        !meta_auto_released.exists(),
+        "meta gate auto-released before supersession was observed"
+    );
     fs::write(&meta_release, "1").unwrap();
 
     let out_b = child_b.wait_with_output().unwrap();
@@ -1690,6 +1700,10 @@ fn watch_e2e_unacknowledged_overlay_close_aborts_without_opening_dialog() {
     if cmode == "no_answer":
         print(json.dumps({{"error": "the window did not answer"}}))
         sys.exit(1)
+    if cmode == "no_answer_stderr_noise":
+        sys.stderr.write('wrapper warning: unknown command "overlay.close"\n')
+        print(json.dumps({{"error": "the window did not answer"}}))
+        sys.exit(1)
     if cmode == "unsupported":
         print(json.dumps({{"error": 'unknown command "overlay.close": see `herdr-app commands`'}}))
         sys.exit(1)"#,
@@ -1747,7 +1761,37 @@ fn watch_e2e_unacknowledged_overlay_close_aborts_without_opening_dialog() {
     let log = h.read_log();
     assert!(log.contains("[--cancel] [--reason] [herdr_app_unavailable]"));
 
-    // 2. Explicit unsupported-command reply preserves older herdr-app compatibility fallback.
+    // 2. Structured JSON close error on stdout must not be masked by wrapper noise on stderr.
+    fs::write(&mode_file, "no_answer_stderr_noise").unwrap();
+    let mut ask_noise = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut ask_noise);
+    ask_noise
+        .env("HC_TERMINAL_ID", "t97")
+        .args([
+            "ask",
+            "--purpose",
+            "Close No Answer Noise",
+            "--field",
+            "password",
+            "--timeout",
+            "10",
+            "--env",
+            "password=PW",
+            "--",
+            "true",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out_noise = ask_noise.output().unwrap();
+    assert_eq!(out_noise.status.code(), Some(1));
+    let calls_after_noise = fs::read_to_string(&calls_file).unwrap_or_default();
+    assert!(
+        !calls_after_noise.contains("do mod.open"),
+        "wrapper stderr noise must not bypass failed close:\n{calls_after_noise}"
+    );
+
+    // 3. Explicit unsupported-command reply preserves older herdr-app compatibility fallback.
     fs::write(&mode_file, "unsupported").unwrap();
     let mut ask_compat = StdCommand::new(herdr_veil_bin());
     h.apply_env(&mut ask_compat);
@@ -1788,11 +1832,15 @@ fn watch_e2e_unacknowledged_overlay_close_aborts_without_opening_dialog() {
 #[test]
 fn watch_e2e_pre_close_race_orders_handoff_aborts_replacement_and_carries_deadline() {
     let h = MockWatchHarness::new("preclose_lifecycle", "rules", "lifecycle-secret");
-    h.set_rules(r#"{"Prompt A":"submit","Prompt B":"submit","Prompt C":"submit"}"#);
+    h.set_rules(
+        r#"{"Prompt A":"submit","Prompt B":"submit","Prompt C":"submit","Prompt D":"submit"}"#,
+    );
 
     let close_started = h.root.join("close-started");
     let close_release = h.root.join("close-release");
+    let close_finished_a = h.root.join("close-finished-a");
     let close_delay_secs = h.root.join("close-delay-secs");
+    let close_fail_after_delay = h.root.join("close-fail-after-delay");
     let handoff_during_close = h.root.join("handoff-seen-during-close");
     let mock_app = h.root.join("mock-gated-close-app");
     let orig_app = fs::read_to_string(&h.herdr_app_bin).unwrap();
@@ -1807,20 +1855,27 @@ fn watch_e2e_pre_close_race_orders_handoff_aborts_replacement_and_carries_deadli
     if not os.path.exists({started:?}):
         open({started:?}, "w").close()
         import time as _t
-        for _ in range(300):
+        for _ in range(1500):
             if os.path.exists({release:?}):
                 break
             _t.sleep(0.02)
+        open({finished_a:?}, "w").close()
     elif os.path.exists({delay_file:?}):
+        should_fail = os.path.exists({fail_flag:?})
         with open({delay_file:?}, "r") as df:
             _d = float(df.read().strip() or "0")
         if _d > 0:
             import time as _t
-            _t.sleep(_d)"#,
+            _t.sleep(_d)
+        if should_fail:
+            print(json.dumps({{"error": "the window did not answer"}}))
+            sys.exit(1)"#,
             handoff_flag = handoff_during_close.to_string_lossy(),
             started = close_started.to_string_lossy(),
             release = close_release.to_string_lossy(),
+            finished_a = close_finished_a.to_string_lossy(),
             delay_file = close_delay_secs.to_string_lossy(),
+            fail_flag = close_fail_after_delay.to_string_lossy(),
         ),
     );
     fs::write(&mock_app, gated_app).unwrap();
@@ -1841,7 +1896,8 @@ fn watch_e2e_pre_close_race_orders_handoff_aborts_replacement_and_carries_deadli
     let mut watch_child = ChildGuard::spawn(watch_cmd);
     h.wait_for_watch_ready(Duration::from_secs(10));
 
-    // 1. Replacement during pre-close aborts A immediately without creating handoff or opening A.
+    // 1. Replacement during pre-close aborts A immediately while keeping A's in-flight close owned;
+    //    B waits for A's host close to settle before creating handoff and calling mod.open.
     let mut ask_a = StdCommand::new(herdr_veil_bin());
     h.apply_env(&mut ask_a);
     ask_a
@@ -1898,8 +1954,15 @@ fn watch_e2e_pre_close_race_orders_handoff_aborts_replacement_and_carries_deadli
     let req_a = &feed_ab[0];
     let out_a = child_a.wait_with_output().unwrap();
     assert_eq!(out_a.status.code(), Some(1));
+    // Verify B waits while A's host close is still pending, so A cannot close B late.
+    assert!(!close_finished_a.exists());
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        !h.read_actions().contains(r#""purpose": "Prompt B""#),
+        "Prompt B must wait for A's in-flight overlay.close before opening"
+    );
 
-    // Release overlay.close so B's pre-close runs cleanly and B opens.
+    // Release A's overlay.close so A settles and B opens cleanly.
     fs::write(&close_release, "go").unwrap();
     let out_b = child_b.wait_with_output().unwrap();
     assert!(
@@ -1908,13 +1971,17 @@ fn watch_e2e_pre_close_race_orders_handoff_aborts_replacement_and_carries_deadli
         String::from_utf8_lossy(&out_b.stderr)
     );
     assert_eq!(String::from_utf8(out_b.stdout).unwrap(), "b=[REDACTED]\n");
+    assert!(close_finished_a.exists());
     assert!(
         !handoff_during_close.exists(),
         "ui-request.json must not exist before pre-close completes"
     );
 
-    // 2. Request whose single deadline expires during slow pre-close times out without mod.open.
-    fs::write(&close_delay_secs, "1.25").unwrap();
+    // 2. Request whose single deadline (1s) expires BEFORE a failing slow pre-close (2s watchdog)
+    //    times out cleanly (`--timeout`), while the following request inherits the unknown close error
+    //    and fails `herdr_app_unavailable` without opening `mod.open`.
+    fs::write(&close_delay_secs, "2.0").unwrap();
+    fs::write(&close_fail_after_delay, "1").unwrap();
     let mut ask_c = StdCommand::new(herdr_veil_bin());
     h.apply_env(&mut ask_c);
     ask_c
@@ -1941,7 +2008,39 @@ fn watch_e2e_pre_close_race_orders_handoff_aborts_replacement_and_carries_deadli
     let req_c = &feed_abc[2];
     let out_c = child_c.wait_with_output().unwrap();
     assert_eq!(out_c.status.code(), Some(1));
-    assert!(c_started.elapsed() < Duration::from_secs(6));
+    assert!(
+        c_started.elapsed() < Duration::from_millis(1900),
+        "Prompt C should time out at ~1s before the 2s close error"
+    );
+
+    // Once C timed out leaving C's close in flight (which fails at 2s), D must fail rather than open.
+    fs::write(&close_delay_secs, "0").unwrap();
+    let _ = fs::remove_file(&close_fail_after_delay);
+    let mut ask_d = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut ask_d);
+    ask_d
+        .env("HC_TERMINAL_ID", "t98")
+        .args([
+            "ask",
+            "--purpose",
+            "Prompt D",
+            "--field",
+            "password",
+            "--timeout",
+            "10",
+            "--env",
+            "password=PW",
+            "--",
+            "true",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child_d = ask_d.spawn().unwrap();
+    let feed_abcd = h.wait_for_feed_req_count("t98", 4, Duration::from_secs(10));
+    let req_d = &feed_abcd[3];
+    let out_d = child_d.wait_with_output().unwrap();
+    assert_eq!(out_d.status.code(), Some(1));
 
     h.wait_until_clean(Duration::from_secs(5));
     assert!(
@@ -1955,11 +2054,21 @@ fn watch_e2e_pre_close_race_orders_handoff_aborts_replacement_and_carries_deadli
         !actions.contains(r#""purpose": "Prompt C""#),
         "expired Prompt C should not open mod.open:\n{actions}"
     );
+    assert!(
+        !actions.contains(r#""purpose": "Prompt D""#),
+        "Prompt D should not open after failed prior close:\n{actions}"
+    );
     let log = h.read_log();
     assert!(log.contains(&format!(
         "[deliver] [{req_a}] [--cancel] [--reason] [superseded]"
     )));
     assert!(log.contains(&format!("[deliver] [{req_c}] [--timeout]")));
+    assert!(!log.contains(&format!(
+        "[deliver] [{req_c}] [--cancel] [--reason] [herdr_app_unavailable]"
+    )));
+    assert!(log.contains(&format!(
+        "[deliver] [{req_d}] [--cancel] [--reason] [herdr_app_unavailable]"
+    )));
 
     watch_child.terminate();
 }
