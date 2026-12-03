@@ -1100,39 +1100,122 @@ async fn send_remote_timeout(config: &WatchConfig, machine: Option<&str>, req_id
 const HERDR_VEIL_OVERLAY_ID: &str = "mod-herdr-veil";
 const HERDR_APP_CMD_TIMEOUT: Duration = Duration::from_secs(10);
 const HERDR_APP_SHUTDOWN_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+const HERDR_APP_CLOSE_STDIO_LIMIT: usize = 64 * 1024;
 
-/// Best-effort close of any active `mod-herdr-veil` overlay in `herdr-app` (idempotent when closed).
-/// Returns `Err` only if waiting for `herdr-app` timed out (non-zero exits are ignored so older
-/// `herdr-app` builds or unavailable-UI errors flow through `mod.open`).
+async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(
+    reader: Option<R>,
+    limit: usize,
+) -> Vec<u8> {
+    let Some(mut reader) = reader else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    while let Ok(n) = reader.read(&mut buf).await {
+        if n == 0 {
+            break;
+        }
+        let avail = limit.saturating_sub(out.len());
+        if avail > 0 {
+            out.extend_from_slice(&buf[..n.min(avail)]);
+        }
+    }
+    out
+}
+
+fn extract_herdr_app_error(stdout: &[u8], stderr: &[u8]) -> String {
+    if let Ok(serde_json::Value::Object(map)) = serde_json::from_slice::<serde_json::Value>(stdout)
+        && let Some(err) = map.get("error").and_then(serde_json::Value::as_str)
+    {
+        return err.trim().to_owned();
+    }
+    let stderr_s = String::from_utf8_lossy(stderr).trim().to_owned();
+    if !stderr_s.is_empty() {
+        return stderr_s;
+    }
+    String::from_utf8_lossy(stdout).trim().to_owned()
+}
+
+fn is_unsupported_overlay_close_error(stdout: &[u8], stderr: &[u8]) -> bool {
+    let detail = extract_herdr_app_error(stdout, stderr).to_ascii_lowercase();
+    let raw_combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(stdout),
+        String::from_utf8_lossy(stderr)
+    )
+    .to_ascii_lowercase();
+    for text in [&detail, &raw_combined] {
+        if (text.contains("unknown command") && text.contains("overlay.close"))
+            || text.contains("overlay.close: unknown argument")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Closes any active `mod-herdr-veil` overlay in `herdr-app` (idempotent when absent).
+/// When `require_ack` is true (pre-close before publishing/opening a dialog), non-zero exits
+/// fail unless `herdr-app` explicitly reports `overlay.close` is unsupported on an older build.
+/// When `require_ack` is false (best-effort non-UI exit cleanup), non-zero exits are ignored.
 async fn close_herdr_app_dialog(
     herdr_app_bin: &Path,
     state_dir: &Path,
     timeout: Duration,
+    require_ack: bool,
 ) -> Result<(), WatchError> {
     let mut cmd = Command::new(herdr_app_bin);
     cmd.args(["do", "overlay.close", "--id", HERDR_VEIL_OVERLAY_ID])
         .env(STATE_DIR_ENV, state_dir)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
         .kill_on_drop(true);
-    if let Ok(mut child) = cmd.spawn()
-        && tokio::time::timeout(timeout, child.wait()).await.is_err()
-    {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        return Err(WatchError::HerdrAppFailed(
-            "timed out closing herdr-veil overlay".into(),
-        ));
+
+    if !require_ack {
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        if let Ok(mut child) = cmd.spawn()
+            && tokio::time::timeout(timeout, child.wait()).await.is_err()
+        {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(WatchError::HerdrAppFailed(
+                "timed out closing herdr-veil overlay".into(),
+            ));
+        }
+        return Ok(());
     }
-    Ok(())
+
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| WatchError::HerdrAppFailed(err.to_string()))?;
+    let out_fut = read_bounded_stream(child.stdout.take(), HERDR_APP_CLOSE_STDIO_LIMIT);
+    let err_fut = read_bounded_stream(child.stderr.take(), HERDR_APP_CLOSE_STDIO_LIMIT);
+    let wait_res = tokio::time::timeout(timeout, async {
+        tokio::join!(child.wait(), out_fut, err_fut)
+    })
+    .await;
+    let (status_res, stdout, stderr) = match wait_res {
+        Ok(tuple) => tuple,
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(WatchError::HerdrAppFailed(
+                "timed out closing herdr-veil overlay".into(),
+            ));
+        }
+    };
+    let status = status_res.map_err(|err| WatchError::HerdrAppFailed(err.to_string()))?;
+    if status.success() || is_unsupported_overlay_close_error(&stdout, &stderr) {
+        return Ok(());
+    }
+    let detail = extract_herdr_app_error(&stdout, &stderr);
+    Err(WatchError::HerdrAppFailed(format!(
+        "overlay.close exit {:?}: {detail}",
+        status.code()
+    )))
 }
 
 async fn open_herdr_app_dialog(herdr_app_bin: &Path, state_dir: &Path) -> Result<(), WatchError> {
-    // `herdr-app do mod.open --name herdr-veil` toggles `mod-herdr-veil` closed if already open.
-    // Ensure any stale or closing overlay is gone before calling `mod.open`.
-    close_herdr_app_dialog(herdr_app_bin, state_dir, HERDR_APP_CMD_TIMEOUT).await?;
-
     let mut cmd = Command::new(herdr_app_bin);
     cmd.args(["do", "mod.open", "--name", "herdr-veil"])
         .env(STATE_DIR_ENV, state_dir)
@@ -1282,8 +1365,9 @@ where
         ));
     }
 
-    let (deadline_ms, remaining) = compute_deadline_and_timeout(&meta);
-    if remaining.is_zero() {
+    let (deadline_ms, initial_remaining) = compute_deadline_and_timeout(&meta);
+    let deadline_instant = tokio::time::Instant::now() + initial_remaining;
+    if initial_remaining.is_zero() {
         send_remote_timeout(config, machine, req_id).await;
         return Ok(());
     }
@@ -1307,12 +1391,40 @@ where
         }
     }
 
+    // Close any active or loading `mod-herdr-veil` overlay BEFORE publishing `ui-request.json`
+    // so a closing/manual overlay cannot read the new descriptor and cancel it, and remain
+    // responsive to replacement/clear/shutdown while waiting on the window acknowledgement.
+    let pre_close_res = tokio::select! {
+        biased;
+        cleared_val = wait_for_cancel_signal(shutdown.as_mut(), pre_cleared.as_mut()) => {
+            return finish_aborted_request(config, machine, req_id, cleared_val).await;
+        }
+        res = close_herdr_app_dialog(
+            &config.herdr_app_bin,
+            &config.state_dir,
+            HERDR_APP_CMD_TIMEOUT,
+            true,
+        ) => res,
+    };
+    if let Err(err) = pre_close_res {
+        send_remote_cancel(config, machine, req_id, "herdr_app_unavailable").await;
+        return Err(err);
+    }
+
+    // Recheck cancellation and single request deadline after pre-close wait before handoff.
     tokio::select! {
         biased;
         cleared_val = wait_for_cancel_signal(shutdown.as_mut(), pre_cleared.as_mut()) => {
             return finish_aborted_request(config, machine, req_id, cleared_val).await;
         }
         _ = std::future::ready(()) => {}
+    }
+    if deadline_instant
+        .saturating_duration_since(tokio::time::Instant::now())
+        .is_zero()
+    {
+        send_remote_timeout(config, machine, req_id).await;
+        return Ok(());
     }
 
     let bridge = EphemeralHttpBridge::bind(req_id).await?;
@@ -1335,6 +1447,26 @@ where
     let mut handoff_guard = HandoffFileGuard::create(&config.state_dir, &descriptor)?;
     descriptor.token.zeroize();
 
+    // Recheck cancellation and deadline immediately before dispatching `mod.open`.
+    tokio::select! {
+        biased;
+        cleared_val = wait_for_cancel_signal(shutdown.as_mut(), pre_cleared.as_mut()) => {
+            drop(bridge);
+            handoff_guard.remove_now();
+            return finish_aborted_request(config, machine, req_id, cleared_val).await;
+        }
+        _ = std::future::ready(()) => {}
+    }
+    if deadline_instant
+        .saturating_duration_since(tokio::time::Instant::now())
+        .is_zero()
+    {
+        drop(bridge);
+        handoff_guard.remove_now();
+        send_remote_timeout(config, machine, req_id).await;
+        return Ok(());
+    }
+
     if let Err(err) = open_herdr_app_dialog(&config.herdr_app_bin, &config.state_dir).await {
         drop(bridge);
         handoff_guard.remove_now();
@@ -1342,11 +1474,14 @@ where
         return Err(err);
     }
 
+    // Carry the remaining setup deadline into bridge resolution instead of restarting it.
+    let remaining_for_bridge =
+        deadline_instant.saturating_duration_since(tokio::time::Instant::now());
     // `cleared_state`: None = still active, Some(false) = cleared/aborted, Some(true) = superseded.
     let cleared_state = Arc::new(std::sync::Mutex::new(None::<bool>));
     let cleared_state_w = cleared_state.clone();
     let resolution_res = bridge
-        .wait_for_resolution_with_deferred_submit_ack(remaining, async move {
+        .wait_for_resolution_with_deferred_submit_ack(remaining_for_bridge, async move {
             let cleared_val = wait_for_cancel_signal(shutdown, label_cleared.as_mut()).await;
             *cleared_state_w.lock().unwrap_or_else(|p| p.into_inner()) = cleared_val;
         })
@@ -1393,6 +1528,7 @@ where
                 &config.herdr_app_bin,
                 &config.state_dir,
                 HERDR_APP_CMD_TIMEOUT,
+                false,
             )
             .await;
             send_remote_timeout(config, machine, req_id).await;
@@ -1405,8 +1541,13 @@ where
             } else {
                 HERDR_APP_CMD_TIMEOUT
             };
-            let _ = close_herdr_app_dialog(&config.herdr_app_bin, &config.state_dir, close_timeout)
-                .await;
+            let _ = close_herdr_app_dialog(
+                &config.herdr_app_bin,
+                &config.state_dir,
+                close_timeout,
+                false,
+            )
+            .await;
             finish_aborted_request(config, machine, req_id, cleared_val).await
         }
         Err(err) => {
@@ -1414,6 +1555,7 @@ where
                 &config.herdr_app_bin,
                 &config.state_dir,
                 HERDR_APP_CMD_TIMEOUT,
+                false,
             )
             .await;
             send_remote_cancel(config, machine, req_id, "bridge_error").await;
@@ -2118,5 +2260,29 @@ mod tests {
             .await
             .unwrap();
         assert!(raw_ok.contains("200 OK"), "{raw_ok}");
+    }
+
+    #[test]
+    fn overlay_close_error_classifier_only_falls_back_on_unsupported_command() {
+        assert!(is_unsupported_overlay_close_error(
+            br#"{"error":"unknown command \"overlay.close\": see `herdr-app commands`"}"#,
+            b""
+        ));
+        assert!(is_unsupported_overlay_close_error(
+            br#"{"error":"overlay.close: unknown argument(s): id; valid arguments: none"}"#,
+            b""
+        ));
+        assert!(!is_unsupported_overlay_close_error(
+            br#"{"error":"the window did not answer"}"#,
+            b""
+        ));
+        assert!(!is_unsupported_overlay_close_error(
+            b"",
+            b"no Herdr window at /tmp/herdr-app.sock: Connection refused"
+        ));
+        assert!(!is_unsupported_overlay_close_error(
+            b"",
+            b"the window hung up"
+        ));
     }
 }

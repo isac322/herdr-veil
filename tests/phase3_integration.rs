@@ -350,6 +350,74 @@ subprocess.Popen(
         );
     }
 
+    fn wait_for_feed_req_count(&self, term: &str, count: usize, timeout: Duration) -> Vec<String> {
+        let deadline = Instant::now() + timeout;
+        let term_marker = format!(r#""terminal":"{term}""#);
+        let req_marker = r#""veil.req":""#;
+        loop {
+            let feed = fs::read_to_string(&self.feed_file).unwrap_or_default();
+            let req_ids: Vec<String> = feed
+                .lines()
+                .filter(|line| line.contains(&term_marker) && line.contains(req_marker))
+                .filter_map(|line| {
+                    let after = line.split(req_marker).nth(1)?;
+                    let id = after.split('"').next()?;
+                    (!id.is_empty()).then(|| id.to_owned())
+                })
+                .collect();
+            if req_ids.len() >= count {
+                return req_ids;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {count} feed events for {term}; feed:\n{feed}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Creates a `HERDR_VEIL_REMOTE_BIN` wrapper that rewrites `meta` `timeout_secs` (and
+    /// `expires_at_ms`) when the metadata response matches `purpose_needle`.
+    fn write_meta_timeout_override_bin(
+        &self,
+        name: &str,
+        purpose_needle: &str,
+        timeout_secs: u64,
+    ) -> PathBuf {
+        let wrapper = self.root.join(name);
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, os, subprocess, sys, time
+
+REAL = {real:?}
+PURPOSE = {purpose:?}
+OVERRIDE_SECS = {secs}
+
+proc = subprocess.run([REAL] + sys.argv[1:], stdout=subprocess.PIPE)
+stdout = proc.stdout
+if proc.returncode == 0 and len(sys.argv) >= 2 and sys.argv[1] == "meta":
+    try:
+        doc = json.loads(stdout.decode("utf-8"))
+    except Exception:
+        doc = None
+    if isinstance(doc, dict) and doc.get("purpose") == PURPOSE:
+        doc["timeout_secs"] = OVERRIDE_SECS
+        doc["expires_at_ms"] = int(time.time() * 1000) + OVERRIDE_SECS * 1000
+        stdout = json.dumps(doc).encode("utf-8")
+
+sys.stdout.buffer.write(stdout)
+sys.stdout.buffer.flush()
+sys.exit(proc.returncode)
+"#,
+            real = herdr_veil_bin().to_string_lossy(),
+            purpose = purpose_needle,
+            secs = timeout_secs,
+        );
+        fs::write(&wrapper, script).unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        wrapper
+    }
+
     fn apply_env(&self, cmd: &mut StdCommand) {
         cmd.env("HERDR_VEIL_HC_BIN", &self.hc_bin)
             .env(HERDR_APP_BIN_ENV, &self.herdr_app_bin)
@@ -1173,20 +1241,8 @@ fn watch_e2e_rapid_multi_replacement_settles_on_latest_request() {
     h.wait_for_action(r#""purpose": "Prompt A""#, Duration::from_secs(10));
 
     let child_b = spawn_ask("Prompt B", "15", &["true"]);
-    // Wait until B has published its veil.req label before firing C.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let count = h
-            .read_log()
-            .lines()
-            .filter(|l| l.contains("[label] [t91] [veil.req=req_"))
-            .count();
-        if count >= 2 {
-            break;
-        }
-        assert!(Instant::now() < deadline, "B never set veil.req");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    // Wait until B's event has actually been appended to FEED_FILE before firing C.
+    h.wait_for_feed_req_count("t91", 2, Duration::from_secs(10));
 
     let child_c = spawn_ask("Prompt C", "10", &["sh", "-c", "printf 'c=%s\\n' \"$PW\""]);
 
@@ -1216,10 +1272,14 @@ fn watch_e2e_rapid_multi_replacement_settles_on_latest_request() {
 fn watch_e2e_replaced_dialog_supports_cancel_and_timeout() {
     let h = MockWatchHarness::new("replace_cancel_to", "rules", "unused");
     h.set_rules(r#"{"A1":"stall","B1":"cancel","A2":"stall","B2":"stall"}"#);
+    // Keep B2's ask requester alive for 10s while watch sees a 1s metadata timeout for B2,
+    // ensuring watcher BridgeResolution::Timeout fires rather than requester label_cleared.
+    let b2_remote_bin = h.write_meta_timeout_override_bin("remote-b2-timeout", "B2", 1);
 
     let mut watch_cmd = StdCommand::new(herdr_veil_bin());
     h.apply_env(&mut watch_cmd);
     watch_cmd
+        .env(REMOTE_VEIL_BIN_ENV, &b2_remote_bin)
         .arg("watch")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1259,19 +1319,31 @@ fn watch_e2e_replaced_dialog_supports_cancel_and_timeout() {
     h.wait_until_clean(Duration::from_secs(5));
     assert_eq!(h.read_overlays(), "[]");
 
-    // 2. Replacement dialog B2 times out cleanly and closes its overlay.
+    // 2. Replacement dialog B2 reaches watcher deadline before requester expires.
     let a2 = spawn_ask("A2", "15");
     h.wait_for_action(r#""purpose": "A2""#, Duration::from_secs(10));
-    let b2 = spawn_ask("B2", "1");
+    let b2_started = Instant::now();
+    let b2 = spawn_ask("B2", "10");
+    let feed_reqs = h.wait_for_feed_req_count("t92", 4, Duration::from_secs(10));
+    let req_b2 = &feed_reqs[3];
     assert_eq!(a2.wait_with_output().unwrap().status.code(), Some(1));
     assert_eq!(b2.wait_with_output().unwrap().status.code(), Some(1));
+    assert!(
+        b2_started.elapsed() < Duration::from_secs(6),
+        "expected watcher 1s timeout before 10s requester deadline"
+    );
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while h.read_overlays() != "[]" && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert_eq!(h.read_overlays(), "[]");
     h.wait_until_clean(Duration::from_secs(5));
+    assert_eq!(h.read_overlays(), "[]");
+    let log = h.read_log();
+    assert!(
+        log.contains(&format!("[deliver] [{req_b2}] [--timeout]")),
+        "expected watcher timeout delivery for {req_b2}; log:\n{log}"
+    );
+    assert!(
+        !log.contains(&format!("[deliver] [{req_b2}] [--cancel]")),
+        "unexpected cancel delivery instead of timeout for {req_b2}; log:\n{log}"
+    );
     let actions = h.read_actions();
     assert!(!actions.contains("toggled_closed"), "{actions}");
     assert!(actions.contains(r#""purpose": "B1""#), "{actions}");
@@ -1461,24 +1533,16 @@ fn watch_e2e_pre_dialog_replacement_aborts_without_opening_or_retrying_old() {
         .stderr(Stdio::piped());
     let child_b = ask_b.spawn().unwrap();
 
-    let d2 = Instant::now() + Duration::from_secs(10);
-    loop {
-        let count = h
-            .read_log()
-            .lines()
-            .filter(|l| l.contains("[label] [t94] [veil.req=req_"))
-            .count();
-        if count >= 2 {
-            break;
-        }
-        assert!(Instant::now() < d2, "B never replaced label");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    let feed_reqs = h.wait_for_feed_req_count("t94", 2, Duration::from_secs(10));
+    let req_a = &feed_reqs[0];
+
+    // Keep A's metadata lookup blocked until watch aborts A on B's feed event,
+    // proving replacement cancels the in-flight setup without waiting on meta.
+    let out_a = child_a.wait_with_output().unwrap();
+    assert_eq!(out_a.status.code(), Some(1));
     fs::write(&meta_release, "1").unwrap();
 
-    let out_a = child_a.wait_with_output().unwrap();
     let out_b = child_b.wait_with_output().unwrap();
-    assert_eq!(out_a.status.code(), Some(1));
     assert!(out_b.status.success());
     assert_eq!(String::from_utf8(out_b.stdout).unwrap(), "b=[REDACTED]\n");
 
@@ -1490,6 +1554,24 @@ fn watch_e2e_pre_dialog_replacement_aborts_without_opening_or_retrying_old() {
         "Prompt A should not have opened:\n{actions}"
     );
     assert!(actions.contains(r#""purpose": "Prompt B""#), "{actions}");
+
+    let log = h.read_log();
+    let meta_calls_for_a = log
+        .lines()
+        .filter(|l| {
+            l.contains("[exec]") && l.contains("[meta]") && l.contains(&format!("[{req_a}]"))
+        })
+        .count();
+    assert_eq!(
+        meta_calls_for_a, 1,
+        "Prompt A meta should run exactly once with no retry; log:\n{log}"
+    );
+    assert!(
+        log.contains(&format!(
+            "[deliver] [{req_a}] [--cancel] [--reason] [superseded]"
+        )),
+        "expected superseded cancel for {req_a}; log:\n{log}"
+    );
 
     watch_child.terminate();
 }
@@ -1574,11 +1656,7 @@ fn watch_e2e_queued_request_after_slow_submit_close_opens_cleanly() {
         .stderr(Stdio::piped());
     let child_b = ask_b.spawn().unwrap();
 
-    let d2 = Instant::now() + Duration::from_secs(10);
-    while !h.read_log().contains("[label] [t96] [veil.req=req_") {
-        assert!(Instant::now() < d2, "B never set veil.req on t96");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    h.wait_for_feed_req_count("t96", 1, Duration::from_secs(10));
     fs::write(&submit_gate, "go").unwrap();
 
     let out_a = child_a.wait_with_output().unwrap();
@@ -1591,6 +1669,297 @@ fn watch_e2e_queued_request_after_slow_submit_close_opens_cleanly() {
     );
     assert_eq!(String::from_utf8(out_b.stdout).unwrap(), "q=[REDACTED]\n");
     assert!(!h.read_actions().contains("toggled_closed"));
+
+    watch_child.terminate();
+}
+
+#[test]
+fn watch_e2e_unacknowledged_overlay_close_aborts_without_opening_dialog() {
+    let h = MockWatchHarness::new("close_ack", "submit", "ack-secret");
+    let mode_file = h.root.join("close-mode.txt");
+    let calls_file = h.root.join("app-calls.txt");
+    let mock_app = h.root.join("mock-ack-herdr-app");
+    let orig_app = fs::read_to_string(&h.herdr_app_bin).unwrap();
+
+    let custom_app = orig_app.replace(
+        "if len(args) >= 4 and args[0] == \"do\" and args[1] == \"overlay.close\" and args[2] == \"--id\":",
+        &format!(
+            r#"if len(args) >= 4 and args[0] == "do" and args[1] == "overlay.close" and args[2] == "--id":
+    with open({mode:?}, "r") as mf:
+        cmode = mf.read().strip()
+    if cmode == "no_answer":
+        print(json.dumps({{"error": "the window did not answer"}}))
+        sys.exit(1)
+    if cmode == "unsupported":
+        print(json.dumps({{"error": 'unknown command "overlay.close": see `herdr-app commands`'}}))
+        sys.exit(1)"#,
+            mode = mode_file.to_string_lossy(),
+        ),
+    );
+    fs::write(&mock_app, custom_app).unwrap();
+    fs::set_permissions(&mock_app, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut watch_cmd = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut watch_cmd);
+    watch_cmd
+        .env(HERDR_APP_BIN_ENV, &mock_app)
+        .arg("watch")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut watch_child = ChildGuard::spawn(watch_cmd);
+    h.wait_for_watch_ready(Duration::from_secs(10));
+
+    // 1. "the window did not answer" exit 1 must abort BEFORE mod.open runs.
+    fs::write(&mode_file, "no_answer").unwrap();
+    let mut ask_fail = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut ask_fail);
+    ask_fail
+        .env("HC_TERMINAL_ID", "t97")
+        .args([
+            "ask",
+            "--purpose",
+            "Close No Answer",
+            "--field",
+            "password",
+            "--timeout",
+            "10",
+            "--env",
+            "password=PW",
+            "--",
+            "true",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out_fail = ask_fail.output().unwrap();
+    assert_eq!(out_fail.status.code(), Some(1));
+    assert!(!h.ui_request_path().exists());
+    let calls_after_fail = fs::read_to_string(&calls_file).unwrap_or_default();
+    assert!(
+        calls_after_fail.contains("do overlay.close --id mod-herdr-veil"),
+        "{calls_after_fail}"
+    );
+    assert!(
+        !calls_after_fail.contains("do mod.open"),
+        "mod.open must not be queued when overlay.close fails:\n{calls_after_fail}"
+    );
+    let log = h.read_log();
+    assert!(log.contains("[--cancel] [--reason] [herdr_app_unavailable]"));
+
+    // 2. Explicit unsupported-command reply preserves older herdr-app compatibility fallback.
+    fs::write(&mode_file, "unsupported").unwrap();
+    let mut ask_compat = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut ask_compat);
+    ask_compat
+        .env("HC_TERMINAL_ID", "t97")
+        .args([
+            "ask",
+            "--purpose",
+            "Old Herdr App Compat",
+            "--field",
+            "password",
+            "--timeout",
+            "10",
+            "--env",
+            "password=PW",
+            "--",
+            "sh",
+            "-c",
+            "printf 'ok=%s\\n' \"$PW\"",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out_compat = ask_compat.output().unwrap();
+    assert!(
+        out_compat.status.success(),
+        "compat fallback failed: stderr={}",
+        String::from_utf8_lossy(&out_compat.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(out_compat.stdout).unwrap(),
+        "ok=[REDACTED]\n"
+    );
+
+    watch_child.terminate();
+}
+
+#[test]
+fn watch_e2e_pre_close_race_orders_handoff_aborts_replacement_and_carries_deadline() {
+    let h = MockWatchHarness::new("preclose_lifecycle", "rules", "lifecycle-secret");
+    h.set_rules(r#"{"Prompt A":"submit","Prompt B":"submit","Prompt C":"submit"}"#);
+
+    let close_started = h.root.join("close-started");
+    let close_release = h.root.join("close-release");
+    let close_delay_secs = h.root.join("close-delay-secs");
+    let handoff_during_close = h.root.join("handoff-seen-during-close");
+    let mock_app = h.root.join("mock-gated-close-app");
+    let orig_app = fs::read_to_string(&h.herdr_app_bin).unwrap();
+
+    let gated_app = orig_app.replace(
+        "if len(args) >= 4 and args[0] == \"do\" and args[1] == \"overlay.close\" and args[2] == \"--id\":",
+        &format!(
+            r#"if len(args) >= 4 and args[0] == "do" and args[1] == "overlay.close" and args[2] == "--id":
+    if os.path.exists(STATE_FILE):
+        with open({handoff_flag:?}, "a") as hf:
+            hf.write("existed\n")
+    if not os.path.exists({started:?}):
+        open({started:?}, "w").close()
+        import time as _t
+        for _ in range(300):
+            if os.path.exists({release:?}):
+                break
+            _t.sleep(0.02)
+    elif os.path.exists({delay_file:?}):
+        with open({delay_file:?}, "r") as df:
+            _d = float(df.read().strip() or "0")
+        if _d > 0:
+            import time as _t
+            _t.sleep(_d)"#,
+            handoff_flag = handoff_during_close.to_string_lossy(),
+            started = close_started.to_string_lossy(),
+            release = close_release.to_string_lossy(),
+            delay_file = close_delay_secs.to_string_lossy(),
+        ),
+    );
+    fs::write(&mock_app, gated_app).unwrap();
+    fs::set_permissions(&mock_app, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Override Prompt C's metadata timeout to 1s while requester stays alive for 10s.
+    let remote_c = h.write_meta_timeout_override_bin("remote-c-timeout", "Prompt C", 1);
+
+    let mut watch_cmd = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut watch_cmd);
+    watch_cmd
+        .env(HERDR_APP_BIN_ENV, &mock_app)
+        .env(REMOTE_VEIL_BIN_ENV, &remote_c)
+        .arg("watch")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut watch_child = ChildGuard::spawn(watch_cmd);
+    h.wait_for_watch_ready(Duration::from_secs(10));
+
+    // 1. Replacement during pre-close aborts A immediately without creating handoff or opening A.
+    let mut ask_a = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut ask_a);
+    ask_a
+        .env("HC_TERMINAL_ID", "t98")
+        .args([
+            "ask",
+            "--purpose",
+            "Prompt A",
+            "--field",
+            "password",
+            "--timeout",
+            "15",
+            "--env",
+            "password=PW",
+            "--",
+            "true",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child_a = ask_a.spawn().unwrap();
+
+    let d1 = Instant::now() + Duration::from_secs(10);
+    while !close_started.exists() {
+        assert!(Instant::now() < d1, "Prompt A never reached pre-close");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let mut ask_b = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut ask_b);
+    ask_b
+        .env("HC_TERMINAL_ID", "t98")
+        .args([
+            "ask",
+            "--purpose",
+            "Prompt B",
+            "--field",
+            "password",
+            "--timeout",
+            "10",
+            "--env",
+            "password=PW",
+            "--",
+            "sh",
+            "-c",
+            "printf 'b=%s\\n' \"$PW\"",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child_b = ask_b.spawn().unwrap();
+
+    let feed_ab = h.wait_for_feed_req_count("t98", 2, Duration::from_secs(10));
+    let req_a = &feed_ab[0];
+    let out_a = child_a.wait_with_output().unwrap();
+    assert_eq!(out_a.status.code(), Some(1));
+
+    // Release overlay.close so B's pre-close runs cleanly and B opens.
+    fs::write(&close_release, "go").unwrap();
+    let out_b = child_b.wait_with_output().unwrap();
+    assert!(
+        out_b.status.success(),
+        "Prompt B failed: stderr={}",
+        String::from_utf8_lossy(&out_b.stderr)
+    );
+    assert_eq!(String::from_utf8(out_b.stdout).unwrap(), "b=[REDACTED]\n");
+    assert!(
+        !handoff_during_close.exists(),
+        "ui-request.json must not exist before pre-close completes"
+    );
+
+    // 2. Request whose single deadline expires during slow pre-close times out without mod.open.
+    fs::write(&close_delay_secs, "1.25").unwrap();
+    let mut ask_c = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut ask_c);
+    ask_c
+        .env("HC_TERMINAL_ID", "t98")
+        .args([
+            "ask",
+            "--purpose",
+            "Prompt C",
+            "--field",
+            "password",
+            "--timeout",
+            "10",
+            "--env",
+            "password=PW",
+            "--",
+            "true",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let c_started = Instant::now();
+    let child_c = ask_c.spawn().unwrap();
+    let feed_abc = h.wait_for_feed_req_count("t98", 3, Duration::from_secs(10));
+    let req_c = &feed_abc[2];
+    let out_c = child_c.wait_with_output().unwrap();
+    assert_eq!(out_c.status.code(), Some(1));
+    assert!(c_started.elapsed() < Duration::from_secs(6));
+
+    h.wait_until_clean(Duration::from_secs(5));
+    assert!(
+        !handoff_during_close.exists(),
+        "ui-request.json must never precede pre-close"
+    );
+    let actions = h.read_actions();
+    assert!(!actions.contains(r#""purpose": "Prompt A""#), "{actions}");
+    assert!(actions.contains(r#""purpose": "Prompt B""#), "{actions}");
+    assert!(
+        !actions.contains(r#""purpose": "Prompt C""#),
+        "expired Prompt C should not open mod.open:\n{actions}"
+    );
+    let log = h.read_log();
+    assert!(log.contains(&format!(
+        "[deliver] [{req_a}] [--cancel] [--reason] [superseded]"
+    )));
+    assert!(log.contains(&format!("[deliver] [{req_c}] [--timeout]")));
 
     watch_child.terminate();
 }
