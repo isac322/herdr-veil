@@ -1344,6 +1344,7 @@ class InstallerTests(unittest.TestCase):
         (s_mod / "modules" / "theme.js").write_text("export const color = '#22c55e';\n", encoding="utf-8")
         (s_mod / "modules" / "bridge.js").write_text("import { color } from './theme.js';\nexport default color;\n", encoding="utf-8")
         os.symlink("../modules/bridge.js", s_mod / "aliases" / "bridge.js")
+        os.symlink("../../../mods/herdr-veil/modules/bridge.js", s_mod / "aliases" / "reenter.js")
 
         stub_dir = self.root / "sym-stub-bin"
         stub_dir.mkdir()
@@ -1352,12 +1353,15 @@ class InstallerTests(unittest.TestCase):
             "import sys\n"
             "from pathlib import Path\n"
             "root = Path(sys.argv[2])\n"
-            "alias = root / 'aliases' / 'bridge.js'\n"
-            "if not alias.is_symlink():\n"
-            "    sys.exit(2)\n"
-            "resolved = alias.resolve(strict=True)\n"
-            "if not (resolved.parent / 'theme.js').is_file():\n"
-            "    sys.exit(3)\n",
+            "for name in ('bridge.js', 'reenter.js'):\n"
+            "    alias = root / 'aliases' / name\n"
+            "    if not alias.is_symlink():\n"
+            "        sys.exit(2)\n"
+            "    resolved = alias.resolve(strict=True)\n"
+            "    if resolved != (root / 'modules' / 'bridge.js').resolve():\n"
+            "        sys.exit(3)\n"
+            "    if not (resolved.parent / 'theme.js').is_file():\n"
+            "        sys.exit(4)\n",
             encoding="utf-8",
         )
         herdr_stub = stub_dir / "herdr-app"
@@ -1388,6 +1392,139 @@ class InstallerTests(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertTrue((s_mod / "aliases" / "bridge.js").is_symlink())
+        self.assertTrue((s_mod / "aliases" / "reenter.js").is_symlink())
+
+    @unittest.skipIf(IS_WINDOWS, "POSIX symlink fixture")
+    def test_symlink_main_js_upgrade_enospc_restores_symlink(self) -> None:
+        mod = _load_install_module()
+        sl_bin = self.root / "sl-bin"
+        sl_app = self.root / "sl-app"
+        sl_mod = sl_app.resolve() / "mods" / "herdr-veil"
+        sl_icons = sl_mod / "icons"
+        sl_mod.mkdir(parents=True, exist_ok=True)
+        external_main = self.root / "v011-main.js"
+        external_main.write_text("// symlinked-v011\n", encoding="utf-8")
+        os.symlink(str(external_main), sl_mod / "main.js")
+
+        real_copy2 = shutil.copy2
+        live_icon_copies = 0
+
+        def flaky_sym_copy2(src, dst, *args, **kwargs):
+            nonlocal live_icon_copies
+            dst_path = Path(dst)
+            if dst_path.parent.resolve() == sl_icons.resolve():
+                live_icon_copies += 1
+                if live_icon_copies == 3:
+                    raise OSError(errno.ENOSPC, "No space left on device")
+            return real_copy2(src, dst, *args, **kwargs)
+
+        mod.shutil.copy2 = flaky_sym_copy2
+        try:
+            with self.assertRaises(OSError):
+                mod.main(
+                    [
+                        "--ui-only",
+                        "--prebuilt-bin",
+                        str(self.fake_bin),
+                        "--bin-dir",
+                        str(sl_bin),
+                        "--app-home",
+                        str(sl_app),
+                        "--yes",
+                    ]
+                )
+        finally:
+            mod.shutil.copy2 = real_copy2
+
+        self.assertFalse(sl_icons.exists())
+        self.assertTrue((sl_mod / "main.js").is_symlink())
+        self.assertEqual(os.readlink(sl_mod / "main.js"), str(external_main))
+
+    def test_downgrade_stale_unlink_failure_preserves_manifest_and_restores_icons(self) -> None:
+        mod = _load_install_module()
+        dg_bin = self.root / "dg-bin"
+        dg_app = self.root / "dg-app"
+        dg_mod = dg_app.resolve() / "mods" / "herdr-veil"
+        dg_icons = dg_mod / "icons"
+
+        self.assertEqual(
+            mod.main(
+                [
+                    "--ui-only",
+                    "--prebuilt-bin",
+                    str(self.fake_bin),
+                    "--bin-dir",
+                    str(dg_bin),
+                    "--app-home",
+                    str(dg_app),
+                    "--yes",
+                ]
+            ),
+            0,
+        )
+        manifest_path = dg_bin / ".herdr-veil-install.json"
+        original_manifest_text = manifest_path.read_text(encoding="utf-8")
+        original_main = (dg_mod / "main.js").read_text(encoding="utf-8")
+
+        legacy_repo = self.root / "legacy-v011-repo"
+        (legacy_repo / "mods" / "herdr-veil").mkdir(parents=True, exist_ok=True)
+        (legacy_repo / "mods" / "herdr-veil" / "main.js").write_text("// legacy-downgrade\n", encoding="utf-8")
+        shutil.copy2(REPO_ROOT / "mods" / "herdr-veil" / "mod.json", legacy_repo / "mods" / "herdr-veil" / "mod.json")
+
+        real_unlink = Path.unlink
+        stale_unlinks = 0
+
+        def flaky_unlink(path_self, missing_ok=False):
+            nonlocal stale_unlinks
+            if path_self.parent.resolve() == dg_icons.resolve():
+                stale_unlinks += 1
+                if stale_unlinks == 2:
+                    raise PermissionError(errno.EACCES, "Permission denied")
+            return real_unlink(path_self, missing_ok=missing_ok)
+
+        real_repo_root = mod.repo_root
+        mod.repo_root = lambda: legacy_repo
+        Path.unlink = flaky_unlink
+        try:
+            with self.assertRaises(PermissionError):
+                mod.main(
+                    [
+                        "--ui-only",
+                        "--prebuilt-bin",
+                        str(self.fake_bin),
+                        "--bin-dir",
+                        str(dg_bin),
+                        "--app-home",
+                        str(dg_app),
+                        "--yes",
+                    ]
+                )
+        finally:
+            Path.unlink = real_unlink
+            mod.repo_root = real_repo_root
+
+        # Manifest must remain intact, and every previously removed icon + main.js must be restored.
+        self.assertEqual(manifest_path.read_text(encoding="utf-8"), original_manifest_text)
+        self.assertEqual((dg_mod / "main.js").read_text(encoding="utf-8"), original_main)
+        self.assertTrue((dg_icons / "alert-triangle.svg").is_file())
+        self.assertTrue((dg_icons / "x.svg").is_file())
+
+        # Upgrading with current bundle succeeds cleanly with ownership still valid.
+        self.assertEqual(
+            mod.main(
+                [
+                    "--ui-only",
+                    "--prebuilt-bin",
+                    str(self.fake_bin),
+                    "--bin-dir",
+                    str(dg_bin),
+                    "--app-home",
+                    str(dg_app),
+                    "--yes",
+                ]
+            ),
+            0,
+        )
 
 
 if __name__ == "__main__":

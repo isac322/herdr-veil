@@ -255,11 +255,7 @@ def stage_custom_entry(
         except ValueError:
             rel_in_mod = None
         if rel_in_mod is not None:
-            raw_target = os.readlink(src)
-            if os.path.isabs(raw_target):
-                link_target = str(staged_root / rel_in_mod)
-            else:
-                link_target = raw_target
+            link_target = os.path.relpath(staged_root / rel_in_mod, dst.parent)
         else:
             link_target = str(resolved)
         try:
@@ -674,8 +670,9 @@ def main(argv: list[str] | None = None) -> int:
 
         def copy_ui_file(src: Path, dst: Path) -> None:
             if dst.is_symlink():
-                backed_up_files.append((dst, None, os.readlink(dst)))
+                link_target = os.readlink(dst)
                 dst.unlink()
+                backed_up_files.append((dst, None, link_target))
             elif dst.exists():
                 assert backup_dir is not None
                 backup_dir.mkdir(parents=True, exist_ok=True)
@@ -769,10 +766,19 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"[dry-run] Would write manifest: {manifest_path}")
             else:
                 ensure_tracked_dir(manifest_path.parent)
-                atomic_write_text(manifest_path, json.dumps(manifest, indent=2) + "\n")
                 for stale_icon in stale_icons_to_unlink:
-                    if stale_icon.is_file() or stale_icon.is_symlink():
+                    if stale_icon.is_symlink():
+                        link_target = os.readlink(stale_icon)
                         stale_icon.unlink()
+                        backed_up_files.append((stale_icon, None, link_target))
+                    elif stale_icon.is_file():
+                        assert backup_dir is not None
+                        backup_dir.mkdir(parents=True, exist_ok=True)
+                        backup_path = backup_dir / f"{len(backed_up_files)}-{stale_icon.name}"
+                        shutil.copy2(stale_icon, backup_path)
+                        stale_icon.unlink()
+                        backed_up_files.append((stale_icon, backup_path, None))
+                atomic_write_text(manifest_path, json.dumps(manifest, indent=2) + "\n")
         except BaseException:
             for created_file in reversed(created_ui_files):
                 try:
@@ -782,9 +788,9 @@ def main(argv: list[str] | None = None) -> int:
                     pass
             for orig_dst, backup_path, link_target in reversed(backed_up_files):
                 try:
-                    if orig_dst.is_symlink():
-                        orig_dst.unlink(missing_ok=True)
                     if link_target is not None:
+                        if orig_dst.is_symlink() or orig_dst.is_file():
+                            orig_dst.unlink(missing_ok=True)
                         os.symlink(link_target, orig_dst)
                     elif backup_path is not None:
                         try:
