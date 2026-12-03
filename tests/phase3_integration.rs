@@ -2101,6 +2101,8 @@ sys.exit(proc.returncode)
     let out_f = child_f.wait_with_output().unwrap();
     assert_eq!(out_f.status.code(), Some(1));
 
+    // Changing socket permissions (ctime) must not falsely retire the live host for successor G.
+    fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
     let child_g = spawn_prompt("Prompt G", &["true"]);
     let feed_g = h.wait_for_feed_req_count("t98", 7, Duration::from_secs(10));
     let req_g = &feed_g[6];
