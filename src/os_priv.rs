@@ -251,6 +251,178 @@ pub fn process_controlling_tty(pid: u32) -> Option<u64> {
     }
 }
 
+/// Process identity captured from a control-socket peer connection to detect whether
+/// that exact peer process has exited (immune to socket inode reuse and PID recycling).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerProcessIdentity {
+    #[cfg(unix)]
+    pid: i32,
+    #[cfg(unix)]
+    start_time: Option<u128>,
+    #[cfg(windows)]
+    pid: u32,
+    #[cfg(windows)]
+    creation_time: Option<(u32, u32)>,
+    already_exited: bool,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnixProcessState {
+    Alive(Option<u128>),
+    Exited,
+}
+
+#[cfg(unix)]
+fn probe_unix_process_state(pid: i32) -> UnixProcessState {
+    if pid <= 0 {
+        return UnixProcessState::Exited;
+    }
+    // SAFETY: `kill(pid, 0)` delivers no signal and only queries process table existence.
+    let rc = unsafe { libc::kill(pid, 0) };
+    if rc == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+        return UnixProcessState::Exited;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        match fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => {
+                if let Some((_, after_comm)) = stat.rsplit_once(')') {
+                    let mut fields = after_comm.split_whitespace();
+                    let state = fields.next();
+                    if matches!(state, Some("Z" | "X")) {
+                        return UnixProcessState::Exited;
+                    }
+                    // Field 3 (`state`) was consumed above, so field 22 (`starttime`) is 18 items later.
+                    if let Some(starttime) = fields.nth(18).and_then(|v| v.parse::<u128>().ok()) {
+                        return UnixProcessState::Alive(Some(starttime));
+                    }
+                }
+                UnixProcessState::Alive(None)
+            }
+            Err(_) => {
+                // `/proc/<pid>/stat` can fail with `ENOENT` both when `pid` exits mid-probe
+                // (`ESRCH`) and in a Linux chroot without procfs mounted (where `kill` still
+                // succeeds). Re-check `kill(pid, 0)` before concluding exit.
+                // SAFETY: `kill(pid, 0)` delivers no signal and only queries PID existence.
+                let recheck = unsafe { libc::kill(pid, 0) };
+                if recheck == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                    UnixProcessState::Exited
+                } else {
+                    UnixProcessState::Alive(None)
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        const MACOS_SZOMB: u32 = 5;
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = i32::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).unwrap_or(0);
+        // SAFETY: `info` is writable and `size` matches `sizeof(proc_bsdinfo)`.
+        let written = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                std::ptr::addr_of_mut!(info).cast(),
+                size,
+            )
+        };
+        if written <= 0 {
+            if io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                return UnixProcessState::Exited;
+            }
+            return UnixProcessState::Alive(None);
+        }
+        if written == size {
+            if info.pbi_status == MACOS_SZOMB {
+                return UnixProcessState::Exited;
+            }
+            let stamp =
+                (u128::from(info.pbi_start_tvsec) << 64) | u128::from(info.pbi_start_tvusec);
+            return UnixProcessState::Alive(Some(stamp));
+        }
+        UnixProcessState::Alive(None)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        UnixProcessState::Alive(None)
+    }
+}
+
+impl PeerProcessIdentity {
+    /// Captures the current identity of Unix peer `pid` from a connected socket credential.
+    #[cfg(unix)]
+    pub fn capture_unix_peer(pid: i32) -> Self {
+        match probe_unix_process_state(pid) {
+            UnixProcessState::Exited => Self {
+                pid,
+                start_time: None,
+                already_exited: true,
+            },
+            UnixProcessState::Alive(start_time) => Self {
+                pid,
+                start_time,
+                already_exited: false,
+            },
+        }
+    }
+
+    /// Captures the current identity of Windows peer `pid` from `SIO_AF_UNIX_GETPEERPID`.
+    #[cfg(windows)]
+    pub fn capture_windows_peer(pid: u32) -> Self {
+        match windows_peer::probe_windows_process_state(pid) {
+            windows_peer::WinProcessState::Exited => Self {
+                pid,
+                creation_time: None,
+                already_exited: true,
+            },
+            windows_peer::WinProcessState::Alive(creation_time) => Self {
+                pid,
+                creation_time,
+                already_exited: false,
+            },
+        }
+    }
+
+    /// Returns `true` when the originally captured process is proven to have terminated.
+    pub fn has_exited(&self) -> bool {
+        if self.already_exited {
+            return true;
+        }
+        #[cfg(unix)]
+        {
+            match probe_unix_process_state(self.pid) {
+                UnixProcessState::Exited => true,
+                UnixProcessState::Alive(now_start) => match (self.start_time, now_start) {
+                    (Some(before), Some(now)) => before != now,
+                    _ => false,
+                },
+            }
+        }
+        #[cfg(windows)]
+        {
+            match windows_peer::probe_windows_process_state(self.pid) {
+                windows_peer::WinProcessState::Exited => true,
+                windows_peer::WinProcessState::Alive(now_ct) => {
+                    match (self.creation_time, now_ct) {
+                        (Some(before), Some(now)) => before != now,
+                        _ => false,
+                    }
+                }
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            false
+        }
+    }
+}
+
 /// Writes `bytes` to terminal `fd` in one `write` with `SIGTTOU` blocked for the calling
 /// thread only, so a background process group with `TOSTOP` is never stopped by it (Linux and
 /// XNU allow the write when the signal is blocked). The previous signal mask is restored
@@ -1930,5 +2102,746 @@ mod platform_win {
             return Err(io::Error::from_raw_os_error(status as i32));
         }
         Ok(())
+    }
+}
+
+#[cfg(windows)]
+pub use windows_peer::{WinControlSocketOutcome, win_af_unix_send_line};
+
+#[cfg(windows)]
+mod windows_peer {
+    use std::ffi::c_void;
+    use std::mem::{size_of, zeroed};
+    use std::path::Path;
+    use std::ptr;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, GetLastError, HANDLE,
+        STILL_ACTIVE, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::Networking::WinSock::{
+        AF_UNIX, FD_SET, FIONBIO, INVALID_SOCKET, SIO_AF_UNIX_GETPEERPID, SO_ERROR, SOCK_STREAM,
+        SOCKADDR, SOCKADDR_UN, SOCKET, SOCKET_ERROR, SOL_SOCKET, TIMEVAL,
+        WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED, WSADATA, WSAEALREADY, WSAECONNREFUSED,
+        WSAEINPROGRESS, WSAEWOULDBLOCK, WSAGetLastError, WSAIoctl, WSASocketW, WSAStartup,
+        closesocket, connect, getsockopt, ioctlsocket, recv, select, send,
+    };
+    use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        WaitForSingleObject,
+    };
+
+    use super::PeerProcessIdentity;
+
+    const MAX_REPLY_BYTES: usize = 64 * 1024;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum WinProcessState {
+        Alive(Option<(u32, u32)>),
+        Exited,
+    }
+
+    struct OwnedProcHandle(HANDLE);
+    impl Drop for OwnedProcHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is an open Win32 process handle owned by `OwnedProcHandle`.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct OwnedSocket(SOCKET);
+    impl Drop for OwnedSocket {
+        fn drop(&mut self) {
+            if self.0 != INVALID_SOCKET {
+                // SAFETY: `self.0` is a valid Winsock socket owned by `OwnedSocket`.
+                unsafe {
+                    let _ = closesocket(self.0);
+                }
+            }
+        }
+    }
+
+    fn ensure_winsock_initialized() -> bool {
+        static INIT: OnceLock<bool> = OnceLock::new();
+        *INIT.get_or_init(|| {
+            // SAFETY: `WSADATA` is plain data and `WSAStartup` initializes Winsock 2.2 once.
+            unsafe {
+                let mut data: WSADATA = zeroed();
+                WSAStartup(0x0202, &raw mut data) == 0
+            }
+        })
+    }
+
+    pub(super) fn probe_windows_process_state(pid: u32) -> WinProcessState {
+        if pid == 0 {
+            return WinProcessState::Exited;
+        }
+        // SAFETY: `OpenProcess` takes plain integer flags and returns NULL or an owned handle.
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid) };
+        if raw.is_null() {
+            // SAFETY: `GetLastError` reads thread-local Win32 error after failed `OpenProcess`.
+            let err = unsafe { GetLastError() };
+            if err == ERROR_ACCESS_DENIED {
+                return WinProcessState::Alive(None);
+            }
+            if err == ERROR_INVALID_PARAMETER {
+                return WinProcessState::Exited;
+            }
+            return WinProcessState::Alive(None);
+        }
+        let handle = OwnedProcHandle(raw);
+
+        // SAFETY: `handle.0` is a valid handle opened with `SYNCHRONIZE`.
+        if unsafe { WaitForSingleObject(handle.0, 0) } == WAIT_OBJECT_0 {
+            return WinProcessState::Exited;
+        }
+
+        let mut exit_code: u32 = 0;
+        // SAFETY: `handle.0` is valid with `PROCESS_QUERY_LIMITED_INFORMATION`.
+        if unsafe { GetExitCodeProcess(handle.0, &raw mut exit_code) } != 0
+            && exit_code != STILL_ACTIVE.cast_unsigned()
+        {
+            return WinProcessState::Exited;
+        }
+
+        let mut creation: FILETIME = unsafe { zeroed() };
+        let mut exit: FILETIME = unsafe { zeroed() };
+        let mut kernel: FILETIME = unsafe { zeroed() };
+        let mut user: FILETIME = unsafe { zeroed() };
+        // SAFETY: All four `FILETIME` pointers point to initialized stack storage.
+        let times_ok = unsafe {
+            GetProcessTimes(
+                handle.0,
+                &raw mut creation,
+                &raw mut exit,
+                &raw mut kernel,
+                &raw mut user,
+            )
+        };
+        if times_ok != 0 {
+            WinProcessState::Alive(Some((creation.dwLowDateTime, creation.dwHighDateTime)))
+        } else {
+            WinProcessState::Alive(None)
+        }
+    }
+
+    /// Outcome of sending one JSON control line directly over `herdr-app.sock` on Windows.
+    pub enum WinControlSocketOutcome {
+        NoWindow,
+        WouldBlock,
+        Replied {
+            peer: Option<PeerProcessIdentity>,
+            line: String,
+        },
+        HungUpOrFailed {
+            peer: Option<PeerProcessIdentity>,
+            detail: String,
+        },
+    }
+
+    enum PollReady {
+        Ready,
+        Failed(i32),
+        TimedOut,
+        Cancelled,
+    }
+
+    fn poll_socket_ready(
+        sock: SOCKET,
+        want_write: bool,
+        check_connect_error: bool,
+        deadline: Instant,
+        cancel: &AtomicBool,
+    ) -> PollReady {
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return PollReady::Cancelled;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return PollReady::TimedOut;
+            }
+            let slice = deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(25));
+            let usec = i32::try_from(slice.as_micros().clamp(1_000, 25_000)).unwrap_or(25_000);
+            let tv = TIMEVAL {
+                tv_sec: 0,
+                tv_usec: usec,
+            };
+            let mut rset = FD_SET {
+                fd_count: u32::from(!want_write),
+                fd_array: [0; 64],
+            };
+            let mut wset = FD_SET {
+                fd_count: u32::from(want_write),
+                fd_array: [0; 64],
+            };
+            let mut eset = FD_SET {
+                fd_count: u32::from(check_connect_error),
+                fd_array: [0; 64],
+            };
+            if !want_write {
+                rset.fd_array[0] = sock;
+            } else {
+                wset.fd_array[0] = sock;
+            }
+            if check_connect_error {
+                eset.fd_array[0] = sock;
+            }
+            // SAFETY: Valid `FD_SET` and `TIMEVAL` pointers for one nonblocking Winsock socket.
+            let rc = unsafe {
+                select(
+                    0,
+                    if want_write {
+                        ptr::null_mut()
+                    } else {
+                        &raw mut rset
+                    },
+                    if want_write {
+                        &raw mut wset
+                    } else {
+                        ptr::null_mut()
+                    },
+                    if check_connect_error {
+                        &raw mut eset
+                    } else {
+                        ptr::null_mut()
+                    },
+                    &raw const tv,
+                )
+            };
+            if rc < 0 {
+                // SAFETY: Reads last Winsock error on current thread.
+                return PollReady::Failed(unsafe { WSAGetLastError() });
+            }
+            if rc > 0 {
+                if check_connect_error {
+                    let mut so_err: i32 = 0;
+                    let mut optlen: i32 = i32::try_from(size_of::<i32>()).unwrap_or(4);
+                    // SAFETY: `so_err` is writable `i32` (`optlen` bytes).
+                    let gs = unsafe {
+                        getsockopt(
+                            sock,
+                            SOL_SOCKET,
+                            SO_ERROR,
+                            (&raw mut so_err).cast::<u8>(),
+                            &raw mut optlen,
+                        )
+                    };
+                    if gs == SOCKET_ERROR {
+                        // SAFETY: Reads last Winsock error on current thread.
+                        return PollReady::Failed(unsafe { WSAGetLastError() });
+                    }
+                    if so_err != 0 {
+                        return PollReady::Failed(so_err);
+                    }
+                }
+                return PollReady::Ready;
+            }
+        }
+    }
+
+    type WinPeerIoctlDiag = (i32, i32, u32, u32);
+
+    fn build_win_sockaddr_un(path: &Path) -> Option<(SOCKADDR_UN, i32)> {
+        let path_str = path.to_str()?;
+        let path_bytes = path_str.as_bytes();
+        // `SOCKADDR_UN::sun_path` holds 108 bytes including the trailing NUL byte.
+        if path_bytes.is_empty() || path_bytes.len() >= 108 || path_bytes.contains(&0) {
+            return None;
+        }
+        let mut addr = SOCKADDR_UN {
+            sun_family: AF_UNIX,
+            sun_path: [0; 108],
+        };
+        for (dst, &byte) in addr.sun_path.iter_mut().zip(path_bytes.iter()) {
+            *dst = i8::from_ne_bytes([byte]);
+        }
+        let addr_len =
+            i32::try_from(std::mem::offset_of!(SOCKADDR_UN, sun_path) + path_bytes.len() + 1)
+                .ok()?;
+        Some((addr, addr_len))
+    }
+
+    fn refresh_win_peer_identity(
+        sock: SOCKET,
+        peer: &mut Option<PeerProcessIdentity>,
+        last_diag: &mut Option<WinPeerIoctlDiag>,
+    ) {
+        if peer.is_some() {
+            return;
+        }
+        let mut peer_pid: u32 = 0;
+        let mut bytes_returned: u32 = 0;
+        // SAFETY: `peer_pid` is writable `u32` (4 bytes) and `bytes_returned` receives output size.
+        let ioctl_rc = unsafe {
+            WSAIoctl(
+                sock,
+                SIO_AF_UNIX_GETPEERPID,
+                ptr::null(),
+                0,
+                (&raw mut peer_pid).cast::<c_void>(),
+                u32::try_from(size_of::<u32>()).unwrap_or(4),
+                &raw mut bytes_returned,
+                ptr::null_mut(),
+                None,
+            )
+        };
+        // Windows `afunix.sys` can return `0` and write `peer_pid` while leaving `bytes_returned == 0`.
+        if ioctl_rc == 0 && (bytes_returned == 0 || bytes_returned == 4) && peer_pid != 0 {
+            *peer = Some(PeerProcessIdentity::capture_windows_peer(peer_pid));
+        } else {
+            // SAFETY: Reads last Winsock error on current thread immediately after `WSAIoctl`.
+            let err = unsafe { WSAGetLastError() };
+            *last_diag = Some((ioctl_rc, err, bytes_returned, peer_pid));
+        }
+    }
+
+    /// Connects to an `AF_UNIX` `herdr-app.sock`, captures peer PID via `SIO_AF_UNIX_GETPEERPID`,
+    /// writes `line`, and reads one newline-delimited response under a single cancellable `deadline`.
+    pub fn win_af_unix_send_line(
+        path: &Path,
+        line: &[u8],
+        deadline: Instant,
+        cancel: &AtomicBool,
+    ) -> WinControlSocketOutcome {
+        win_af_unix_send_line_inner(path, line, deadline, cancel).0
+    }
+
+    fn win_af_unix_send_line_inner(
+        path: &Path,
+        line: &[u8],
+        deadline: Instant,
+        cancel: &AtomicBool,
+    ) -> (WinControlSocketOutcome, Option<WinPeerIoctlDiag>) {
+        if cancel.load(Ordering::Acquire) {
+            return (
+                WinControlSocketOutcome::HungUpOrFailed {
+                    peer: None,
+                    detail: "overlay.close cancelled".to_owned(),
+                },
+                None,
+            );
+        }
+        if !path.exists() {
+            return (WinControlSocketOutcome::NoWindow, None);
+        }
+        let Some((addr, addr_len)) = build_win_sockaddr_un(path) else {
+            return (WinControlSocketOutcome::NoWindow, None);
+        };
+        if !ensure_winsock_initialized() {
+            return (WinControlSocketOutcome::NoWindow, None);
+        }
+
+        // SAFETY: Winsock was initialized above; `WSASocketW` creates an overlapped, non-inheritable
+        // `AF_UNIX` stream socket (avoiding synchronous NT file-object lock contention).
+        let raw_sock = unsafe {
+            WSASocketW(
+                i32::from(AF_UNIX),
+                SOCK_STREAM,
+                0,
+                ptr::null(),
+                0,
+                WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT,
+            )
+        };
+        if raw_sock == INVALID_SOCKET {
+            return (WinControlSocketOutcome::NoWindow, None);
+        }
+        let sock = OwnedSocket(raw_sock);
+
+        let mut nonblocking: u32 = 1;
+        // SAFETY: `nonblocking` points to a 4-byte `u_long` enabling `FIONBIO`.
+        if unsafe { ioctlsocket(sock.0, FIONBIO, &raw mut nonblocking) } == SOCKET_ERROR {
+            return (WinControlSocketOutcome::NoWindow, None);
+        }
+
+        // SAFETY: `addr` is a properly initialized `SOCKADDR_UN` of `addr_len` bytes.
+        let conn_rc = unsafe { connect(sock.0, (&raw const addr).cast::<SOCKADDR>(), addr_len) };
+        if conn_rc == SOCKET_ERROR {
+            // SAFETY: Reads last Winsock error on the current thread.
+            let err = unsafe { WSAGetLastError() };
+            match err {
+                WSAEWOULDBLOCK | WSAEINPROGRESS | WSAEALREADY => {
+                    let connect_deadline =
+                        deadline.min(Instant::now() + Duration::from_millis(200));
+                    match poll_socket_ready(sock.0, true, true, connect_deadline, cancel) {
+                        PollReady::Ready => {}
+                        PollReady::TimedOut => return (WinControlSocketOutcome::WouldBlock, None),
+                        PollReady::Cancelled => {
+                            return (
+                                WinControlSocketOutcome::HungUpOrFailed {
+                                    peer: None,
+                                    detail: "overlay.close cancelled".to_owned(),
+                                },
+                                None,
+                            );
+                        }
+                        PollReady::Failed(_) => return (WinControlSocketOutcome::NoWindow, None),
+                    }
+                }
+                WSAECONNREFUSED => return (WinControlSocketOutcome::NoWindow, None),
+                _ => return (WinControlSocketOutcome::NoWindow, None),
+            }
+        }
+
+        let mut peer = None;
+        let mut last_diag = None;
+        refresh_win_peer_identity(sock.0, &mut peer, &mut last_diag);
+
+        let mut sent = 0usize;
+        while sent < line.len() {
+            let chunk = &line[sent..];
+            let chunk_len = i32::try_from(chunk.len()).unwrap_or(i32::MAX);
+            // SAFETY: `chunk` is valid for `chunk_len` bytes.
+            let n = unsafe { send(sock.0, chunk.as_ptr(), chunk_len, 0) };
+            if n > 0 {
+                sent += usize::try_from(n).unwrap_or(0);
+                refresh_win_peer_identity(sock.0, &mut peer, &mut last_diag);
+                continue;
+            }
+            if n == 0 {
+                return (
+                    WinControlSocketOutcome::HungUpOrFailed {
+                        peer,
+                        detail: "overlay.close socket write failed".to_owned(),
+                    },
+                    last_diag,
+                );
+            }
+            // SAFETY: Reads last Winsock error on the current thread.
+            let err = unsafe { WSAGetLastError() };
+            if err == WSAEWOULDBLOCK {
+                match poll_socket_ready(sock.0, true, false, deadline, cancel) {
+                    PollReady::Ready => continue,
+                    PollReady::TimedOut => {
+                        refresh_win_peer_identity(sock.0, &mut peer, &mut last_diag);
+                        return (
+                            WinControlSocketOutcome::HungUpOrFailed {
+                                peer,
+                                detail: "timed out waiting to write overlay.close".to_owned(),
+                            },
+                            last_diag,
+                        );
+                    }
+                    PollReady::Cancelled => {
+                        refresh_win_peer_identity(sock.0, &mut peer, &mut last_diag);
+                        return (
+                            WinControlSocketOutcome::HungUpOrFailed {
+                                peer,
+                                detail: "overlay.close cancelled".to_owned(),
+                            },
+                            last_diag,
+                        );
+                    }
+                    PollReady::Failed(e) => {
+                        return (
+                            WinControlSocketOutcome::HungUpOrFailed {
+                                peer,
+                                detail: format!("overlay.close socket write error {e}"),
+                            },
+                            last_diag,
+                        );
+                    }
+                }
+            }
+            return (
+                WinControlSocketOutcome::HungUpOrFailed {
+                    peer,
+                    detail: format!("overlay.close socket write error {err}"),
+                },
+                last_diag,
+            );
+        }
+
+        let mut buf = Vec::with_capacity(256);
+        let mut chunk = [0u8; 1024];
+        loop {
+            // SAFETY: `chunk` is a writable 1024-byte buffer.
+            let n = unsafe {
+                recv(
+                    sock.0,
+                    chunk.as_mut_ptr(),
+                    i32::try_from(chunk.len()).unwrap_or(1024),
+                    0,
+                )
+            };
+            if n == 0 {
+                refresh_win_peer_identity(sock.0, &mut peer, &mut last_diag);
+                return (
+                    WinControlSocketOutcome::HungUpOrFailed {
+                        peer,
+                        detail: "the window hung up".to_owned(),
+                    },
+                    last_diag,
+                );
+            }
+            if n > 0 {
+                refresh_win_peer_identity(sock.0, &mut peer, &mut last_diag);
+                let len = usize::try_from(n).unwrap_or(0);
+                let slice = &chunk[..len];
+                if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
+                    if buf.len() + pos > MAX_REPLY_BYTES {
+                        return (
+                            WinControlSocketOutcome::HungUpOrFailed {
+                                peer,
+                                detail: "overlay.close reply exceeded size limit".to_owned(),
+                            },
+                            last_diag,
+                        );
+                    }
+                    buf.extend_from_slice(&slice[..pos]);
+                    break;
+                }
+                if buf.len() + slice.len() > MAX_REPLY_BYTES {
+                    return (
+                        WinControlSocketOutcome::HungUpOrFailed {
+                            peer,
+                            detail: "overlay.close reply exceeded size limit".to_owned(),
+                        },
+                        last_diag,
+                    );
+                }
+                buf.extend_from_slice(slice);
+                continue;
+            }
+            // SAFETY: Reads last Winsock error on the current thread.
+            let err = unsafe { WSAGetLastError() };
+            if err == WSAEWOULDBLOCK {
+                refresh_win_peer_identity(sock.0, &mut peer, &mut last_diag);
+                match poll_socket_ready(sock.0, false, false, deadline, cancel) {
+                    PollReady::Ready => {
+                        refresh_win_peer_identity(sock.0, &mut peer, &mut last_diag);
+                        continue;
+                    }
+                    PollReady::TimedOut => {
+                        refresh_win_peer_identity(sock.0, &mut peer, &mut last_diag);
+                        return (
+                            WinControlSocketOutcome::HungUpOrFailed {
+                                peer,
+                                detail: "timed out waiting for overlay.close socket reply"
+                                    .to_owned(),
+                            },
+                            last_diag,
+                        );
+                    }
+                    PollReady::Cancelled => {
+                        refresh_win_peer_identity(sock.0, &mut peer, &mut last_diag);
+                        return (
+                            WinControlSocketOutcome::HungUpOrFailed {
+                                peer,
+                                detail: "overlay.close cancelled".to_owned(),
+                            },
+                            last_diag,
+                        );
+                    }
+                    PollReady::Failed(e) => {
+                        return (
+                            WinControlSocketOutcome::HungUpOrFailed {
+                                peer,
+                                detail: format!("overlay.close socket read error {e}"),
+                            },
+                            last_diag,
+                        );
+                    }
+                }
+            }
+            return (
+                WinControlSocketOutcome::HungUpOrFailed {
+                    peer,
+                    detail: format!("overlay.close socket read error {err}"),
+                },
+                last_diag,
+            );
+        }
+
+        let reply = String::from_utf8_lossy(&buf).into_owned();
+        (
+            WinControlSocketOutcome::Replied { peer, line: reply },
+            last_diag,
+        )
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::fs;
+        use std::path::PathBuf;
+        use std::process::Command;
+        use std::sync::Arc;
+        use windows_sys::Win32::Networking::WinSock::{
+            SO_RCVTIMEO, accept, bind, listen, setsockopt,
+        };
+
+        #[test]
+        fn windows_peer_identity_detects_child_exit_and_live_self() {
+            let self_id = PeerProcessIdentity::capture_windows_peer(std::process::id());
+            assert!(!self_id.has_exited());
+
+            let mut child = Command::new("cmd")
+                .args(["/C", "exit", "0"])
+                .spawn()
+                .expect("spawn cmd child");
+            let child_id = child.id();
+            let status = child.wait().expect("wait cmd child");
+            assert!(status.success());
+
+            let exited = PeerProcessIdentity::capture_windows_peer(child_id);
+            assert!(exited.has_exited());
+        }
+
+        #[test]
+        fn win_af_unix_send_line_captures_peer_pid_and_aborts_promptly_on_cancel() {
+            assert!(ensure_winsock_initialized());
+            let dir_name = format!("hv-win-uds-{}", std::process::id());
+            let candidate_dir = std::env::temp_dir().join(&dir_name);
+            let dir = if build_win_sockaddr_un(&candidate_dir.join("herdr-app.sock")).is_some() {
+                candidate_dir
+            } else {
+                PathBuf::from(r"C:\Temp").join(&dir_name)
+            };
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let sock_path = dir.join("herdr-app.sock");
+            let (addr, addr_len) = build_win_sockaddr_un(&sock_path)
+                .expect("fixture AF_UNIX socket path must fit inside SOCKADDR_UN::sun_path");
+
+            // SAFETY: Valid `AF_UNIX` stream socket for test server.
+            let raw_srv = unsafe {
+                WSASocketW(
+                    i32::from(AF_UNIX),
+                    SOCK_STREAM,
+                    0,
+                    ptr::null(),
+                    0,
+                    WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT,
+                )
+            };
+            assert_ne!(raw_srv, INVALID_SOCKET);
+            let srv = OwnedSocket(raw_srv);
+            assert_eq!(
+                unsafe { bind(srv.0, (&raw const addr).cast::<SOCKADDR>(), addr_len) },
+                0
+            );
+            assert_eq!(unsafe { listen(srv.0, 4) }, 0);
+
+            let (req_seen_tx, req_seen_rx) = std::sync::mpsc::channel::<()>();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let srv_fd = srv.0;
+            let srv_thread = std::thread::spawn(move || {
+                let rcv_timeout_ms: u32 = 5_000;
+                // Conn 1: return JSON reply immediately.
+                let c1 = OwnedSocket(unsafe { accept(srv_fd, ptr::null_mut(), ptr::null_mut()) });
+                assert_ne!(c1.0, INVALID_SOCKET);
+                // SAFETY: `rcv_timeout_ms` is a 4-byte `DWORD` timeout in milliseconds.
+                unsafe {
+                    let _ = setsockopt(
+                        c1.0,
+                        SOL_SOCKET,
+                        SO_RCVTIMEO,
+                        (&raw const rcv_timeout_ms).cast::<u8>(),
+                        4,
+                    );
+                }
+                let mut rbuf = [0u8; 256];
+                let mut seen1 = Vec::new();
+                while !seen1.contains(&b'\n') {
+                    let n = unsafe { recv(c1.0, rbuf.as_mut_ptr(), 256, 0) };
+                    assert!(n > 0, "c1 recv failed: {n}");
+                    seen1.extend_from_slice(&rbuf[..usize::try_from(n).unwrap()]);
+                }
+                let reply = b"{\"ok\":true}\n";
+                let _ =
+                    unsafe { send(c1.0, reply.as_ptr(), i32::try_from(reply.len()).unwrap(), 0) };
+                drop(c1);
+
+                // Conn 2: read full request, notify test, and keep `c2` open until client cancels.
+                let c2 = OwnedSocket(unsafe { accept(srv_fd, ptr::null_mut(), ptr::null_mut()) });
+                assert_ne!(c2.0, INVALID_SOCKET);
+                // SAFETY: `rcv_timeout_ms` is a 4-byte `DWORD` timeout in milliseconds.
+                unsafe {
+                    let _ = setsockopt(
+                        c2.0,
+                        SOL_SOCKET,
+                        SO_RCVTIMEO,
+                        (&raw const rcv_timeout_ms).cast::<u8>(),
+                        4,
+                    );
+                }
+                let mut tmp = [0u8; 256];
+                let mut seen = Vec::new();
+                while !seen.contains(&b'\n') {
+                    let n = unsafe { recv(c2.0, tmp.as_mut_ptr(), 256, 0) };
+                    assert!(n > 0, "c2 recv failed: {n}");
+                    seen.extend_from_slice(&tmp[..usize::try_from(n).unwrap()]);
+                }
+                let _ = req_seen_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                drop(c2);
+            });
+
+            // 1. Live reply captures peer PID cleanly.
+            let cancel1 = AtomicBool::new(false);
+            let (out1, diag1) = win_af_unix_send_line_inner(
+                &sock_path,
+                b"{\"do\":\"overlay.close\"}\n",
+                Instant::now() + Duration::from_secs(5),
+                &cancel1,
+            );
+            match out1 {
+                WinControlSocketOutcome::Replied { peer, line } => {
+                    let peer = peer.unwrap_or_else(|| {
+                        panic!("peer PID should be captured; last WSAIoctl={diag1:?}")
+                    });
+                    assert!(!peer.has_exited());
+                    assert_eq!(line.trim(), "{\"ok\":true}");
+                }
+                _ => panic!("expected Replied from Winsock AF_UNIX server"),
+            }
+
+            // 2. Cancelling stops a hung silent read promptly without waiting 5s, while `c2` stays open.
+            let cancel2 = Arc::new(AtomicBool::new(false));
+            let cancel2_trigger = Arc::clone(&cancel2);
+            let canceller = std::thread::spawn(move || {
+                req_seen_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("server should observe Conn 2 request");
+                std::thread::sleep(Duration::from_millis(50));
+                cancel2_trigger.store(true, Ordering::Release);
+            });
+            let t0 = Instant::now();
+            let (out2, diag2) = win_af_unix_send_line_inner(
+                &sock_path,
+                b"{\"do\":\"overlay.close\"}\n",
+                Instant::now() + Duration::from_secs(5),
+                &cancel2,
+            );
+            assert!(t0.elapsed() < Duration::from_secs(1));
+            match out2 {
+                WinControlSocketOutcome::HungUpOrFailed { peer, detail } => {
+                    assert!(
+                        peer.is_some(),
+                        "expected cancellation outcome with captured peer; last WSAIoctl={diag2:?}"
+                    );
+                    assert_eq!(detail, "overlay.close cancelled");
+                }
+                _ => panic!("expected cancellation outcome with captured peer"),
+            }
+
+            let _ = release_tx.send(());
+            canceller.join().unwrap();
+            srv_thread.join().unwrap();
+            drop(srv);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }
