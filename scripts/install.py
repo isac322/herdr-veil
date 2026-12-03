@@ -785,6 +785,17 @@ def main(argv: list[str] | None = None) -> int:
                         shutil.copy2(stale_icon, backup_path)
                         backed_up_files.append((stale_icon, backup_path, None))
                         stale_icon.unlink()
+                if install_ui:
+                    if manifest_path.is_symlink():
+                        backed_up_files.append((manifest_path, None, os.readlink(manifest_path)))
+                    elif manifest_path.is_file():
+                        assert backup_dir is not None
+                        backup_dir.mkdir(parents=True, exist_ok=True)
+                        manifest_backup = backup_dir / "manifest.prev.json"
+                        shutil.copy2(manifest_path, manifest_backup)
+                        backed_up_files.append((manifest_path, manifest_backup, None))
+                    else:
+                        created_ui_files.append(manifest_path)
                 atomic_write_text(manifest_path, json.dumps(manifest, indent=2) + "\n")
         except BaseException:
             for created_file in reversed(created_ui_files):

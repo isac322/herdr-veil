@@ -1600,6 +1600,90 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual((b_mod / "main.js").read_text(encoding="utf-8"), "// existing-main\n")
         self.assertFalse((b_bin / BIN_NAME).exists())
 
+    def test_sigint_after_manifest_replace_restores_previous_manifest_and_ui(self) -> None:
+        mod = _load_install_module()
+        m_bin = self.root / "post-commit-bin"
+        m_app = self.root / "post-commit-app"
+        m_mod = m_app.resolve() / "mods" / "herdr-veil"
+        m_icons = m_mod / "icons"
+
+        self.assertEqual(
+            mod.main(
+                [
+                    "--ui-only",
+                    "--prebuilt-bin",
+                    str(self.fake_bin),
+                    "--bin-dir",
+                    str(m_bin),
+                    "--app-home",
+                    str(m_app),
+                    "--yes",
+                ]
+            ),
+            0,
+        )
+        manifest_path = m_bin.resolve() / ".herdr-veil-install.json"
+        original_manifest_text = manifest_path.read_text(encoding="utf-8")
+        original_main = (m_mod / "main.js").read_text(encoding="utf-8")
+
+        legacy_repo = self.root / "post-commit-legacy-repo"
+        (legacy_repo / "mods" / "herdr-veil").mkdir(parents=True, exist_ok=True)
+        (legacy_repo / "mods" / "herdr-veil" / "main.js").write_text("// legacy-downgrade\n", encoding="utf-8")
+        shutil.copy2(REPO_ROOT / "mods" / "herdr-veil" / "mod.json", legacy_repo / "mods" / "herdr-veil" / "mod.json")
+
+        real_replace = os.replace
+        real_repo_root = mod.repo_root
+        interrupted = False
+
+        def sigint_after_replace(src, dst):
+            nonlocal interrupted
+            real_replace(src, dst)
+            if not interrupted and Path(dst).resolve(strict=False) == manifest_path:
+                interrupted = True
+                raise KeyboardInterrupt()
+
+        mod.repo_root = lambda: legacy_repo
+        mod.os.replace = sigint_after_replace
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                mod.main(
+                    [
+                        "--ui-only",
+                        "--prebuilt-bin",
+                        str(self.fake_bin),
+                        "--bin-dir",
+                        str(m_bin),
+                        "--app-home",
+                        str(m_app),
+                        "--yes",
+                    ]
+                )
+        finally:
+            mod.os.replace = real_replace
+            mod.repo_root = real_repo_root
+
+        self.assertTrue(interrupted)
+        self.assertEqual(manifest_path.read_text(encoding="utf-8"), original_manifest_text)
+        self.assertEqual((m_mod / "main.js").read_text(encoding="utf-8"), original_main)
+        self.assertTrue((m_icons / "alert-triangle.svg").is_file())
+        self.assertTrue((m_icons / "x.svg").is_file())
+
+        self.assertEqual(
+            mod.main(
+                [
+                    "--ui-only",
+                    "--prebuilt-bin",
+                    str(self.fake_bin),
+                    "--bin-dir",
+                    str(m_bin),
+                    "--app-home",
+                    str(m_app),
+                    "--yes",
+                ]
+            ),
+            0,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
