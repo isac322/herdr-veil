@@ -2396,7 +2396,8 @@ mod windows_peer {
                 None,
             )
         };
-        if ioctl_rc == 0 && bytes_returned == 4 && peer_pid != 0 {
+        // Windows `afunix.sys` can return `0` and write `peer_pid` while leaving `bytes_returned == 0`.
+        if ioctl_rc == 0 && (bytes_returned == 0 || bytes_returned == 4) && peer_pid != 0 {
             *peer = Some(PeerProcessIdentity::capture_windows_peer(peer_pid));
         } else {
             // SAFETY: Reads last Winsock error on current thread immediately after `WSAIoctl`.
