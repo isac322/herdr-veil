@@ -56,6 +56,13 @@ def collect_entries(
             raise SystemExit(f"Required UI bundle file missing: {candidate}")
         entries.append((f"herdr-veil/mods/herdr-veil/{fname}", candidate, 0o644))
 
+    icons_dir = ui_dir / "icons"
+    icon_files = sorted(icons_dir.glob("*.svg")) if icons_dir.is_dir() else []
+    if not icon_files:
+        raise SystemExit(f"Required UI icons missing: {icons_dir}")
+    for icon_file in icon_files:
+        entries.append((f"herdr-veil/mods/herdr-veil/icons/{icon_file.name}", icon_file, 0o644))
+
     for script_name in ("install.py", "uninstall.py"):
         script_path = repo_root / "scripts" / script_name
         if not script_path.is_file():

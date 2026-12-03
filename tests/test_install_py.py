@@ -97,6 +97,8 @@ class InstallerTests(unittest.TestCase):
         self.assertTrue((mod_dir / "main.js").is_file())
         self.assertTrue((mod_dir / "mod.json").is_file())
         self.assertTrue((mod_dir / "custom_skins.js").is_file())
+        self.assertTrue((mod_dir / "icons" / "shield-check.svg").is_file())
+        self.assertTrue((mod_dir / "icons" / "eye.svg").is_file())
         self.assertTrue(manifest_path.is_file())
 
         # Re-installing must preserve user-customized custom_skins.js while updating main.js.
@@ -204,6 +206,10 @@ class InstallerTests(unittest.TestCase):
                 REPO_ROOT / "mods" / "herdr-veil" / fname,
                 bundle_root / "mods" / "herdr-veil" / fname,
             )
+        shutil.copytree(
+            REPO_ROOT / "mods" / "herdr-veil" / "icons",
+            bundle_root / "mods" / "herdr-veil" / "icons",
+        )
         shutil.copy2(INSTALL_PY, bundle_root / "scripts" / "install.py")
         shutil.copy2(UNINSTALL_PY, bundle_root / "scripts" / "uninstall.py")
         shutil.copy2(REPO_ROOT / "agents" / "SKILL.md", bundle_root / "agents" / "SKILL.md")
@@ -232,6 +238,7 @@ class InstallerTests(unittest.TestCase):
         self.assertTrue((self.app_home / "mods" / "herdr-veil" / "main.js").is_file())
         self.assertTrue((self.app_home / "mods" / "herdr-veil" / "mod.json").is_file())
         self.assertTrue((self.app_home / "mods" / "herdr-veil" / "custom_skins.js").is_file())
+        self.assertTrue((self.app_home / "mods" / "herdr-veil" / "icons" / "lock.svg").is_file())
 
         un_res = subprocess.run(
             [
@@ -378,10 +385,80 @@ class InstallerTests(unittest.TestCase):
             self.assertIn("herdr-veil/mods/herdr-veil/main.js", names)
             self.assertIn("herdr-veil/scripts/install.py", names)
             self.assertIn("herdr-veil/agents/SKILL.md", names)
+            for icon_name in (
+                "alert-triangle.svg",
+                "eye-off.svg",
+                "eye.svg",
+                "key.svg",
+                "lock.svg",
+                "server.svg",
+                "shield-check.svg",
+                "x.svg",
+            ):
+                self.assertIn(f"herdr-veil/mods/herdr-veil/icons/{icon_name}", names)
             for member in tf.getmembers():
                 self.assertEqual(member.mtime, 1704067200)
                 self.assertEqual(member.uid, 0)
                 self.assertEqual(member.gid, 0)
+
+        # Missing icons directory must cause package_release.py to fail loudly.
+        no_icons_ui = self.root / "missing-icons-ui"
+        no_icons_ui.mkdir()
+        for fname in ("main.js", "mod.json"):
+            shutil.copy2(REPO_ROOT / "mods" / "herdr-veil" / fname, no_icons_ui / fname)
+        bad_pkg = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "scripts" / "package_release.py"),
+                "--binary",
+                str(self.fake_bin),
+                "--ui-dir",
+                str(no_icons_ui),
+                "--output",
+                str(self.root / "bad.tar.gz"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(bad_pkg.returncode, 0)
+
+    def test_uninstall_fallback_without_manifest_removes_icons_dir(self) -> None:
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(INSTALL_PY),
+                "--ui-only",
+                "--prebuilt-bin",
+                str(self.fake_bin),
+                "--bin-dir",
+                str(self.bin_dir),
+                "--app-home",
+                str(self.app_home),
+                "--yes",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        (self.bin_dir / ".herdr-veil-install.json").unlink()
+        un_res = subprocess.run(
+            [
+                sys.executable,
+                str(UNINSTALL_PY),
+                "--bin-dir",
+                str(self.bin_dir),
+                "--app-home",
+                str(self.app_home),
+                "--yes",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(un_res.returncode, 0, un_res.stderr)
+        self.assertFalse((self.app_home / "mods" / "herdr-veil").exists())
 
     def test_release_attestation_flags_dry_run_and_required_failure(self) -> None:
         dry_req = subprocess.run(

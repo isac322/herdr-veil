@@ -15,7 +15,7 @@ Tell the user what `herdr-veil` installs and how it handles credentials, then wa
 
 ## 2. UI Host Installation (`herdr-app` Machine)
 
-Release archives (`herdr-veil-<os>-<arch>.tar.gz`) bundle the native/static `herdr-veil` Rust binary, the precompiled `mods/herdr-veil/` UI bundle (`main.js`, `mod.json`, `custom_skins.js`), `scripts/install.py`, `scripts/uninstall.py`, and `agents/SKILL.md`. End users do **not** need `cargo`, `rustup`, or `bun` installed.
+Release archives (`herdr-veil-<os>-<arch>.tar.gz`) bundle the native/static `herdr-veil` Rust binary, the precompiled `mods/herdr-veil/` UI bundle (`main.js`, `mod.json`, `custom_skins.js`, `icons/*.svg`), `scripts/install.py`, `scripts/uninstall.py`, and `agents/SKILL.md`. End users do **not** need `cargo`, `rustup`, or `bun` installed.
 
 After user approval, download the archive matching the host OS/architecture (`macos-aarch64`, `macos-x86_64`, `linux-x86_64`, `linux-aarch64`, `windows-x86_64`) plus `SHA256SUMS.txt` from the latest GitHub Release, verify checksums (and build provenance via `gh attestation verify` when `gh` is available), and run the bundled installer:
 

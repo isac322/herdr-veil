@@ -68,6 +68,7 @@ jobs:
             mods/herdr-veil/main.js
             mods/herdr-veil/mod.json
             mods/herdr-veil/custom_skins.js
+            mods/herdr-veil/icons/*.svg
 
       - name: Upload verified release docs
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -266,6 +267,7 @@ jobs:
           test -f "$SMOKE_DIR/app/mods/herdr-veil/main.js"
           test -f "$SMOKE_DIR/app/mods/herdr-veil/mod.json"
           test -f "$SMOKE_DIR/app/mods/herdr-veil/custom_skins.js"
+          test -f "$SMOKE_DIR/app/mods/herdr-veil/icons/shield-check.svg"
           "$PYTHON" "$SMOKE_DIR/herdr-veil/scripts/uninstall.py" \
             --bin-dir "$SMOKE_DIR/bin" \
             --app-home "$SMOKE_DIR/app" \

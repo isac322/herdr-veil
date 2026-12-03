@@ -71,7 +71,16 @@ def main(argv: list[str] | None = None) -> int:
     mod_files = (
         [Path(p) for p in manifest.get("mod_files", [])]
         if manifest
-        else ([mod_dir / "main.js", mod_dir / "mod.json", mod_dir / "custom_skins.js"] if mod_dir else [])
+        else (
+            [
+                mod_dir / "main.js",
+                mod_dir / "mod.json",
+                mod_dir / "custom_skins.js",
+                *(sorted((mod_dir / "icons").glob("*.svg")) if (mod_dir / "icons").is_dir() else []),
+            ]
+            if mod_dir
+            else []
+        )
     )
     service_installed = bool(manifest.get("service_installed")) if manifest else False
 
@@ -94,6 +103,17 @@ def main(argv: list[str] | None = None) -> int:
 
     for f in mod_files:
         remove_file(f, args.dry_run)
+
+    if mod_dir:
+        icons_dir = mod_dir / "icons"
+        if icons_dir.is_dir():
+            if args.dry_run:
+                print(f"[dry-run] Would remove empty directory {icons_dir}")
+            else:
+                try:
+                    icons_dir.rmdir()
+                except OSError:
+                    pass
 
     if mod_dir and mod_dir.is_dir():
         if args.dry_run:

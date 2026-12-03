@@ -9,6 +9,7 @@ import {
   type FocusHandle,
   type KeyEvent,
   type NativeElement,
+  svg,
   View,
 } from "gpui-kit";
 import {
@@ -22,9 +23,10 @@ import {
   readTextFile,
   setBadge,
   shared,
-  theme,
 } from "herdr";
 import { customSkins } from "./custom_skins.js";
+import { detectLocale, type SupportedLocale, t } from "./i18n.ts";
+import { derivePalette } from "./palette.ts";
 import type {
   HerdrLayoutNode,
   VeilColor,
@@ -38,6 +40,22 @@ import type {
 const HANDOFF_REL = "/.local/state/herdr-veil/ui-request.json";
 const CANCEL_REASON = "cancelled";
 const CLOSED_REASON = "closed";
+const TRAILING_SLASH_RE = /[\\/]+$/;
+const MOD_PREFIX_SPLIT_RE = /[-_]/;
+
+type VeilIconName =
+  | "shield-check"
+  | "lock"
+  | "key"
+  | "eye"
+  | "eye-off"
+  | "server"
+  | "alert-triangle"
+  | "x";
+
+function icon(name: VeilIconName, size: number, color: VeilColor): NativeElement {
+  return svg(`mods/herdr-veil/icons/${name}.svg`).w(size).h(size).flex_none().text_color(color);
+}
 
 function resolveHandoffPath(): string {
   try {
@@ -46,7 +64,7 @@ function resolveHandoffPath(): string {
       return p.handoff_path.trim();
     }
     if (p && typeof p.state_dir === "string" && p.state_dir.trim()) {
-      const base = p.state_dir.trim().replace(/[\\/]+$/, "");
+      const base = p.state_dir.trim().replace(TRAILING_SLASH_RE, "");
       return `${base}/ui-request.json`;
     }
   } catch {}
@@ -82,6 +100,7 @@ interface ActiveTimerToken {
 interface OriginSummary {
   who: string;
   where: string;
+  machine: string | null;
   isRemote: boolean;
 }
 
@@ -108,26 +127,16 @@ function closeCurrentOverlay(): void {
   }
 }
 
-function isHexDark(hex: string): boolean {
-  const clean = String(hex || "").replace(/^#/, "");
-  if (clean.length < 6) return true;
-  const r = Number.parseInt(clean.slice(0, 2), 16);
-  const g = Number.parseInt(clean.slice(2, 4), 16);
-  const b = Number.parseInt(clean.slice(4, 6), 16);
-  if (![r, g, b].every(Number.isFinite)) return true;
-  return 0.2126 * r + 0.7152 * g + 0.0722 * b < 140;
-}
-
 function uiSizes(): VeilUiSizes {
   const hs = typeof hostSettings === "function" ? hostSettings() : null;
   const raw = Number(hs?.ui_font_size);
   const body = Number.isFinite(raw) && raw >= 9 && raw <= 24 ? raw : 13;
   return {
-    title: Math.round((body + 0.5) * 10) / 10,
+    title: Math.round((body + 1.5) * 10) / 10,
     body,
-    control: Math.round((body - 0.5) * 10) / 10,
-    sub: Math.max(10, Math.round((body - 1) * 10) / 10),
-    meta: Math.max(9.5, Math.round((body - 2) * 10) / 10),
+    control: Math.round((body - 0.2) * 10) / 10,
+    sub: Math.max(9.5, Math.round((body - 1) * 10) / 10),
+    meta: Math.max(9, Math.round((body - 2) * 10) / 10),
     codeFamily: typeof hs?.font_family === "string" && hs.font_family ? hs.font_family : null,
   };
 }
@@ -181,7 +190,7 @@ function collectLayoutModPrefixes(node: HerdrLayoutNode | null | undefined, acc:
   if (!node || typeof node !== "object") return;
   const modName = node.content?.mod;
   if (typeof modName === "string") {
-    const prefix = modName.trim().split(/[-_]/)[0]?.toLowerCase();
+    const prefix = modName.trim().split(MOD_PREFIX_SPLIT_RE)[0]?.toLowerCase();
     if (prefix) acc.push(prefix);
   }
   if (Array.isArray(node.children)) {
@@ -226,70 +235,13 @@ function detectActiveLayoutKeys(isKeep: boolean): string[] {
 function resolveCustomSkin(keys: string[]): { key: string; render: VeilSkinRenderer } | null {
   if (!customSkins || typeof customSkins !== "object") return null;
   for (const key of keys) {
+    if (!Object.hasOwn(customSkins, key)) continue;
     const renderer = customSkins[key];
     if (typeof renderer === "function") {
       return { key, render: renderer };
     }
   }
   return null;
-}
-
-function asHexColor(raw: unknown, fallback: VeilColor): VeilColor {
-  return typeof raw === "string" && raw.startsWith("#") ? (raw as VeilColor) : fallback;
-}
-
-function palette(): VeilPalette {
-  const tTok = (typeof theme === "function" ? theme() : null) ?? {};
-  const hs = typeof hostSettings === "function" ? hostSettings() : null;
-  const isDark =
-    typeof hs?.dark === "boolean"
-      ? hs.dark
-      : isHexDark(tTok.background || tTok.popover || "#09090b");
-
-  const canvas = asHexColor(tTok.canvas ?? tTok.background, isDark ? "#08090b" : "#ffffff");
-  const chrome = asHexColor(tTok.chrome, isDark ? "#0e1016" : "#f2f4f8");
-  const popover = asHexColor(tTok.popover, isDark ? "#141821" : "#ffffff");
-  const raised = asHexColor(tTok.raised, isDark ? "#1a202d" : "#e6eaf1");
-  const hover = asHexColor(tTok.hover, isDark ? "#212838" : "#dde3ed");
-  const border = asHexColor(tTok.border, isDark ? "#1c212c" : "#dde2ec");
-  const fg = asHexColor(tTok.foreground, isDark ? "#f3f4f6" : "#111827");
-  const muted = asHexColor(tTok.muted, isDark ? "#9ca3af" : "#4b5563");
-  const dim = asHexColor(tTok.dim, isDark ? "#8b95a7" : "#525965");
-  const accent = asHexColor(tTok.accent, isDark ? "#2563eb" : "#1d4ed8");
-  const accentText = asHexColor(tTok.accent_text, isDark ? "#60a5fa" : "#1d4ed8");
-  const solid = asHexColor(tTok.solid, fg);
-  const solidFg = asHexColor(tTok.solid_foreground, isDark ? "#08090b" : "#ffffff");
-  const blocked = asHexColor(tTok.blocked, isDark ? "#f59e0b" : "#b45309");
-  const danger = asHexColor(tTok.ansi1, isDark ? "#f87171" : "#b91c1c");
-
-  return {
-    isDark,
-    canvas,
-    chrome,
-    popover,
-    raised,
-    hover,
-    input: asHexColor(tTok.input, raised),
-    codeBg: asHexColor(tTok.canvas ?? tTok.background, isDark ? "#08090b" : "#f6f8fb"),
-    border,
-    borderStrong: isDark ? "#2d3548" : "#c5cddc",
-    floatEdge: isDark ? "#ffffff18" : "#0f172a1c",
-    rimTop: isDark ? "#ffffff20" : "#ffffffeb",
-    scrim: isDark ? "#020308a8" : "#0f172a4a",
-    fg,
-    muted,
-    dim,
-    accent,
-    accentText,
-    solid,
-    solidFg,
-    blocked,
-    blockedFg: "#ffffff",
-    blockedSurface: isDark ? "#291e08" : "#fef3c7",
-    blockedBorder: isDark ? "#5e4312" : "#fcd34d",
-    danger,
-    dangerSurface: isDark ? "#2e1215" : "#fee2e2",
-  };
 }
 
 function resolveOrigin(req: UiHandoffDescriptor): OriginSummary {
@@ -302,15 +254,15 @@ function resolveOrigin(req: UiHandoffDescriptor): OriginSummary {
   const isRemote = Boolean(machine);
   const who = agent || terminal || "local";
   let where = "local";
-  if (isRemote && machine) {
-    where = cwd ? `${machine}:${cwd}` : terminal ? `${machine} · ${terminal}` : machine;
-  } else if (cwd) {
+  if (cwd) {
     where = cwd;
-  } else if (agent) {
-    where = terminal ? `local · ${terminal}` : "local";
+  } else if (agent && terminal) {
+    where = terminal;
+  } else if (machine) {
+    where = machine;
   }
 
-  return { who, where, isRemote };
+  return { who, where, machine, isRemote };
 }
 
 function isSudoCommand(req: UiHandoffDescriptor, cmdText: string): boolean {
@@ -321,7 +273,8 @@ function isSudoCommand(req: UiHandoffDescriptor, cmdText: string): boolean {
 interface ActionButtonOpts {
   id: string;
   label: string;
-  variant?: "secondary" | "primary" | "warn";
+  kbd?: string | null;
+  variant?: "secondary" | "primary" | "trust" | "warn";
   flush?: boolean;
   minW?: number | null;
   disabled?: boolean;
@@ -334,6 +287,7 @@ function buildActionButton(
   {
     id,
     label,
+    kbd = null,
     variant = "secondary",
     flush = false,
     minW = null,
@@ -348,6 +302,9 @@ function buildActionButton(
   if (variant === "primary") {
     bg = c.solid;
     fg = c.solidFg;
+  } else if (variant === "trust") {
+    bg = c.trustPrimary;
+    fg = c.trustFg;
   } else if (variant === "warn") {
     bg = c.blocked;
     fg = c.blockedFg;
@@ -360,7 +317,8 @@ function buildActionButton(
 
   let el = h_flex()
     .flex_none()
-    .px(flush ? 14 : 12)
+    .px(12)
+    .gap(5)
     .rounded(flush ? 0 : 6)
     .bg(bg)
     .items_center()
@@ -389,7 +347,12 @@ function buildActionButton(
 
   let txt = div().text_size(sz.control).text_color(fg).child(label);
   txt = variant === "secondary" ? txt.font_medium() : txt.font_semibold();
-  return el.child(txt);
+  el = el.child(txt);
+
+  if (kbd && !disabled) {
+    el = el.child(div().text_size(sz.meta).opacity(0.72).text_color(fg).child(kbd));
+  }
+  return el;
 }
 
 function buildFloatingCard(
@@ -401,28 +364,33 @@ function buildFloatingCard(
     child,
   }: { id: string; width: number; isKeep: boolean; child: NativeElement },
 ): NativeElement {
-  let inner = v_flex().relative().w_full().bg(c.popover).rounded(8).overflow_hidden().child(child);
+  const radius = isKeep ? 0 : 8;
+  let inner = v_flex()
+    .relative()
+    .w_full()
+    .bg(c.popover)
+    .rounded(radius)
+    .overflow_hidden()
+    .child(child);
 
   if (isKeep) {
     inner = inner.child(div().absolute().top(0).left(0).right(0).h(1).bg(c.rimTop));
   }
 
   // Keep shadow_* on outer wrappers that do not clip with overflow_hidden.
-  const edgeCol = isKeep ? c.floatEdge : c.border;
-  const layer3 = div()
-    .w_full()
-    .rounded(8)
-    .shadow_lg()
-    .border_1()
-    .border_color(edgeCol)
-    .child(inner);
-  const layer2 = div().w_full().rounded(8).shadow_xl().child(layer3);
+  let layer3 = div().w_full().rounded(radius).shadow_lg();
+  if (!isKeep) {
+    layer3 = layer3.border_1().border_color(c.border);
+  }
+  layer3 = layer3.child(inner);
+
+  const layer2 = div().w_full().rounded(radius).shadow_xl().child(layer3);
   return div()
     .id(id)
     .relative()
     .w(width)
     .max_w("94%")
-    .rounded(8)
+    .rounded(radius)
     .shadow_2xl()
     .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
     .child(layer2);
@@ -456,8 +424,10 @@ export default class HerdrVeilDialog extends View {
     this._activeTimers = [];
     this.handle = cx.focus_handle();
 
+    const locale = detectLocale();
+
     if (checking()) {
-      this.loadRequest(SAMPLE);
+      this.loadRequest(SAMPLE, locale);
       this.remainingSecs = 60;
       this.finished = true;
       return;
@@ -488,7 +458,7 @@ export default class HerdrVeilDialog extends View {
         return;
       }
 
-      this.loadRequest(req);
+      this.loadRequest(req, detectLocale());
       this.updateRemainingSecs();
       c.notify();
       setBadge("1");
@@ -540,11 +510,12 @@ export default class HerdrVeilDialog extends View {
     return rem;
   }
 
-  loadRequest(req: UiHandoffDescriptor): void {
+  loadRequest(req: UiHandoffDescriptor, locale: SupportedLocale = detectLocale()): void {
     this.req = req;
     this.focusedIdx = 0;
     this.inputs = req.fields.map((field, idx) => {
-      const placeholder = field.masked === false ? field.label || field.name : "Password / token";
+      const placeholder =
+        field.masked === false ? field.label || field.name : t(locale, "placeholderMasked");
       const state = InputState.new({ placeholder });
       state.set_masked(field.masked !== false);
       state.on("focus", (_ev, c) => {
@@ -614,6 +585,7 @@ export default class HerdrVeilDialog extends View {
 
   submit(cx?: Context): void {
     if (this._closed || this.finished || this.state !== "form" || !this.req) return;
+    const locale = detectLocale();
     const payload = Object.create(null) as Record<string, string>;
     for (let i = 0; i < this.req.fields.length; i++) {
       const field = this.req.fields[i];
@@ -621,7 +593,7 @@ export default class HerdrVeilDialog extends View {
       if (!field || !input) continue;
       const val = input.value();
       if (!val) {
-        this.error = "All fields are required.";
+        this.error = t(locale, "requiredError");
         this.focusField(i, cx);
         return;
       }
@@ -633,7 +605,7 @@ export default class HerdrVeilDialog extends View {
 
     const targetReq = this.req;
     const serializedBody = JSON.stringify({ req_id: targetReq.req_id, fields: payload });
-    cx?.spawn(async (_c) => {
+    const runSubmit = async () => {
       try {
         const res = await fetch(`${targetReq.bridge_url}/submit`, {
           method: "POST",
@@ -649,8 +621,8 @@ export default class HerdrVeilDialog extends View {
         this.clearInputs();
         setBadge(null);
         notify({
-          title: "Secret handed off",
-          body: "Delivered in memory only; never saved or shown to the model.",
+          title: t(locale, "notifySuccessTitle"),
+          body: t(locale, "notifySuccessBody"),
           level: "success",
         });
         closeCurrentOverlay();
@@ -660,13 +632,20 @@ export default class HerdrVeilDialog extends View {
         this.clearInputs();
         setBadge(null);
         notify({
-          title: "Secret delivery failed",
-          body: `Could not deliver the secret (${String(err)}). Re-run the command to request again.`,
+          title: t(locale, "notifyErrorTitle"),
+          body: t(locale, "notifyErrorBody", { err: String(err) }),
           level: "error",
         });
         closeCurrentOverlay();
       }
-    });
+    };
+    if (cx?.spawn) {
+      cx.spawn(async (_c) => {
+        await runSubmit();
+      });
+    } else {
+      void runSubmit();
+    }
   }
 
   cancel(reason = CANCEL_REASON, cx?: Context): void {
@@ -747,18 +726,20 @@ export default class HerdrVeilDialog extends View {
   renderHeader(
     c: VeilPalette,
     sz: VeilUiSizes,
+    locale: SupportedLocale,
     opts: {
       who: string;
       where: string;
+      machine: string | null;
       isRemote: boolean;
-      isElevated: boolean;
+      isElevatedAction: boolean;
       urgentText: string | null;
       isKeep: boolean;
     },
   ): NativeElement {
-    const { who, where, isRemote, isElevated, urgentText, isKeep } = opts;
-    const indicatorColor = isElevated ? c.blocked : c.accentText;
-    const badgeLabel = urgentText || (isRemote ? "Remote" : null);
+    const { who, where, machine, isRemote, isElevatedAction, urgentText, isKeep } = opts;
+    const statusColor = isElevatedAction ? c.blocked : c.trustText;
+    const headIcon: VeilIconName = isElevatedAction ? "alert-triangle" : "shield-check";
 
     let head = h_flex().flex_none().w_full().min_w(0).bg(c.chrome).justify_between();
     head = isKeep
@@ -771,7 +752,7 @@ export default class HerdrVeilDialog extends View {
       .overflow_hidden()
       .items_center()
       .gap(7)
-      .child(div().flex_none().w(7).h(7).rounded_full().bg(indicatorColor))
+      .child(icon(headIcon, 14, statusColor))
       .child(div().flex_none().text_size(sz.title).font_semibold().text_color(c.fg).child(who))
       .child(
         div()
@@ -779,26 +760,39 @@ export default class HerdrVeilDialog extends View {
           .min_w(0)
           .overflow_hidden()
           .text_size(sz.sub)
-          .text_color(isRemote ? c.blocked : c.muted)
+          .text_color(c.muted)
           .truncate()
           .child(where),
       );
 
     let right = h_flex().flex_none().gap(0).items_stretch();
-    right = isKeep ? right.h_full() : right.items_center();
+    right = isKeep ? right.h_full() : right.items_center().gap(6);
 
-    if (badgeLabel) {
+    if (isRemote) {
+      const hostLabel = machine ? `@${machine}` : t(locale, "remoteFallback");
+      const hostTag = h_flex()
+        .flex_none()
+        .items_center()
+        .gap(5)
+        .px(isKeep ? 10 : 6)
+        .when(isKeep, (el) => el.h_full())
+        .child(icon("server", 12, c.muted))
+        .child(div().text_size(sz.sub).font_medium().text_color(c.muted).child(hostLabel))
+        .child(div().flex_none().w(5).h(5).rounded_full().bg(c.done));
+      right = right.child(hostTag);
+    }
+
+    if (urgentText) {
       const pill = div()
         .px(7)
         .py(2)
-        .rounded(4)
+        .rounded(isKeep ? 0 : 4)
         .bg(c.blockedSurface)
-        .border_1()
-        .border_color(c.blockedBorder)
+        .when(!isKeep, (el) => el.border_1().border_color(c.blockedBorder))
         .text_size(sz.meta)
         .font_semibold()
         .text_color(c.blocked)
-        .child(badgeLabel);
+        .child(urgentText);
       right = right.child(isKeep ? h_flex().h_full().items_center().pr(8).child(pill) : pill);
     }
 
@@ -814,38 +808,70 @@ export default class HerdrVeilDialog extends View {
           .items_center()
           .justify_center()
           .cursor_pointer()
+          .tooltip(t(locale, "close"))
           .hover((sh) => sh.bg(c.hover))
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .on_click((_e, cx) => {
             cx.stop_propagation();
             this.cancel(CANCEL_REASON, cx);
           })
-          .child(div().text_size(sz.title).font_medium().text_color(c.muted).child("×")),
+          .child(icon("x", 14, c.muted)),
       );
     }
 
     return head.child(left).child(right);
   }
 
+  renderTrustStrip(
+    c: VeilPalette,
+    sz: VeilUiSizes,
+    locale: SupportedLocale,
+    isKeep: boolean,
+  ): NativeElement {
+    return h_flex()
+      .id("veil-trust-strip")
+      .flex_none()
+      .w_full()
+      .min_h(28)
+      .px(12)
+      .py(5)
+      .gap(7)
+      .bg(c.trustSurface)
+      .items_center()
+      .when(!isKeep, (el) => el.border_b(1).border_color(c.trustBorder))
+      .child(icon("lock", 12, c.trustText))
+      .child(
+        div()
+          .flex_1()
+          .min_w(0)
+          .text_size(sz.sub)
+          .font_medium()
+          .text_color(c.trustText)
+          .child(t(locale, "trustBanner")),
+      );
+  }
+
   renderBody(
     c: VeilPalette,
     sz: VeilUiSizes,
+    locale: SupportedLocale,
     req: UiHandoffDescriptor,
-    opts: { cmdText: string; isUnboundMcp: boolean; isKeep: boolean },
+    opts: { cmdText: string; isUnboundMcp: boolean; isElevatedAction: boolean; isKeep: boolean },
   ): NativeElement {
-    const { cmdText, isUnboundMcp, isKeep } = opts;
+    const { cmdText, isUnboundMcp, isElevatedAction, isKeep } = opts;
     const showPurpose = req.trigger_kind !== "askpass" || !cmdText;
+    const statusColor = isElevatedAction ? c.blocked : c.trustText;
 
     let body = v_flex()
       .w_full()
       .bg(c.popover)
       .px(isKeep ? 14 : 16)
-      .py(14)
-      .gap(11);
+      .py(isKeep ? 12 : 14)
+      .gap(10);
 
     if (this.state === "empty") {
       return body.child(
-        div().text_size(sz.body).text_color(c.muted).child("No active secret request."),
+        div().text_size(sz.body).text_color(c.muted).child(t(locale, "emptyState")),
       );
     }
 
@@ -880,142 +906,228 @@ export default class HerdrVeilDialog extends View {
         .rounded(isKeep ? 0 : 6)
         .overflow_hidden()
         .items_stretch()
-        .when(isKeep, (el) => el.child(div().w(2).flex_none().self_stretch().bg(c.blocked)))
+        .when(isKeep, (el) => el.child(div().w(3).flex_none().self_stretch().bg(c.blocked)))
         .when(!isKeep, (el) => el.border_1().border_color(c.blockedBorder))
         .child(
-          div()
+          h_flex()
             .flex_1()
             .px(10)
             .py(7)
-            .text_size(sz.sub)
-            .text_color(c.blocked)
-            .child("Not locked to a single command."),
+            .gap(7)
+            .items_center()
+            .child(icon("alert-triangle", 13, c.blocked))
+            .child(
+              div()
+                .flex_1()
+                .min_w(0)
+                .text_size(sz.sub)
+                .text_color(c.blocked)
+                .child(t(locale, "unboundWarning")),
+            ),
         );
       body = body.child(warnBox);
     }
 
-    if (this.inputs.length > 0) {
+    if (!isKeep && this.inputs.length > 0) {
       body = body.children(
         this.inputs.map((inputState, idx) => {
           const field = req.fields[idx];
           const focused = this.focusedIdx === idx;
-          let rowWrap = h_flex()
+          const labelText =
+            field?.label || field?.name || t(locale, "fieldFallback", { index: idx + 1 });
+          const rowWrap = h_flex()
             .w_full()
             .bg(c.input)
-            .rounded(isKeep ? 0 : 6)
+            .rounded(6)
             .overflow_hidden()
             .border_1()
-            .border_color(focused ? c.accent : isKeep ? "#00000000" : c.borderStrong);
-
-          if (isKeep) {
-            rowWrap = rowWrap
-              .h(34)
-              .pl(10)
-              .pr(0)
-              .gap(0)
-              .items_stretch()
-              .child(
-                h_flex()
-                  .flex_1()
-                  .min_w(0)
-                  .items_center()
-                  .child(Input.new(inputState).flex_1().min_w(0)),
-              )
-              .child(
-                div()
-                  .id(`veil-toggle-${idx}`)
-                  .flex_none()
-                  .h_full()
-                  .px(10)
-                  .bg(c.raised)
-                  .flex()
-                  .items_center()
-                  .justify_center()
-                  .cursor_pointer()
-                  .hover((sh) => sh.bg(c.hover))
-                  .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                  .on_click((_ev, c2) => {
-                    c2.stop_propagation();
-                    this.toggleMask(idx, c2);
-                  })
-                  .child(
-                    div()
-                      .text_size(sz.meta)
-                      .font_medium()
-                      .text_color(c.muted)
-                      .child(this.revealed[idx] ? "Hide" : "Show"),
-                  ),
-              );
-          } else {
-            rowWrap = rowWrap
-              .pl(10)
-              .pr(6)
-              .py(4)
-              .gap(6)
-              .items_center()
-              .child(Input.new(inputState).flex_1().min_w(0))
-              .child(
-                div()
-                  .id(`veil-toggle-${idx}`)
-                  .flex_none()
-                  .px(8)
-                  .py(3)
-                  .rounded(4)
-                  .bg(c.raised)
-                  .border_1()
-                  .border_color(c.borderStrong)
-                  .cursor_pointer()
-                  .hover((sh) => sh.bg(c.hover))
-                  .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                  .on_click((_ev, c2) => {
-                    c2.stop_propagation();
-                    this.toggleMask(idx, c2);
-                  })
-                  .child(
-                    div()
-                      .text_size(sz.meta)
-                      .font_medium()
-                      .text_color(c.fg)
-                      .child(this.revealed[idx] ? "Hide" : "Show"),
-                  ),
-              );
-          }
+            .border_color(focused ? statusColor : c.borderStrong)
+            .pl(10)
+            .pr(6)
+            .py(4)
+            .gap(6)
+            .items_center()
+            .child(Input.new(inputState).flex_1().min_w(0))
+            .child(
+              h_flex()
+                .id(`veil-toggle-${idx}`)
+                .flex_none()
+                .px(8)
+                .py(3)
+                .gap(5)
+                .rounded(4)
+                .bg(c.raised)
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover((sh) => sh.bg(c.hover))
+                .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                .on_click((_ev, c2) => {
+                  c2.stop_propagation();
+                  this.toggleMask(idx, c2);
+                })
+                .child(icon(this.revealed[idx] ? "eye-off" : "eye", 13, c.muted))
+                .child(
+                  div()
+                    .text_size(sz.meta)
+                    .font_medium()
+                    .text_color(c.fg)
+                    .child(this.revealed[idx] ? t(locale, "hide") : t(locale, "show")),
+                ),
+            );
 
           return v_flex()
             .gap(4)
-            .child(
-              div()
-                .text_size(sz.sub)
-                .font_semibold()
-                .text_color(c.muted)
-                .child(field?.label || field?.name || `Field ${idx + 1}`),
-            )
+            .child(div().text_size(sz.sub).font_semibold().text_color(c.muted).child(labelText))
             .child(rowWrap);
         }),
       );
     }
 
-    if (this.error) {
+    if (!isKeep && this.error) {
       body = body.child(
-        div()
+        h_flex()
           .w_full()
           .px(10)
           .py(7)
-          .rounded(isKeep ? 0 : 6)
+          .gap(6)
+          .rounded(6)
           .bg(c.dangerSurface)
-          .when(!isKeep, (el) => el.border_1().border_color(c.danger))
-          .text_size(sz.sub)
-          .text_color(c.danger)
-          .child(this.error),
+          .border_1()
+          .border_color(c.danger)
+          .items_center()
+          .child(icon("alert-triangle", 12, c.danger))
+          .child(div().flex_1().min_w(0).text_size(sz.sub).text_color(c.danger).child(this.error)),
       );
     }
 
     return body;
   }
 
+  renderKeepInputBands(
+    c: VeilPalette,
+    sz: VeilUiSizes,
+    locale: SupportedLocale,
+    req: UiHandoffDescriptor,
+    isElevatedAction: boolean,
+  ): NativeElement | null {
+    if (this.inputs.length === 0 && !this.error) return null;
+    const statusColor = isElevatedAction ? c.blocked : c.trustText;
+    const multiField = this.inputs.length > 1;
+
+    let stack = v_flex().w_full().flex_none().gap(0);
+    if (this.inputs.length > 0) {
+      stack = stack.children(
+        this.inputs.map((inputState, idx) => {
+          const field = req.fields[idx];
+          const fieldLabel = field?.label || field?.name || "";
+          const focused = this.focusedIdx === idx;
+          let band = h_flex().w_full().h(36).bg(c.raised).overflow_hidden().items_stretch();
+
+          if (multiField) {
+            band = band.border_t(idx > 0 ? 1 : 0).border_color(c.chrome);
+          }
+
+          if (multiField && focused) {
+            band = band.child(div().w(3).h_full().flex_none().bg(statusColor));
+          }
+
+          band = band.child(
+            h_flex()
+              .flex_none()
+              .w(34)
+              .h_full()
+              .items_center()
+              .justify_center()
+              .child(icon("key", 14, statusColor)),
+          );
+
+          if (fieldLabel) {
+            band = band.child(
+              h_flex()
+                .flex_initial()
+                .min_w(0)
+                .max_w(180)
+                .h_full()
+                .overflow_hidden()
+                .items_center()
+                .pr(6)
+                .child(
+                  div()
+                    .max_w_full()
+                    .truncate()
+                    .px(6)
+                    .py(2)
+                    .bg(c.chrome)
+                    .text_size(sz.meta)
+                    .font_semibold()
+                    .text_color(c.muted)
+                    .child(fieldLabel),
+                ),
+            );
+          }
+
+          band = band
+            .child(
+              h_flex()
+                .flex_1()
+                .min_w(0)
+                .items_center()
+                .child(Input.new(inputState).flex_1().min_w(0)),
+            )
+            .child(
+              h_flex()
+                .id(`veil-toggle-${idx}`)
+                .flex_none()
+                .h_full()
+                .px(12)
+                .gap(5)
+                .bg(c.raised)
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover((sh) => sh.bg(c.hover))
+                .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                .on_click((_ev, c2) => {
+                  c2.stop_propagation();
+                  this.toggleMask(idx, c2);
+                })
+                .child(icon(this.revealed[idx] ? "eye-off" : "eye", 14, c.muted))
+                .child(
+                  div()
+                    .text_size(sz.sub)
+                    .font_medium()
+                    .text_color(c.fg)
+                    .child(this.revealed[idx] ? t(locale, "hide") : t(locale, "show")),
+                ),
+            );
+
+          return band;
+        }),
+      );
+    }
+
+    if (this.error) {
+      stack = stack.child(
+        h_flex()
+          .w_full()
+          .px(12)
+          .py(7)
+          .gap(6)
+          .bg(c.dangerSurface)
+          .items_center()
+          .child(icon("alert-triangle", 12, c.danger))
+          .child(div().flex_1().min_w(0).text_size(sz.sub).text_color(c.danger).child(this.error)),
+      );
+    }
+
+    return stack;
+  }
+
   renderFooter(
     c: VeilPalette,
     sz: VeilUiSizes,
+    locale: SupportedLocale,
     opts: { isKeep: boolean; isElevatedAction: boolean },
   ): NativeElement {
     const { isKeep, isElevatedAction } = opts;
@@ -1024,7 +1136,16 @@ export default class HerdrVeilDialog extends View {
       ? foot.h(36).pl(12).pr(0).items_stretch().gap(8)
       : foot.px(14).py(10).items_center().gap(8).border_t(1).border_color(c.border);
 
-    const leftNote = div().text_size(sz.meta).text_color(c.dim).child("Memory only");
+    const leftText =
+      this.state === "empty"
+        ? t(locale, "memoryOnly")
+        : t(locale, isElevatedAction ? "kbdHintElevated" : "kbdHint");
+    const leftSlot = div()
+      .flex_1()
+      .min_w(0)
+      .flex()
+      .items_center()
+      .child(div().text_size(sz.meta).text_color(c.dim).child(leftText));
 
     let rightActions = h_flex().flex_none();
     rightActions = isKeep
@@ -1035,28 +1156,30 @@ export default class HerdrVeilDialog extends View {
       rightActions = rightActions.child(
         buildActionButton(c, sz, {
           id: "veil-cancel",
-          label: "Close",
+          label: t(locale, "close"),
           variant: "secondary",
           flush: isKeep,
-          minW: isKeep ? 78 : null,
+          minW: isKeep ? 72 : null,
           onClick: () => closeCurrentOverlay(),
         }),
       );
-      return foot.child(leftNote).child(rightActions);
+      return foot.child(leftSlot).child(rightActions);
     }
 
     const isBusy = this.state === "submitting";
-    const submitLabel = isBusy ? "Sending..." : isElevatedAction ? "Authorize" : "Submit";
-    const submitVariant = isElevatedAction ? "warn" : "primary";
+    const submitLabel = isBusy
+      ? t(locale, "sending")
+      : t(locale, isElevatedAction ? "authorize" : "submit");
+    const submitVariant = isElevatedAction ? "warn" : "trust";
 
     rightActions = rightActions
       .child(
         buildActionButton(c, sz, {
           id: "veil-cancel",
-          label: "Cancel",
+          label: t(locale, "cancel"),
           variant: "secondary",
           flush: isKeep,
-          minW: isKeep ? 78 : null,
+          minW: isKeep ? 72 : null,
           disabled: isBusy,
           onClick: (_ev, c2) => this.cancel(CANCEL_REASON, c2),
         }),
@@ -1065,15 +1188,16 @@ export default class HerdrVeilDialog extends View {
         buildActionButton(c, sz, {
           id: "veil-submit",
           label: submitLabel,
+          kbd: isKeep ? "↵" : null,
           variant: submitVariant,
           flush: isKeep,
-          minW: isKeep ? 90 : null,
+          minW: isKeep ? 86 : null,
           disabled: isBusy,
           onClick: (_ev, c2) => this.submit(c2),
         }),
       );
 
-    return foot.child(leftNote).child(rightActions);
+    return foot.child(leftSlot).child(rightActions);
   }
 
   wrapFrame(c: VeilPalette, content: NativeElement, customBackdrop = false): NativeElement {
@@ -1110,6 +1234,7 @@ export default class HerdrVeilDialog extends View {
   buildSafeViewModel(
     req: UiHandoffDescriptor,
     origin: OriginSummary,
+    locale: SupportedLocale,
     opts: {
       cmdText: string;
       isUnboundMcp: boolean;
@@ -1121,6 +1246,7 @@ export default class HerdrVeilDialog extends View {
   ): VeilViewModel {
     return {
       reqId: req.req_id,
+      locale,
       state: this.state,
       submitting: this.state === "submitting",
       who: origin.who,
@@ -1144,7 +1270,10 @@ export default class HerdrVeilDialog extends View {
       error: this.error || "",
       fields: this.inputs.map((_, idx) => ({
         name: req.fields[idx]?.name || `field_${idx}`,
-        label: req.fields[idx]?.label || req.fields[idx]?.name || `Field ${idx + 1}`,
+        label:
+          req.fields[idx]?.label ||
+          req.fields[idx]?.name ||
+          t(locale, "fieldFallback", { index: idx + 1 }),
         masked: req.fields[idx]?.masked !== false,
         revealed: Boolean(this.revealed[idx]),
         focused: this.focusedIdx === idx,
@@ -1206,8 +1335,9 @@ export default class HerdrVeilDialog extends View {
   }
 
   override render(_cx: Context): NativeElement {
-    const c = palette();
+    const c = derivePalette();
     const sz = uiSizes();
+    const locale = detectLocale();
     const isKeep = isKeepLayoutActive();
     const req = this.req ?? SAMPLE;
     const origin = resolveOrigin(req);
@@ -1227,7 +1357,7 @@ export default class HerdrVeilDialog extends View {
       this.remainingSecs != null && this.remainingSecs <= 15 ? `${this.remainingSecs}s` : null;
 
     if (this.state !== "empty") {
-      const vm = this.buildSafeViewModel(req, origin, {
+      const vm = this.buildSafeViewModel(req, origin, locale, {
         cmdText,
         isUnboundMcp,
         isSudo,
@@ -1239,30 +1369,55 @@ export default class HerdrVeilDialog extends View {
       if (customFrame) return customFrame;
     }
 
-    const cardContent = v_flex()
+    let cardContent = v_flex()
       .w_full()
       .bg(c.popover)
       .child(
-        this.renderHeader(c, sz, {
+        this.renderHeader(c, sz, locale, {
           who: origin.who,
           where: origin.where,
+          machine: origin.machine,
           isRemote: origin.isRemote,
-          isElevated,
+          isElevatedAction,
           urgentText,
           isKeep,
         }),
-      )
-      .child(this.renderBody(c, sz, req, { cmdText, isUnboundMcp, isKeep }))
-      .child(this.renderFooter(c, sz, { isKeep, isElevatedAction }));
+      );
 
-    return this.wrapFrame(
-      c,
-      buildFloatingCard(c, {
-        id: "herdr-veil-dialog",
-        width: 470,
+    if (this.state !== "empty") {
+      cardContent = cardContent.child(this.renderTrustStrip(c, sz, locale, isKeep));
+    }
+
+    cardContent = cardContent.child(
+      this.renderBody(c, sz, locale, req, {
+        cmdText,
+        isUnboundMcp,
+        isElevatedAction,
         isKeep,
-        child: cardContent,
       }),
     );
+
+    if (isKeep && this.state !== "empty") {
+      const keepInputs = this.renderKeepInputBands(c, sz, locale, req, isElevatedAction);
+      if (keepInputs) {
+        cardContent = cardContent.child(keepInputs);
+      }
+    }
+
+    cardContent = cardContent.child(
+      this.renderFooter(c, sz, locale, {
+        isKeep,
+        isElevatedAction,
+      }),
+    );
+
+    const card = buildFloatingCard(c, {
+      id: "herdr-veil-dialog",
+      width: isKeep ? 520 : 480,
+      isKeep,
+      child: cardContent,
+    });
+
+    return this.wrapFrame(c, card, false);
   }
 }

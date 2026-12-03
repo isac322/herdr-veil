@@ -471,6 +471,28 @@ def main(argv: list[str] | None = None) -> int:
                         shutil.copy2(skins_src, skins_dst)
                 mod_files_installed.append(str(skins_dst))
 
+            icons_src = mod_src / "icons"
+            icons_dst = mod_dest / "icons"
+            if args.release and args.dry_run:
+                print(f"[dry-run] Would copy downloaded icons/*.svg -> {icons_dst}")
+            else:
+                icon_files = sorted(icons_src.glob("*.svg")) if icons_src.is_dir() else []
+                if not icon_files:
+                    raise SystemExit(f"Missing mod icons: {icons_src}")
+                if not args.dry_run:
+                    icons_dst.mkdir(parents=True, exist_ok=True)
+                    expected_names = {icon_file.name for icon_file in icon_files}
+                    for existing_svg in icons_dst.glob("*.svg"):
+                        if existing_svg.name not in expected_names:
+                            existing_svg.unlink()
+                for icon_file in icon_files:
+                    dst_icon = icons_dst / icon_file.name
+                    if args.dry_run:
+                        print(f"[dry-run] Would copy {icon_file} -> {dst_icon}")
+                    else:
+                        shutil.copy2(icon_file, dst_icon)
+                    mod_files_installed.append(str(dst_icon))
+
             herdr_app = shutil.which("herdr-app")
             if herdr_app:
                 if args.dry_run:
