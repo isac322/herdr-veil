@@ -2095,14 +2095,37 @@ sys.exit(proc.returncode)
     );
     assert_eq!(String::from_utf8(out_d.stdout).unwrap(), "d=[REDACTED]\n");
 
-    // 3. Ambiguous failure ("the window hung up" with detached host close outliving hangup)
-    //    via direct control socket captures H1's peer PID, stays sticky across successors F and G
-    //    while H1 stays alive (even after chmod), then H recovers once H1 exits and H2 starts.
+    // 3. Switch watcher to default production DirectSocket transport (`HERDR_VEIL_HERDR_APP_BIN=herdr-app`)
+    //    talking directly to `HERDR_APP_HOME/herdr-app.sock` for both `overlay.close` and `mod.open`.
+    //    Ambiguous failure ("the window hung up" with detached host close outliving hangup)
+    //    captures H1's peer PID, stays sticky across successors F and G while H1 stays alive
+    //    (even after chmod), then H recovers once H1 exits and H2 starts.
+    watch_child.terminate();
+    let mut watch_direct_cmd = StdCommand::new(herdr_veil_bin());
+    h.apply_env(&mut watch_direct_cmd);
+    watch_direct_cmd
+        .env("HERDR_APP_HOME", &app_home)
+        .env(HERDR_APP_BIN_ENV, "herdr-app")
+        .env(REMOTE_VEIL_BIN_ENV, &remote_override)
+        .arg("watch")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut watch_direct = ChildGuard::spawn(watch_direct_cmd);
+    let d_watch2 = Instant::now() + Duration::from_secs(10);
+    while h.read_log().matches("ARGV: [events] [--json]").count() < 2 && Instant::now() < d_watch2 {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        h.read_log().matches("ARGV: [events] [--json]").count() >= 2,
+        "direct-socket watcher never started hc events"
+    );
+
     let spawn_control_server = || {
         let _ = fs::remove_file(&sock_ready_file);
         let server_py = r#"
-import fcntl, json, os, socket, subprocess, sys, time
-sock_path, ov_path, amb_flag, rel_path, done_path, ready_path = sys.argv[1:7]
+import fcntl, json, os, socket, subprocess, sys, time, urllib.request
+sock_path, ov_path, act_path, state_file, addr_file, rules_file, secret, amb_flag, rel_path, done_path, ready_path = sys.argv[1:12]
 try:
     os.unlink(sock_path)
 except FileNotFoundError:
@@ -2121,12 +2144,18 @@ while True:
     with conn:
         data = b""
         while b"\n" not in data:
-            chunk = conn.recv(1024)
+            chunk = conn.recv(4096)
             if not chunk:
                 break
             data += chunk
-        if os.path.exists(amb_flag):
-            host_worker = """
+        if not data:
+            continue
+        cmd = json.loads(data.decode("utf-8").strip())
+        op = cmd.get("do")
+        if op == "overlay.close":
+            oid = (cmd.get("args") or {}).get("id", "mod-herdr-veil")
+            if os.path.exists(amb_flag):
+                host_worker = """
 import fcntl, json, os, sys, time
 ov_p, oid, r_p, d_p = sys.argv[1:5]
 for _ in range(1500):
@@ -2142,22 +2171,77 @@ with open(ov_p + ".lock", "w") as lf:
         json.dump(sorted(s), f)
 open(d_p, "w").close()
 """
-            subprocess.Popen(
-                [sys.executable, "-c", host_worker, ov_path, "mod-herdr-veil", rel_path, done_path],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-            # Hang up without writing a JSON reply while server PID stays alive.
-        else:
+                subprocess.Popen(
+                    [sys.executable, "-c", host_worker, ov_path, oid, rel_path, done_path],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                # Hang up without writing a JSON reply while server PID stays alive.
+            else:
+                with open(ov_path + ".lock", "w") as lf:
+                    fcntl.flock(lf, fcntl.LOCK_EX)
+                    with open(ov_path, "r") as f:
+                        s = set(json.load(f))
+                    s.discard(oid)
+                    with open(ov_path, "w") as f:
+                        json.dump(sorted(s), f)
+                conn.sendall(b'{"ok":true}\n')
+        elif op == "mod.open":
+            name = (cmd.get("args") or {}).get("name", "herdr-veil")
+            oid = f"mod-{name}"
             with open(ov_path + ".lock", "w") as lf:
                 fcntl.flock(lf, fcntl.LOCK_EX)
                 with open(ov_path, "r") as f:
-                    s = set(json.load(f))
-                s.discard("mod-herdr-veil")
+                    cur = set(json.load(f))
+                toggled = oid in cur
+                if toggled:
+                    cur.remove(oid)
+                else:
+                    cur.add(oid)
                 with open(ov_path, "w") as f:
-                    json.dump(sorted(s), f)
+                    json.dump(sorted(cur), f)
+            if toggled:
+                with open(act_path, "a") as af:
+                    af.write(json.dumps({"action": "toggled_closed", "id": oid}) + "\n")
+                conn.sendall(b'{"ok":true}\n')
+                continue
+            with open(state_file, "r") as sf:
+                desc = json.load(sf)
+            with open(addr_file, "w") as af:
+                af.write(desc["bridge_url"])
+            purpose = desc.get("purpose", "")
+            with open(act_path, "a") as af:
+                af.write(json.dumps({"action": "opened", "id": oid, "req_id": desc["req_id"], "purpose": purpose}) + "\n")
+            with open(rules_file, "r") as rf:
+                rules = json.load(rf)
+            if rules.get(purpose, "stall") == "submit":
+                poster = """
+import fcntl, json, sys, urllib.request
+url, token, body, ov_p, oid = sys.argv[1:6]
+req = urllib.request.Request(
+    url, data=body.encode(), method="POST",
+    headers={"Content-Type": "application/json", "Authorization": "Bearer " + token},
+)
+with urllib.request.urlopen(req, timeout=5) as resp:
+    assert resp.status == 200
+with open(ov_p + ".lock", "w") as lf:
+    fcntl.flock(lf, fcntl.LOCK_EX)
+    with open(ov_p, "r") as f:
+        s = set(json.load(f))
+    s.discard(oid)
+    with open(ov_p, "w") as f:
+        json.dump(sorted(s), f)
+"""
+                body = json.dumps({"req_id": desc["req_id"], "fields": {"password": secret}})
+                subprocess.Popen(
+                    [sys.executable, "-c", poster, desc["bridge_url"] + "/submit", desc["token"], body, ov_path, oid],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
             conn.sendall(b'{"ok":true}\n')
 "#;
         let child = StdCommand::new("python3")
@@ -2166,6 +2250,11 @@ open(d_p, "w").close()
                 server_py,
                 &sock_path.to_string_lossy(),
                 &h.overlays_file.to_string_lossy(),
+                &h.actions_file.to_string_lossy(),
+                &h.ui_request_path().to_string_lossy(),
+                &h.captured_bridge_addr_file.to_string_lossy(),
+                &h.rules_file.to_string_lossy(),
+                "lifecycle-secret",
                 &close_ambiguous_flag.to_string_lossy(),
                 &host_hung_release.to_string_lossy(),
                 &host_hung_finished.to_string_lossy(),
@@ -2316,5 +2405,5 @@ open(d_p, "w").close()
         "[deliver] [{req_j}] [--cancel] [--reason] [herdr_app_unavailable]"
     )));
 
-    watch_child.terminate();
+    watch_direct.terminate();
 }

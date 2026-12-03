@@ -1274,10 +1274,6 @@ fn unix_probe_connect_proves_exit(
 }
 
 impl HostSocketFingerprint {
-    fn capture(app_home_override: Option<&Path>) -> Option<Self> {
-        Self::capture_at_path(resolve_herdr_app_socket_path(app_home_override))
-    }
-
     fn capture_at_path(path: PathBuf) -> Option<Self> {
         let meta = fs::metadata(&path).ok()?;
         #[cfg(unix)]
@@ -1384,28 +1380,43 @@ async fn probe_herdr_app_window_absent(
 
 /// Best-effort close of any active `mod-herdr-veil` overlay only on final daemon exit
 /// (`WatchError::Shutdown` when no replacement/successor can run).
-async fn close_herdr_app_dialog_best_effort(
-    herdr_app_bin: &Path,
-    state_dir: &Path,
-    timeout: Duration,
-) -> Result<(), WatchError> {
-    let mut cmd = Command::new(herdr_app_bin);
-    cmd.args(["do", "overlay.close", "--id", HERDR_VEIL_OVERLAY_ID])
-        .env(STATE_DIR_ENV, state_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    if let Ok(mut child) = cmd.spawn()
-        && tokio::time::timeout(timeout, child.wait()).await.is_err()
-    {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        return Err(WatchError::HerdrAppFailed(
-            "timed out closing herdr-veil overlay".into(),
-        ));
+async fn close_herdr_app_dialog_best_effort(app: HerdrAppTarget<'_>, timeout: Duration) {
+    match app.transport {
+        HerdrAppTransport::DirectSocket { sock_dir } => {
+            let sock_path = resolve_herdr_app_socket_path(sock_dir);
+            let cmd_line = format!(
+                "{}\n",
+                serde_json::json!({
+                    "do": "overlay.close",
+                    "args": { "id": HERDR_VEIL_OVERLAY_ID }
+                })
+            );
+            let cancel = Arc::new(AtomicBool::new(false));
+            let _ = try_direct_control_command(&sock_path, &cmd_line, timeout, &cancel).await;
+        }
+        HerdrAppTransport::LauncherCli {
+            bin,
+            state_dir,
+            app_home_override,
+        } => {
+            let mut cmd = Command::new(bin);
+            cmd.args(["do", "overlay.close", "--id", HERDR_VEIL_OVERLAY_ID])
+                .env(STATE_DIR_ENV, state_dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            if let Some(dir) = app_home_override {
+                cmd.env("HERDR_APP_HOME", dir);
+            }
+            if let Ok(mut child) = cmd.spawn()
+                && tokio::time::timeout(timeout, child.wait()).await.is_err()
+            {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
+        }
     }
-    Ok(())
 }
 
 const HERDR_APP_CONTROL_READ_TIMEOUT: Duration = Duration::from_secs(35);
@@ -1420,19 +1431,46 @@ enum AckCloseOutcome {
     },
 }
 
-fn classify_control_socket_reply(
-    reply_result: Result<String, String>,
-    host_evidence: Option<HostExitEvidence>,
-) -> AckCloseOutcome {
-    let line = match reply_result {
-        Ok(line) => line,
-        Err(detail) => {
+#[derive(Debug)]
+enum DirectSocketResult {
+    NoWindow(String),
+    WouldBlock,
+    Replied {
+        line: String,
+        host_evidence: Option<HostExitEvidence>,
+    },
+    HungUpOrFailed {
+        detail: String,
+        host_evidence: Option<HostExitEvidence>,
+    },
+}
+
+fn classify_control_socket_outcome(outcome: DirectSocketResult) -> AckCloseOutcome {
+    let (line, host_evidence) = match outcome {
+        DirectSocketResult::NoWindow(detail) => {
+            return AckCloseOutcome::ConfirmedFailure(detail);
+        }
+        DirectSocketResult::WouldBlock => {
+            // `connect()` never entered the listener's accept queue, so nothing was sent.
+            return AckCloseOutcome::ConfirmedFailure(
+                "overlay.close connect would block (accept queue full)".into(),
+            );
+        }
+        DirectSocketResult::HungUpOrFailed {
+            detail,
+            host_evidence,
+        } => {
             return AckCloseOutcome::AmbiguousFailure {
                 msg: format!("overlay.close: {detail}"),
                 host_evidence,
             };
         }
+        DirectSocketResult::Replied {
+            line,
+            host_evidence,
+        } => (line, host_evidence),
     };
+
     let Ok(val) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
         return AckCloseOutcome::AmbiguousFailure {
             msg: format!("overlay.close malformed reply: {}", line.trim()),
@@ -1442,19 +1480,24 @@ fn classify_control_socket_reply(
     let Some(err_val) = val.get("error") else {
         return AckCloseOutcome::Ok;
     };
+    let line_bytes = line.as_bytes();
+    if is_unsupported_overlay_close_error(line_bytes, b"") {
+        return AckCloseOutcome::Ok;
+    }
+    if is_confirmed_overlay_close_rejection(line_bytes, b"") {
+        let err_str = err_val
+            .as_str()
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| err_val.to_string());
+        return AckCloseOutcome::ConfirmedFailure(format!("herdr-app: {err_str}"));
+    }
     let err_str = err_val
         .as_str()
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| err_val.to_string());
-    if is_unsupported_overlay_close_error(b"", err_str.as_bytes()) {
-        AckCloseOutcome::Ok
-    } else if is_confirmed_overlay_close_rejection(b"", err_str.as_bytes()) {
-        AckCloseOutcome::ConfirmedFailure(format!("herdr-app: {err_str}"))
-    } else {
-        AckCloseOutcome::AmbiguousFailure {
-            msg: format!("overlay.close error: {err_str}"),
-            host_evidence,
-        }
+    AckCloseOutcome::AmbiguousFailure {
+        msg: format!("overlay.close error: {err_str}"),
+        host_evidence,
     }
 }
 
@@ -1485,121 +1528,138 @@ async fn read_control_socket_line(stream: &mut tokio::net::UnixStream) -> Result
     }
 }
 
-async fn try_direct_overlay_close(sock_path: &Path) -> Option<AckCloseOutcome> {
-    let cmd_line = format!(
-        "{}\n",
-        serde_json::json!({
-            "do": "overlay.close",
-            "args": { "id": HERDR_VEIL_OVERLAY_ID }
-        })
-    );
+struct CancelFlagOnDrop(Arc<AtomicBool>);
+impl Drop for CancelFlagOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+async fn try_direct_control_command(
+    sock_path: &Path,
+    cmd_line: &str,
+    timeout: Duration,
+    cancel: &Arc<AtomicBool>,
+) -> DirectSocketResult {
+    let _cancel_guard = CancelFlagOnDrop(Arc::clone(cancel));
     #[cfg(unix)]
     {
-        let connect_deadline = tokio::time::Instant::now() + Duration::from_millis(200);
-        let mut stream = loop {
-            match tokio::net::UnixStream::connect(sock_path).await {
-                Ok(stream) => break stream,
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    if tokio::time::Instant::now() >= connect_deadline {
-                        return Some(AckCloseOutcome::ConfirmedFailure(
-                            "overlay.close connect would block (accept queue full)".into(),
+        let _ = cancel;
+        let sock_display = sock_path.display().to_string();
+        let fut = async {
+            let connect_deadline =
+                tokio::time::Instant::now() + timeout.min(Duration::from_millis(200));
+            let mut stream = loop {
+                match tokio::net::UnixStream::connect(sock_path).await {
+                    Ok(stream) => break stream,
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        if tokio::time::Instant::now() >= connect_deadline {
+                            return DirectSocketResult::WouldBlock;
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    Err(err) => {
+                        return DirectSocketResult::NoWindow(format!(
+                            "no Herdr window at {sock_display}: {err}"
                         ));
                     }
-                    tokio::time::sleep(Duration::from_millis(25)).await;
                 }
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                    ) =>
-                {
-                    return None;
-                }
-                Err(err) => {
-                    return Some(AckCloseOutcome::ConfirmedFailure(format!(
-                        "no Herdr window at {}: {err}",
-                        sock_path.display()
-                    )));
-                }
+            };
+
+            // Capture peer process identity directly from this connected socket BEFORE sending
+            // the command, eliminating races from restarts before connect or exit before cleanup.
+            let peer_pid = stream
+                .peer_cred()
+                .ok()
+                .and_then(|cred| cred.pid())
+                .filter(|&pid| pid > 0);
+            let host_evidence = match peer_pid {
+                Some(pid) => Some(HostExitEvidence::PeerProcess(
+                    crate::os_priv::PeerProcessIdentity::capture_unix_peer(pid),
+                )),
+                None => HostSocketFingerprint::capture_at_path(sock_path.to_path_buf())
+                    .map(HostExitEvidence::SocketFingerprint),
+            };
+
+            if let Err(err) = stream.write_all(cmd_line.as_bytes()).await {
+                return DirectSocketResult::HungUpOrFailed {
+                    detail: format!("socket write failed: {err}"),
+                    host_evidence,
+                };
+            }
+            if let Err(err) = stream.flush().await {
+                return DirectSocketResult::HungUpOrFailed {
+                    detail: format!("socket flush failed: {err}"),
+                    host_evidence,
+                };
+            }
+            match read_control_socket_line(&mut stream).await {
+                Ok(line) => DirectSocketResult::Replied {
+                    line,
+                    host_evidence,
+                },
+                Err(detail) => DirectSocketResult::HungUpOrFailed {
+                    detail,
+                    host_evidence,
+                },
             }
         };
-
-        // Capture peer process identity directly from this connected socket BEFORE sending
-        // `overlay.close`, eliminating races from restarts before connect or exit before cleanup.
-        let peer_pid = stream
-            .peer_cred()
-            .ok()
-            .and_then(|cred| cred.pid())
-            .filter(|&pid| pid > 0);
-        let evidence = match peer_pid {
-            Some(pid) => Some(HostExitEvidence::PeerProcess(
-                crate::os_priv::PeerProcessIdentity::capture_unix_peer(pid),
-            )),
-            None => HostSocketFingerprint::capture_at_path(sock_path.to_path_buf())
-                .map(HostExitEvidence::SocketFingerprint),
-        };
-
-        let exchange = async {
-            stream
-                .write_all(cmd_line.as_bytes())
-                .await
-                .map_err(|err| format!("socket write failed: {err}"))?;
-            stream
-                .flush()
-                .await
-                .map_err(|err| format!("socket flush failed: {err}"))?;
-            read_control_socket_line(&mut stream).await
-        };
-        let reply = match tokio::time::timeout(HERDR_APP_CONTROL_READ_TIMEOUT, exchange).await {
+        match tokio::time::timeout(timeout, fut).await {
             Ok(res) => res,
-            Err(_) => Err("the window did not answer".to_owned()),
-        };
-        Some(classify_control_socket_reply(reply, evidence))
+            Err(_) => DirectSocketResult::HungUpOrFailed {
+                detail: "timed out waiting for control socket reply".to_owned(),
+                host_evidence: None,
+            },
+        }
     }
     #[cfg(windows)]
     {
         let sock_owned = sock_path.to_path_buf();
-        let line_bytes = cmd_line.into_bytes();
+        let line_bytes = cmd_line.as_bytes().to_vec();
+        let deadline = std::time::Instant::now() + timeout;
+        let cancel_w = Arc::clone(cancel);
         let outcome = tokio::task::spawn_blocking(move || {
-            crate::os_priv::win_af_unix_send_line(
-                &sock_owned,
-                &line_bytes,
-                HERDR_APP_CONTROL_READ_TIMEOUT,
-            )
+            crate::os_priv::win_af_unix_send_line(&sock_owned, &line_bytes, deadline, &cancel_w)
         })
         .await;
         match outcome {
-            Ok(crate::os_priv::WinControlSocketOutcome::NoWindow) => None,
+            Ok(crate::os_priv::WinControlSocketOutcome::NoWindow) => {
+                DirectSocketResult::NoWindow(format!("no Herdr window at {}", sock_path.display()))
+            }
             Ok(crate::os_priv::WinControlSocketOutcome::WouldBlock) => {
-                Some(AckCloseOutcome::ConfirmedFailure(
-                    "overlay.close connect would block (accept queue full)".into(),
-                ))
+                DirectSocketResult::WouldBlock
             }
             Ok(crate::os_priv::WinControlSocketOutcome::Replied { peer, line }) => {
-                let evidence = peer.map(HostExitEvidence::PeerProcess).or_else(|| {
+                let host_evidence = peer.map(HostExitEvidence::PeerProcess).or_else(|| {
                     HostSocketFingerprint::capture_at_path(sock_path.to_path_buf())
                         .map(HostExitEvidence::SocketFingerprint)
                 });
-                Some(classify_control_socket_reply(Ok(line), evidence))
+                DirectSocketResult::Replied {
+                    line,
+                    host_evidence,
+                }
             }
             Ok(crate::os_priv::WinControlSocketOutcome::HungUpOrFailed { peer, detail }) => {
-                let evidence = peer.map(HostExitEvidence::PeerProcess).or_else(|| {
+                let host_evidence = peer.map(HostExitEvidence::PeerProcess).or_else(|| {
                     HostSocketFingerprint::capture_at_path(sock_path.to_path_buf())
                         .map(HostExitEvidence::SocketFingerprint)
                 });
-                Some(classify_control_socket_reply(Err(detail), evidence))
+                DirectSocketResult::HungUpOrFailed {
+                    detail,
+                    host_evidence,
+                }
             }
-            Err(err) => Some(AckCloseOutcome::AmbiguousFailure {
-                msg: format!("overlay.close socket task error: {err}"),
+            Err(err) => DirectSocketResult::HungUpOrFailed {
+                detail: format!("control socket task error: {err}"),
                 host_evidence: HostSocketFingerprint::capture_at_path(sock_path.to_path_buf())
                     .map(HostExitEvidence::SocketFingerprint),
-            }),
+            },
         }
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (sock_path, cmd_line);
-        None
+        let _ = (cmd_line, timeout);
+        DirectSocketResult::NoWindow(format!("no Herdr window at {}", sock_path.display()))
     }
 }
 
@@ -1631,8 +1691,7 @@ async fn run_acknowledged_overlay_close_via_cli(
         Err(err) => {
             return AckCloseOutcome::AmbiguousFailure {
                 msg: err.to_string(),
-                host_evidence: HostSocketFingerprint::capture(app_home_override)
-                    .map(HostExitEvidence::SocketFingerprint),
+                host_evidence: None,
             };
         }
     };
@@ -1646,44 +1705,62 @@ async fn run_acknowledged_overlay_close_via_cli(
     } else {
         AckCloseOutcome::AmbiguousFailure {
             msg,
-            host_evidence: HostSocketFingerprint::capture(app_home_override)
-                .map(HostExitEvidence::SocketFingerprint),
+            host_evidence: None,
         }
     }
 }
 
 async fn run_acknowledged_overlay_close(
-    herdr_app_bin: &Path,
-    state_dir: &Path,
-    app_home_override: Option<&Path>,
+    transport: OwnedHerdrAppTransport,
+    cancel: Arc<AtomicBool>,
 ) -> AckCloseOutcome {
-    let sock_path = resolve_herdr_app_socket_path(app_home_override);
-    if let Some(outcome) = try_direct_overlay_close(&sock_path).await {
-        return outcome;
+    match transport {
+        OwnedHerdrAppTransport::DirectSocket { sock_dir } => {
+            let sock_path = resolve_herdr_app_socket_path(sock_dir.as_deref());
+            let cmd_line = format!(
+                "{}\n",
+                serde_json::json!({
+                    "do": "overlay.close",
+                    "args": { "id": HERDR_VEIL_OVERLAY_ID }
+                })
+            );
+            let res = try_direct_control_command(
+                &sock_path,
+                &cmd_line,
+                HERDR_APP_CONTROL_READ_TIMEOUT,
+                &cancel,
+            )
+            .await;
+            classify_control_socket_outcome(res)
+        }
+        OwnedHerdrAppTransport::LauncherCli {
+            bin,
+            state_dir,
+            app_home_override,
+        } => {
+            run_acknowledged_overlay_close_via_cli(&bin, &state_dir, app_home_override.as_deref())
+                .await
+        }
     }
-    run_acknowledged_overlay_close_via_cli(herdr_app_bin, state_dir, app_home_override).await
 }
 
 struct InFlightOverlayClose {
     rx: tokio::sync::watch::Receiver<Option<AckCloseOutcome>>,
+    cancel: Arc<AtomicBool>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl InFlightOverlayClose {
-    fn spawn_with_app_home(
-        herdr_app_bin: PathBuf,
-        state_dir: PathBuf,
-        app_home_override: Option<&Path>,
-    ) -> Self {
-        let app_home = app_home_override.map(Path::to_path_buf);
+    fn spawn(target: HerdrAppTarget<'_>) -> Self {
+        let owned = target.transport.to_owned_transport();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_w = Arc::clone(&cancel);
         let (tx, rx) = tokio::sync::watch::channel(None);
         let task = tokio::spawn(async move {
-            let outcome =
-                run_acknowledged_overlay_close(&herdr_app_bin, &state_dir, app_home.as_deref())
-                    .await;
+            let outcome = run_acknowledged_overlay_close(owned, cancel_w).await;
             let _ = tx.send(Some(outcome));
         });
-        Self { rx, task }
+        Self { rx, cancel, task }
     }
 
     async fn wait_settled(&mut self) -> AckCloseOutcome {
@@ -1704,7 +1781,9 @@ impl InFlightOverlayClose {
 
     async fn shutdown_drain(mut self, timeout: Duration) {
         if tokio::time::timeout(timeout, &mut self.task).await.is_err() {
+            self.cancel.store(true, Ordering::Release);
             self.task.abort();
+            let _ = self.task.await;
         }
     }
 }
@@ -1715,28 +1794,90 @@ async fn old_host_exited_for_outcome(
 ) -> bool {
     match host_evidence {
         Some(HostExitEvidence::PeerProcess(peer)) => peer.has_exited(),
-        Some(HostExitEvidence::SocketFingerprint(fp)) => {
-            fp.host_exited(app.bin, app.state_dir, app.app_home_override)
-                .await
+        Some(HostExitEvidence::SocketFingerprint(fp)) => match app.transport {
+            HerdrAppTransport::DirectSocket { sock_dir } => {
+                fp.host_exited(Path::new("herdr-app"), Path::new("."), sock_dir)
+                    .await
+            }
+            HerdrAppTransport::LauncherCli {
+                bin,
+                state_dir,
+                app_home_override,
+            } => fp.host_exited(bin, state_dir, app_home_override).await,
+        },
+        None => match app.transport {
+            HerdrAppTransport::DirectSocket { .. } => false,
+            HerdrAppTransport::LauncherCli {
+                bin,
+                state_dir,
+                app_home_override,
+            } => probe_herdr_app_window_absent(bin, state_dir, app_home_override).await,
+        },
+    }
+}
+
+#[derive(Clone, Copy)]
+enum HerdrAppTransport<'a> {
+    DirectSocket {
+        sock_dir: Option<&'a Path>,
+    },
+    LauncherCli {
+        bin: &'a Path,
+        state_dir: &'a Path,
+        app_home_override: Option<&'a Path>,
+    },
+}
+
+#[derive(Clone)]
+enum OwnedHerdrAppTransport {
+    DirectSocket {
+        sock_dir: Option<PathBuf>,
+    },
+    LauncherCli {
+        bin: PathBuf,
+        state_dir: PathBuf,
+        app_home_override: Option<PathBuf>,
+    },
+}
+
+impl HerdrAppTransport<'_> {
+    fn to_owned_transport(self) -> OwnedHerdrAppTransport {
+        match self {
+            Self::DirectSocket { sock_dir } => OwnedHerdrAppTransport::DirectSocket {
+                sock_dir: sock_dir.map(Path::to_path_buf),
+            },
+            Self::LauncherCli {
+                bin,
+                state_dir,
+                app_home_override,
+            } => OwnedHerdrAppTransport::LauncherCli {
+                bin: bin.to_path_buf(),
+                state_dir: state_dir.to_path_buf(),
+                app_home_override: app_home_override.map(Path::to_path_buf),
+            },
         }
-        None => probe_herdr_app_window_absent(app.bin, app.state_dir, app.app_home_override).await,
     }
 }
 
 #[derive(Clone, Copy)]
 struct HerdrAppTarget<'a> {
-    bin: &'a Path,
-    state_dir: &'a Path,
-    app_home_override: Option<&'a Path>,
+    transport: HerdrAppTransport<'a>,
     close_wait_timeout: Duration,
 }
 
 impl<'a> HerdrAppTarget<'a> {
     fn from_config(config: &'a WatchConfig) -> Self {
+        let transport = if config.herdr_app_bin == Path::new("herdr-app") {
+            HerdrAppTransport::DirectSocket { sock_dir: None }
+        } else {
+            HerdrAppTransport::LauncherCli {
+                bin: &config.herdr_app_bin,
+                state_dir: &config.state_dir,
+                app_home_override: None,
+            }
+        };
         Self {
-            bin: &config.herdr_app_bin,
-            state_dir: &config.state_dir,
-            app_home_override: None,
+            transport,
             close_wait_timeout: HERDR_APP_CMD_TIMEOUT,
         }
     }
@@ -1750,11 +1891,7 @@ async fn cleanup_open_dialog_with_timeout(
 ) {
     // Any pre-close slot must already be empty before `mod.open`, but drain defensively if present.
     if pending_close.is_none() {
-        *pending_close = Some(InFlightOverlayClose::spawn_with_app_home(
-            app.bin.to_path_buf(),
-            app.state_dir.to_path_buf(),
-            app.app_home_override,
-        ));
+        *pending_close = Some(InFlightOverlayClose::spawn(app));
     }
     let Some(in_flight) = pending_close.as_mut() else {
         return;
@@ -1791,11 +1928,7 @@ where
     loop {
         let is_carried = pending_close.is_some();
         if !is_carried {
-            *pending_close = Some(InFlightOverlayClose::spawn_with_app_home(
-                app.bin.to_path_buf(),
-                app.state_dir.to_path_buf(),
-                app.app_home_override,
-            ));
+            *pending_close = Some(InFlightOverlayClose::spawn(app));
         }
         let wait_deadline = tokio::time::Instant::now() + app.close_wait_timeout;
         let outcome = {
@@ -1872,25 +2005,74 @@ where
     }
 }
 
-async fn open_herdr_app_dialog(herdr_app_bin: &Path, state_dir: &Path) -> Result<(), WatchError> {
-    let mut cmd = Command::new(herdr_app_bin);
-    cmd.args(["do", "mod.open", "--name", "herdr-veil"])
-        .env(STATE_DIR_ENV, state_dir)
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-    let output = tokio::time::timeout(HERDR_APP_CMD_TIMEOUT, cmd.output())
-        .await
-        .map_err(|_| WatchError::HerdrAppFailed("timed out opening herdr-veil overlay".into()))?
-        .map_err(|err| WatchError::HerdrAppFailed(err.to_string()))?;
+async fn open_herdr_app_dialog(app: HerdrAppTarget<'_>) -> Result<(), WatchError> {
+    match app.transport {
+        HerdrAppTransport::DirectSocket { sock_dir } => {
+            let sock_path = resolve_herdr_app_socket_path(sock_dir);
+            let cmd_line = format!(
+                "{}\n",
+                serde_json::json!({
+                    "do": "mod.open",
+                    "args": { "name": "herdr-veil" }
+                })
+            );
+            let cancel = Arc::new(AtomicBool::new(false));
+            match try_direct_control_command(&sock_path, &cmd_line, HERDR_APP_CMD_TIMEOUT, &cancel)
+                .await
+            {
+                DirectSocketResult::NoWindow(detail) => Err(WatchError::HerdrAppFailed(detail)),
+                DirectSocketResult::WouldBlock => Err(WatchError::HerdrAppFailed(
+                    "mod.open connect would block (accept queue full)".into(),
+                )),
+                DirectSocketResult::HungUpOrFailed { detail, .. } => {
+                    Err(WatchError::HerdrAppFailed(detail))
+                }
+                DirectSocketResult::Replied { line, .. } => {
+                    let val: serde_json::Value =
+                        serde_json::from_str(line.trim()).map_err(|err| {
+                            WatchError::HerdrAppFailed(format!("mod.open malformed reply: {err}"))
+                        })?;
+                    if let Some(err_val) = val.get("error") {
+                        let msg = err_val
+                            .as_str()
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| err_val.to_string());
+                        return Err(WatchError::HerdrAppFailed(msg));
+                    }
+                    Ok(())
+                }
+            }
+        }
+        HerdrAppTransport::LauncherCli {
+            bin,
+            state_dir,
+            app_home_override,
+        } => {
+            let mut cmd = Command::new(bin);
+            cmd.args(["do", "mod.open", "--name", "herdr-veil"])
+                .env(STATE_DIR_ENV, state_dir)
+                .stdin(Stdio::null())
+                .kill_on_drop(true);
+            if let Some(dir) = app_home_override {
+                cmd.env("HERDR_APP_HOME", dir);
+            }
+            let output = tokio::time::timeout(HERDR_APP_CMD_TIMEOUT, cmd.output())
+                .await
+                .map_err(|_| {
+                    WatchError::HerdrAppFailed("timed out opening herdr-veil overlay".into())
+                })?
+                .map_err(|err| WatchError::HerdrAppFailed(err.to_string()))?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(WatchError::HerdrAppFailed(format!(
-            "exit {:?}: {stderr}",
-            output.status.code()
-        )));
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                return Err(WatchError::HerdrAppFailed(format!(
+                    "exit {:?}: {stderr}",
+                    output.status.code()
+                )));
+            }
+            Ok(())
+        }
     }
-    Ok(())
 }
 
 /// Handles one queued `veil.req=<req_id>` end-to-end (metadata -> HTTP bridge -> dialog -> deliver).
@@ -2140,7 +2322,7 @@ where
         return Ok(());
     }
 
-    if let Err(err) = open_herdr_app_dialog(&config.herdr_app_bin, &config.state_dir).await {
+    if let Err(err) = open_herdr_app_dialog(HerdrAppTarget::from_config(config)).await {
         drop(bridge);
         handoff_guard.remove_now();
         send_remote_cancel(config, machine, req_id, "herdr_app_unavailable").await;
@@ -2205,9 +2387,8 @@ where
         Err(WatchError::Shutdown) => {
             let cleared_val = *cleared_state.lock().unwrap_or_else(|p| p.into_inner());
             if cleared_val.is_none() {
-                let _ = close_herdr_app_dialog_best_effort(
-                    &config.herdr_app_bin,
-                    &config.state_dir,
+                close_herdr_app_dialog_best_effort(
+                    HerdrAppTarget::from_config(config),
                     HERDR_APP_SHUTDOWN_CLOSE_TIMEOUT,
                 )
                 .await;
@@ -3034,9 +3215,11 @@ exit 0
 
         let mut pending: Option<InFlightOverlayClose> = None;
         let app_target = |close_wait_timeout| HerdrAppTarget {
-            bin: &app_bin,
-            state_dir: &state_dir,
-            app_home_override: Some(&root),
+            transport: HerdrAppTransport::LauncherCli {
+                bin: &app_bin,
+                state_dir: &state_dir,
+                app_home_override: Some(&root),
+            },
             close_wait_timeout,
         };
 
@@ -3214,16 +3397,14 @@ while True:
         let sock_path = root.join("herdr-app.sock");
         let mode_file = root.join("mode.txt");
         let ready_file = root.join("ready.txt");
-        // Fallback binary fails immediately if ever reached while socket exists.
-        let app_bin = root.join("missing-cli-fallback");
 
         fs::write(&mode_file, "hangup").unwrap();
         let mut host1 = Some(spawn_mock_control_host(&sock_path, &mode_file, &ready_file));
         let mut pending: Option<InFlightOverlayClose> = None;
         let target = HerdrAppTarget {
-            bin: &app_bin,
-            state_dir: &state_dir,
-            app_home_override: Some(&root),
+            transport: HerdrAppTransport::DirectSocket {
+                sock_dir: Some(&root),
+            },
             close_wait_timeout: Duration::from_secs(2),
         };
 
@@ -3273,9 +3454,9 @@ while True:
         assert!(matches!(out3, PreCloseOutcome::Ready));
         assert!(pending.is_none());
 
-        // 4. Post-dialog cleanup retaining an ambiguous close ("the window did not answer")
-        //    also blocks until H2 exits and H3 starts.
-        fs::write(&mode_file, "timeout").unwrap();
+        // 4. Post-dialog cleanup retaining an ambiguous close ("hangup") blocks until H2 exits
+        //    and H3 starts.
+        fs::write(&mode_file, "hangup").unwrap();
         cleanup_open_dialog_with_timeout(target, &mut pending).await;
         assert!(pending.is_some());
 
@@ -3305,6 +3486,40 @@ while True:
         )
         .await;
         assert!(matches!(out5, PreCloseOutcome::Ready));
+        assert!(pending.is_none());
+
+        // 5. A structured GUI watchdog reply (`{"error":"the window did not answer"}`) is a
+        //    confirmed rejection from the live server: it does NOT stay sticky, so the next
+        //    request recovers on the SAME still-running host `_host3` without restarting it.
+        fs::write(&mode_file, "timeout").unwrap();
+        let shut6 = std::future::pending::<()>();
+        tokio::pin!(shut6);
+        let out6 = await_pre_close_before_handoff(
+            target,
+            &mut pending,
+            shut6.as_mut(),
+            None,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        )
+        .await;
+        assert!(matches!(out6, PreCloseOutcome::Failed(_)));
+        assert!(pending.is_none());
+
+        fs::write(&mode_file, "ok").unwrap();
+        let shut7 = std::future::pending::<()>();
+        tokio::pin!(shut7);
+        let out7 = await_pre_close_before_handoff(
+            target,
+            &mut pending,
+            shut7.as_mut(),
+            None,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        )
+        .await;
+        assert!(
+            matches!(out7, PreCloseOutcome::Ready),
+            "confirmed watchdog reply must allow same-host recovery once responsive"
+        );
         assert!(pending.is_none());
 
         let _ = fs::remove_dir_all(&root);
@@ -3337,9 +3552,11 @@ exit 1
         let empty_sock_home = root.join("no-sock-home");
         fs::create_dir_all(&empty_sock_home).unwrap();
         let no_sock_target = HerdrAppTarget {
-            bin: &app_bin,
-            state_dir: &state_dir,
-            app_home_override: Some(&empty_sock_home),
+            transport: HerdrAppTransport::LauncherCli {
+                bin: &app_bin,
+                state_dir: &state_dir,
+                app_home_override: Some(&empty_sock_home),
+            },
             close_wait_timeout: Duration::from_secs(2),
         };
         let mut pending: Option<InFlightOverlayClose> = None;
@@ -3396,7 +3613,7 @@ exit 1
         //    `HostSocketFingerprint::host_exited` treats a busy listener as indeterminate (`false`).
         let real_sock = root.join("herdr-app.sock");
         let _unaccepted_real = UnixListener::bind(&real_sock).unwrap();
-        let fp_real = HostSocketFingerprint::capture(Some(&root)).unwrap();
+        let fp_real = HostSocketFingerprint::capture_at_path(real_sock.clone()).unwrap();
         let mut backlog_clients = Vec::new();
         for _ in 0..256 {
             match tokio::time::timeout(
@@ -3451,7 +3668,6 @@ exit 1
         let mode_file = root.join("mode.txt");
         let ready_file = root.join("ready.txt");
         let marker = root.join("handoff");
-        let app_bin = root.join("missing-cli-fallback");
 
         // H1 receives A's close, unlinks `herdr-app.sock`, waits for H2 to bind `herdr-app.sock`,
         // and ONLY THEN hangs up A's socket and exits. H2 is already bound BEFORE A's read sees EOF.
@@ -3480,9 +3696,9 @@ exit 1
         });
 
         let target = HerdrAppTarget {
-            bin: &app_bin,
-            state_dir: &state_dir,
-            app_home_override: Some(&root),
+            transport: HerdrAppTransport::DirectSocket {
+                sock_dir: Some(&root),
+            },
             close_wait_timeout: Duration::from_secs(5),
         };
         let mut pending: Option<InFlightOverlayClose> = None;
@@ -3549,5 +3765,51 @@ exit 1
                 .join("herdr-app.sock");
             assert_eq!(resolve_herdr_app_socket_path(None), expected);
         }
+    }
+
+    #[test]
+    fn direct_socket_classifier_separates_watchdog_reply_from_local_timeout_and_splits_transport() {
+        // Structured server watchdog reply is a confirmed rejection (clears sticky slot).
+        assert!(matches!(
+            classify_control_socket_outcome(DirectSocketResult::Replied {
+                line: r#"{"error":"the window did not answer"}"#.into(),
+                host_evidence: None,
+            }),
+            AckCloseOutcome::ConfirmedFailure(_)
+        ));
+        // Local socket timeout / hangup stays ambiguous (retains sticky slot).
+        assert!(matches!(
+            classify_control_socket_outcome(DirectSocketResult::HungUpOrFailed {
+                detail: "timed out waiting for control socket reply".into(),
+                host_evidence: None,
+            }),
+            AckCloseOutcome::AmbiguousFailure { .. }
+        ));
+        assert!(matches!(
+            classify_control_socket_outcome(DirectSocketResult::NoWindow("missing".into())),
+            AckCloseOutcome::ConfirmedFailure(_)
+        ));
+
+        let default_cfg = WatchConfig {
+            hc: HcClient::from_env(),
+            herdr_app_bin: PathBuf::from("herdr-app"),
+            remote_veil_bin: None,
+            state_dir: PathBuf::from("/tmp/state"),
+            initial_backoff: INITIAL_BACKOFF,
+            max_backoff: MAX_BACKOFF,
+        };
+        assert!(matches!(
+            HerdrAppTarget::from_config(&default_cfg).transport,
+            HerdrAppTransport::DirectSocket { sock_dir: None }
+        ));
+
+        let launcher_cfg = WatchConfig {
+            herdr_app_bin: PathBuf::from("/custom/bin/herdr-launcher"),
+            ..default_cfg
+        };
+        assert!(matches!(
+            HerdrAppTarget::from_config(&launcher_cfg).transport,
+            HerdrAppTransport::LauncherCli { .. }
+        ));
     }
 }
