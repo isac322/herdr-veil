@@ -294,17 +294,25 @@ fn mount_enforces_ownership(path: &Path) -> Result<bool, String> {
         return Ok(false);
     }
     let df_text = String::from_utf8_lossy(&df_out.stdout);
+    if df_text.lines().count() != 2 {
+        return Ok(false);
+    }
     let Some(line) = df_text.lines().nth(1) else {
         return Ok(false);
     };
-    let mut rest = line.trim_start();
+    let trimmed = line.trim_start();
+    let Some(fs_ws) = trimmed.find(char::is_whitespace) else {
+        return Ok(false);
+    };
+    let fs_name = &trimmed[..fs_ws];
+    let mut rest = trimmed;
     for _ in 0..5 {
         let Some(ws) = rest.find(char::is_whitespace) else {
             return Ok(false);
         };
         rest = rest[ws..].trim_start();
     }
-    let mount_point = rest.trim_end();
+    let mount_point = rest;
     if mount_point.is_empty() {
         return Ok(false);
     }
@@ -318,14 +326,14 @@ fn mount_enforces_ownership(path: &Path) -> Result<bool, String> {
         return Ok(false);
     }
     let mount_text = String::from_utf8_lossy(&mount_out.stdout);
-    let needle = format!(" on {mount_point} (");
+    let prefix = format!("{fs_name} on {mount_point} (");
     let Some(mount_line) = mount_text
         .lines()
-        .find(|line| line.contains(&needle) && line.ends_with(')'))
+        .find(|line| line.starts_with(&prefix) && line.ends_with(')'))
     else {
         return Ok(false);
     };
-    let opts_start = mount_line.rfind('(').map(|i| i + 1).unwrap_or(0);
+    let opts_start = prefix.len();
     let opts_end = mount_line.len().saturating_sub(1);
     let opts: Vec<&str> = mount_line[opts_start..opts_end]
         .split(',')
@@ -374,6 +382,23 @@ fn check_trusted_dir_meta(path: &Path, euid: u32) -> Result<Option<u64>, String>
     }
 }
 
+fn check_trusted_dir_and_mount(
+    path: &Path,
+    euid: u32,
+    checked_devs: &mut Vec<u64>,
+) -> Result<bool, String> {
+    let Some(dev) = check_trusted_dir_meta(path, euid)? else {
+        return Ok(false);
+    };
+    if !checked_devs.contains(&dev) {
+        if !mount_enforces_ownership(path)? {
+            return Ok(false);
+        }
+        checked_devs.push(dev);
+    }
+    Ok(true)
+}
+
 fn verify_or_create_trusted_base(candidate: &Path, euid: u32) -> Option<PathBuf> {
     if !candidate.is_absolute() {
         return None;
@@ -410,12 +435,8 @@ fn verify_or_create_trusted_base(candidate: &Path, euid: u32) -> Option<PathBuf>
     let mut cur = fs::canonicalize(existing).ok()?;
     let mut checked_devs = Vec::new();
     for anc in cur.ancestors() {
-        let dev = check_trusted_dir_meta(anc, euid).ok()??;
-        if !checked_devs.contains(&dev) {
-            if !mount_enforces_ownership(anc).ok()? {
-                return None;
-            }
-            checked_devs.push(dev);
+        if !check_trusted_dir_and_mount(anc, euid, &mut checked_devs).ok()? {
+            return None;
         }
     }
     for comp in missing_tail {
@@ -425,12 +446,8 @@ fn verify_or_create_trusted_base(candidate: &Path, euid: u32) -> Option<PathBuf>
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(_) => return None,
         }
-        let dev = check_trusted_dir_meta(&cur, euid).ok()??;
-        if !checked_devs.contains(&dev) {
-            if !mount_enforces_ownership(&cur).ok()? {
-                return None;
-            }
-            checked_devs.push(dev);
+        if !check_trusted_dir_and_mount(&cur, euid, &mut checked_devs).ok()? {
+            return None;
         }
     }
     Some(cur)
@@ -570,16 +587,14 @@ fn try_install_shared_executable(
     content: &str,
     expected_uid: u32,
 ) -> Result<(), String> {
-    let mut linked_fresh = false;
     if !verify_trusted_executable(dst, content, expected_uid) {
         let parent = dst.parent().expect("script path has parent");
         let stage = StageDirGuard(create_exclusive_named_dir(parent, "stage", expected_uid)?);
         let tmp = stage.0.join("bin");
         write_isolated_executable(&tmp, content)?;
+        warmup_executable(&tmp)?;
         match fs::hard_link(&tmp, dst) {
-            Ok(()) => {
-                linked_fresh = true;
-            }
+            Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                 if !verify_trusted_executable(dst, content, expected_uid) {
                     return Err(format!(
@@ -591,13 +606,7 @@ fn try_install_shared_executable(
             Err(err) => return Err(format!("hard_link {}: {err}", dst.display())),
         }
     }
-    if let Err(err) = warmup_executable(dst) {
-        if linked_fresh {
-            let _ = fs::remove_file(dst);
-        }
-        return Err(err);
-    }
-    Ok(())
+    warmup_executable(dst)
 }
 
 fn try_install_private_executable(
@@ -628,7 +637,8 @@ fn try_init_shared_pair(
 ) -> Result<SharedMockScripts, String> {
     let dir = base.join(format!("hv-p3-scripts-{euid}-{tag:016x}"));
     ensure_runtime_dir(&dir).map_err(|err| format!("ensure {}: {err}", dir.display()))?;
-    if check_trusted_dir_meta(&dir, euid)?.is_none() {
+    let mut checked_devs = Vec::new();
+    if !check_trusted_dir_and_mount(&dir, euid, &mut checked_devs)? {
         return Err(format!("dir {} failed trust checks", dir.display()));
     }
     let hc_bin = dir.join("hc");
