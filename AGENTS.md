@@ -22,6 +22,7 @@ Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) before implementing or modifyi
 ## 3. Distribution, Nix & Anti-Drift Quality Loop
 
 - **Zero-toolchain prompt installation**: Precompiled `mods/herdr-veil/main.js` and 5-target release binaries let users install via a single prompt (`RECIPE.md`) with zero `cargo`, `bun`, or `node` prerequisites.
+- **Release-only installation paths**: All installation docs and scripts ([RECIPE.md](RECIPE.md), [README.md](README.md), [scripts/install.py](scripts/install.py)) must follow GitHub Releases (`releases/latest` or release version tags) and must never reference `raw.githubusercontent.com/.../main/` or unpinned `git clone` URLs; CI enforces this invariant.
 - **README positioning**: Keep [README.md](README.md) concise and anchored on safely entering `sudo`/secrets inside coding agents without model exposure—never frame it as a mere CLI wrapper demo.
 - **Nix packaging**: Prefer consuming verified GitHub Release prebuilt archives over building from source in downstream Nix definitions.
 - **MSRV synchronization**: Keep `package.rust-version` in [Cargo.toml](Cargo.toml) (`1.88`) synchronized with [README.md](README.md) and [RECIPE.md](RECIPE.md); CI enforces parity.

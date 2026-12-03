@@ -324,15 +324,26 @@ def install_askpass_alias(target_bin: Path, alias_path: Path, dry_run: bool) -> 
         os.symlink(target_bin, alias_path)
 
 
-def print_snippets(installed_bin: Path, askpass_path: Path, root: Path, repo: str, ephemeral_root: bool) -> None:
+def print_snippets(
+    installed_bin: Path,
+    askpass_path: Path,
+    root: Path,
+    repo: str,
+    release_version: str | None,
+) -> None:
     bin_str = str(installed_bin)
     askpass_str = str(askpass_path)
     skill_path = root / "agents" / "SKILL.md"
-    skill_ref = (
-        f"https://raw.githubusercontent.com/{repo}/main/agents/SKILL.md"
-        if ephemeral_root or not skill_path.is_file()
-        else str(skill_path)
-    )
+    if release_version:
+        if release_version == "latest":
+            skill_ref = f"https://github.com/{repo}/releases/latest/download/SKILL.md"
+        else:
+            tag = release_version if release_version.startswith("v") else f"v{release_version}"
+            skill_ref = f"https://github.com/{repo}/releases/download/{tag}/SKILL.md"
+    elif skill_path.is_file() and not skill_path.resolve().is_relative_to(Path(tempfile.gettempdir()).resolve()):
+        skill_ref = str(skill_path)
+    else:
+        skill_ref = f"https://github.com/{repo}/releases/latest/download/SKILL.md"
     print("\n--- Minimal Setup Snippets (Zero Custom Env Wrappers Needed) ---")
     print("MCP server (agy / claude / omp):")
     print(json.dumps({"mcpServers": {"herdr-veil": {"command": bin_str, "args": ["mcp"]}}}, indent=2))
@@ -496,7 +507,7 @@ def main(argv: list[str] | None = None) -> int:
             if install_ui:
                 print(f"Installed Herdr.app mod to {mod_dest}")
 
-        print_snippets(dest_bin, askpass_alias, root, args.repo, bool(args.release))
+        print_snippets(dest_bin, askpass_alias, root, args.repo, args.release)
     return 0
 
 

@@ -48,7 +48,7 @@ jobs:
           local_dts="$(find . -path ./node_modules -prune -o -path ./target -prune -o -name '*.d.ts' -print)"
           test -z "$local_dts"
 
-      - name: Run Python & MSRV parity checks
+      - name: Run Python, MSRV & release-install parity checks
         run: |
           python3 -m py_compile scripts/install.py scripts/uninstall.py scripts/package_release.py
           python3 -m unittest -v tests/test_install_py.py
@@ -58,6 +58,12 @@ jobs:
           for doc in ("README.md", "RECIPE.md"):
               text = pathlib.Path(doc).read_text()
               assert f"Rust {msrv}+" in text or f"Rust `{msrv}+`" in text, f"{doc} missing Rust {msrv}+"
+              assert "raw.githubusercontent.com/isac322/herdr-veil/main/" not in text, f"{doc} must not point to raw main"
+              for line in text.splitlines():
+                  if "git clone " in line and "herdr-veil" in line:
+                      assert "--branch" in line, f"{doc} has unpinned git clone: {line}"
+          for script in pathlib.Path("scripts").glob("*.py"):
+              assert "raw.githubusercontent.com/" not in script.read_text(), f"{script} must not reference raw.githubusercontent.com"
           '
 
   check-macos:

@@ -402,6 +402,28 @@ class InstallerTests(unittest.TestCase):
         )
         self.assertEqual(dry_req.returncode, 0, dry_req.stderr)
         self.assertIn("gh attestation verify", dry_req.stdout)
+        self.assertIn("https://github.com/isac322/herdr-veil/releases/latest/download/SKILL.md", dry_req.stdout)
+        self.assertNotIn("raw.githubusercontent.com", dry_req.stdout)
+
+        dry_tag = subprocess.run(
+            [
+                sys.executable,
+                str(INSTALL_PY),
+                "--release",
+                "v0.1.0",
+                "--bin-dir",
+                str(self.bin_dir),
+                "--app-home",
+                str(self.app_home),
+                "--dry-run",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(dry_tag.returncode, 0, dry_tag.stderr)
+        self.assertIn("https://github.com/isac322/herdr-veil/releases/download/v0.1.0/SKILL.md", dry_tag.stdout)
+        self.assertNotIn("raw.githubusercontent.com", dry_tag.stdout)
 
         mod = _load_install_module()
         sample = self.root / "att.tar.gz"

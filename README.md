@@ -12,11 +12,11 @@ Paste either prompt into your coding agent (`claude`, `codex`, `agy`, or `omp`):
 
 - UI host (`herdr-app` desktop, plus any remote `hc` machines you approve):
   ```text
-  Read ~/.config/herdr-app/AGENTS.md and https://raw.githubusercontent.com/isac322/herdr-veil/main/RECIPE.md, then install herdr-veil from https://github.com/isac322/herdr-veil and verify with `herdr-veil service status`.
+  Read ~/.config/herdr-app/AGENTS.md and https://github.com/isac322/herdr-veil/releases/latest/download/RECIPE.md, then install the latest release of herdr-veil from https://github.com/isac322/herdr-veil/releases/latest and verify with `herdr-veil service status`.
   ```
 - Headless agent server (`herdr-core` only, zero background daemons):
   ```text
-  Read https://raw.githubusercontent.com/isac322/herdr-veil/main/RECIPE.md and install herdr-veil (--agent-only) from https://github.com/isac322/herdr-veil on this server, then verify with `herdr-veil --version`.
+  Read https://github.com/isac322/herdr-veil/releases/latest/download/RECIPE.md and install the latest release of herdr-veil (--agent-only) from https://github.com/isac322/herdr-veil/releases/latest on this server, then verify with `herdr-veil --version`.
   ```
 
 See [RECIPE.md](RECIPE.md) for the security disclosure, approval steps, and verification commands.
@@ -159,38 +159,58 @@ GitHub Releases (`herdr-veil-<os>-<arch>.tar.gz` + `SHA256SUMS.txt`) include bot
 
 Supported release targets: `macos-aarch64`, `macos-x86_64`, `linux-x86_64` (static musl), `linux-aarch64` (static musl), and `windows-x86_64`.
 
-UI host (Linux / macOS):
+UI host (Linux / macOS — verify `SHA256SUMS.txt` and SLSA provenance, then run the bundled installer):
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/isac322/herdr-veil/main/scripts/install.py
-python3 install.py --release --start-service
-rm -f install.py
-```
-
-Or verify checksums and SLSA provenance before extracting an archive manually:
-
-```bash
-sha256sum -c SHA256SUMS.txt --ignore-missing
-gh attestation verify herdr-veil-<os>-<arch>.tar.gz --repo isac322/herdr-veil
-tar -xzf herdr-veil-<os>-<arch>.tar.gz
-cd herdr-veil
-python3 scripts/install.py --start-service
+case "$(uname -s)-$(uname -m)" in
+  Darwin-arm64|Darwin-aarch64) ASSET="herdr-veil-macos-aarch64.tar.gz" ;;
+  Darwin-x86_64|Darwin-amd64)  ASSET="herdr-veil-macos-x86_64.tar.gz" ;;
+  Linux-x86_64|Linux-amd64)    ASSET="herdr-veil-linux-x86_64.tar.gz" ;;
+  Linux-aarch64|Linux-arm64)   ASSET="herdr-veil-linux-aarch64.tar.gz" ;;
+  *) echo "Unsupported target: $(uname -s)-$(uname -m)" >&2; exit 1 ;;
+esac
+tmp="$(mktemp -d)"
+curl -fsSL "https://github.com/isac322/herdr-veil/releases/latest/download/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
+curl -fsSL "https://github.com/isac322/herdr-veil/releases/latest/download/$ASSET" -o "$tmp/$ASSET"
+(cd "$tmp" && (sha256sum -c SHA256SUMS.txt --ignore-missing 2>/dev/null || shasum -a 256 -c SHA256SUMS.txt --ignore-missing))
+if command -v gh >/dev/null 2>&1; then gh attestation verify "$tmp/$ASSET" --repo isac322/herdr-veil; fi
+tar -xzf "$tmp/$ASSET" -C "$tmp"
+python3 "$tmp/herdr-veil/scripts/install.py" --start-service
+rm -rf "$tmp"
 ```
 
 Windows PowerShell (UI host):
 
 ```powershell
-Invoke-WebRequest -Uri https://raw.githubusercontent.com/isac322/herdr-veil/main/scripts/install.py -OutFile install.py
-python install.py --release --start-service
-Remove-Item install.py
+$tmp = New-Item -ItemType Directory -Path ([IO.Path]::Combine([IO.Path]::GetTempPath(), "herdr-veil-" + [Guid]::NewGuid()))
+Invoke-WebRequest -Uri "https://github.com/isac322/herdr-veil/releases/latest/download/SHA256SUMS.txt" -OutFile "$tmp\SHA256SUMS.txt"
+Invoke-WebRequest -Uri "https://github.com/isac322/herdr-veil/releases/latest/download/herdr-veil-windows-x86_64.tar.gz" -OutFile "$tmp\herdr-veil-windows-x86_64.tar.gz"
+$expected = (Select-String -Path "$tmp\SHA256SUMS.txt" -Pattern "herdr-veil-windows-x86_64\.tar\.gz$").Line.Split()[0].ToLower()
+$actual = (Get-FileHash "$tmp\herdr-veil-windows-x86_64.tar.gz" -Algorithm SHA256).Hash.ToLower()
+if ($actual -ne $expected) { throw "SHA256 mismatch" }
+if (Get-Command gh -ErrorAction SilentlyContinue) { gh attestation verify "$tmp\herdr-veil-windows-x86_64.tar.gz" --repo isac322/herdr-veil }
+tar -xzf "$tmp\herdr-veil-windows-x86_64.tar.gz" -C "$tmp"
+python "$tmp\herdr-veil\scripts\install.py" --start-service
+Remove-Item -Recurse -Force $tmp
 ```
 
 Remote agent-only host (installs only `herdr-veil` and `herdr-veil-askpass`, no UI mod or background service):
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/isac322/herdr-veil/main/scripts/install.py
-python3 install.py --release --agent-only
-rm -f install.py
+case "$(uname -s)-$(uname -m)" in
+  Darwin-arm64|Darwin-aarch64) ASSET="herdr-veil-macos-aarch64.tar.gz" ;;
+  Darwin-x86_64|Darwin-amd64)  ASSET="herdr-veil-macos-x86_64.tar.gz" ;;
+  Linux-x86_64|Linux-amd64)    ASSET="herdr-veil-linux-x86_64.tar.gz" ;;
+  Linux-aarch64|Linux-arm64)   ASSET="herdr-veil-linux-aarch64.tar.gz" ;;
+  *) echo "Unsupported target: $(uname -s)-$(uname -m)" >&2; exit 1 ;;
+esac
+tmp="$(mktemp -d)"
+curl -fsSL "https://github.com/isac322/herdr-veil/releases/latest/download/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
+curl -fsSL "https://github.com/isac322/herdr-veil/releases/latest/download/$ASSET" -o "$tmp/$ASSET"
+(cd "$tmp" && (sha256sum -c SHA256SUMS.txt --ignore-missing 2>/dev/null || shasum -a 256 -c SHA256SUMS.txt --ignore-missing))
+tar -xzf "$tmp/$ASSET" -C "$tmp"
+python3 "$tmp/herdr-veil/scripts/install.py" --agent-only
+rm -rf "$tmp"
 ```
 
 ### Build from source (fallback)
@@ -198,7 +218,8 @@ rm -f install.py
 Prerequisites: Rust 1.88+ (`cargo`), Python 3, and Herdr (`mods/herdr-veil/main.js` is committed precompiled, so `bun` is only needed when editing `ui/*.ts`). On macOS builds outside Nix, set `LIBRARY_PATH="$(xcrun --show-sdk-path)/usr/lib"` if the linker cannot locate system libraries.
 
 ```bash
-git clone https://github.com/isac322/herdr-veil.git
+TAG="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/isac322/herdr-veil/releases/latest | xargs basename)"
+git clone --branch "$TAG" --depth 1 https://github.com/isac322/herdr-veil.git
 cd herdr-veil
 python3 scripts/install.py --from-source --start-service
 ```
@@ -206,7 +227,8 @@ python3 scripts/install.py --from-source --start-service
 Remote agent-only host from source:
 
 ```bash
-git clone https://github.com/isac322/herdr-veil.git
+TAG="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/isac322/herdr-veil/releases/latest | xargs basename)"
+git clone --branch "$TAG" --depth 1 https://github.com/isac322/herdr-veil.git
 cd herdr-veil
 python3 scripts/install.py --agent-only --from-source
 ```
@@ -215,7 +237,7 @@ See [agents/SKILL.md](agents/SKILL.md) for optional coding-agent instructions.
 
 ## Uninstall
 
-From your cloned `herdr-veil` directory, run the manifest-based uninstaller to remove binaries, the `herdr-veil` UI mod, and the watcher service without altering unrelated files or `herdr-keep`:
+From your extracted release archive or checked-out `herdr-veil` release tag, run the manifest-based uninstaller to remove binaries, the `herdr-veil` UI mod, and the watcher service without altering unrelated files or `herdr-keep`:
 
 ```bash
 python3 scripts/uninstall.py

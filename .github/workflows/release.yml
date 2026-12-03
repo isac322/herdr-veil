@@ -69,6 +69,14 @@ jobs:
             mods/herdr-veil/mod.json
             mods/herdr-veil/custom_skins.js
 
+      - name: Upload verified release docs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-docs
+          path: |
+            RECIPE.md
+            agents/SKILL.md
+
   build-release:
     name: Build Archive (${{ matrix.target }})
     needs: [verify]
@@ -287,12 +295,23 @@ jobs:
           path: release-assets
           merge-multiple: true
 
+      - name: Download verified release docs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-docs
+          path: release-docs
+
       - name: Generate & verify SHA256SUMS.txt
         working-directory: release-assets
         run: |
           sha256sum -- *.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
+
+      - name: Verify release docs exist
+        run: |
+          test -f release-docs/RECIPE.md
+          test -f release-docs/agents/SKILL.md
 
       - name: Attest build provenance (SLSA)
         if: startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true
@@ -315,5 +334,7 @@ jobs:
             --generate-notes \
             --verify-tag \
             release-assets/*.tar.gz \
-            release-assets/SHA256SUMS.txt
+            release-assets/SHA256SUMS.txt \
+            release-docs/RECIPE.md \
+            release-docs/agents/SKILL.md
           gh release edit "$TAG" --repo "$REPO" --draft=false
