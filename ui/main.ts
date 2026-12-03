@@ -384,6 +384,7 @@ function renderInputWithPlaceholder(
   idx: number,
   field: FieldSpec | undefined,
   locale: SupportedLocale,
+  hasValue: boolean,
 ): NativeElement {
   const placeholderText =
     field?.masked === false ? field.label || field.name : t(locale, "placeholderMasked");
@@ -391,7 +392,7 @@ function renderInputWithPlaceholder(
     .relative()
     .flex_1()
     .min_w(0)
-    .when(!inputState.value() && Boolean(placeholderText), (el) =>
+    .when(!hasValue && Boolean(placeholderText), (el) =>
       el.child(
         div()
           .id(`veil-placeholder-${idx}`)
@@ -1043,7 +1044,17 @@ export default class HerdrVeilDialog extends View {
             .py(4)
             .gap(6)
             .items_center()
-            .child(renderInputWithPlaceholder(c, sz, inputState, idx, field, locale))
+            .child(
+              renderInputWithPlaceholder(
+                c,
+                sz,
+                inputState,
+                idx,
+                field,
+                locale,
+                Boolean(this.hasValues[idx]),
+              ),
+            )
             .child(
               h_flex()
                 .id(`veil-toggle-${idx}`)
@@ -1170,7 +1181,17 @@ export default class HerdrVeilDialog extends View {
                 .flex_1()
                 .min_w(0)
                 .items_center()
-                .child(renderInputWithPlaceholder(c, sz, inputState, idx, field, locale)),
+                .child(
+                  renderInputWithPlaceholder(
+                    c,
+                    sz,
+                    inputState,
+                    idx,
+                    field,
+                    locale,
+                    Boolean(this.hasValues[idx]),
+                  ),
+                ),
             )
             .child(
               h_flex()
@@ -1408,7 +1429,17 @@ export default class HerdrVeilDialog extends View {
       slots: {
         input: (idx = 0) => {
           const inputState = this.inputs[idx];
-          return inputState ? Input.new(inputState).flex_1().min_w(0) : div();
+          return inputState
+            ? renderInputWithPlaceholder(
+                c,
+                sz,
+                inputState,
+                idx,
+                this.req?.fields[idx],
+                vm.locale,
+                Boolean(this.hasValues[idx]),
+              )
+            : div();
         },
         backdrop: (child, opts = {}) => {
           usedCustomBackdrop = true;

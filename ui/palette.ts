@@ -352,12 +352,8 @@ export function resolvePalette(
   }
 
   const midGrayNearPivot =
-    Math.abs(contrastRatio(popover, "#ffffff") - contrastRatio(popover, "#000000")) < 1.2;
-  const trustSurface = mixHex(
-    popover,
-    seedHex,
-    midGrayNearPivot ? 0.04 : surfaceDark ? 0.14 : 0.09,
-  );
+    Math.max(contrastRatio(popover, "#ffffff"), contrastRatio(popover, "#000000")) < 6.2;
+  const trustSurface = mixHex(popover, seedHex, midGrayNearPivot ? 0 : surfaceDark ? 0.14 : 0.09);
   const trustBorder = mixHex(popover, seedHex, surfaceDark ? 0.34 : 0.28);
   const actualTrustSurfaceDark = isHexDark(trustSurface);
   const trustText = tuneForContrast(
@@ -365,7 +361,7 @@ export function resolvePalette(
       hslToRgb({ h: baseH, s: Math.max(0.5, baseS), l: actualTrustSurfaceDark ? 0.68 : 0.28 }),
     ),
     trustSurface,
-    4.6,
+    4.5,
     !actualTrustSurfaceDark,
     chrome,
   );
@@ -386,18 +382,24 @@ export function resolvePalette(
     }
   }
 
-  const blockedWeight = midGrayNearPivot ? 0.04 : surfaceDark ? 0.14 : 0.11;
+  const blockedWeight = midGrayNearPivot ? 0 : surfaceDark ? 0.14 : 0.11;
   const blockedSurface = mixHex(popover, blockedSeed, blockedWeight);
   const blockedBorder = mixHex(popover, blockedSeed, surfaceDark ? 0.38 : 0.34);
   const blockedSurfaceDark = isHexDark(blockedSurface);
-  const blocked = tuneForContrast(blockedSeed, blockedSurface, 4.6, !blockedSurfaceDark, chrome);
+  const blocked = tuneForContrast(blockedSeed, blockedSurface, 4.5, !blockedSurfaceDark, chrome);
   const blockedFg: VeilColor =
-    contrastRatio(blocked, "#090b0f") > contrastRatio(blocked, "#ffffff") ? "#090b0f" : "#ffffff";
+    contrastRatio(blocked, "#090b0f") >= 4.5
+      ? contrastRatio(blocked, "#090b0f") >= contrastRatio(blocked, "#ffffff")
+        ? "#090b0f"
+        : "#ffffff"
+      : contrastRatio(blocked, "#000000") >= contrastRatio(blocked, "#ffffff")
+        ? "#000000"
+        : "#ffffff";
 
-  const dangerWeight = midGrayNearPivot ? 0.04 : surfaceDark ? 0.14 : 0.1;
+  const dangerWeight = midGrayNearPivot ? 0 : surfaceDark ? 0.14 : 0.1;
   const dangerSurface = mixHex(popover, dangerSeed, dangerWeight);
   const dangerSurfaceDark = isHexDark(dangerSurface);
-  const danger = tuneForContrast(dangerSeed, dangerSurface, 4.6, !dangerSurfaceDark);
+  const danger = tuneForContrast(dangerSeed, dangerSurface, 4.5, !dangerSurfaceDark);
 
   return {
     isDark,

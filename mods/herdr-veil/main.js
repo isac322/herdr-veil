@@ -398,11 +398,11 @@ function resolvePalette(tTok, hs) {
   } else {
     trustPrimary = tuneForContrast(trustPrimary, "#ffffff", 4.8, true);
   }
-  const midGrayNearPivot = Math.abs(contrastRatio(popover, "#ffffff") - contrastRatio(popover, "#000000")) < 1.2;
-  const trustSurface = mixHex(popover, seedHex, midGrayNearPivot ? 0.04 : surfaceDark ? 0.14 : 0.09);
+  const midGrayNearPivot = Math.max(contrastRatio(popover, "#ffffff"), contrastRatio(popover, "#000000")) < 6.2;
+  const trustSurface = mixHex(popover, seedHex, midGrayNearPivot ? 0 : surfaceDark ? 0.14 : 0.09);
   const trustBorder = mixHex(popover, seedHex, surfaceDark ? 0.34 : 0.28);
   const actualTrustSurfaceDark = isHexDark(trustSurface);
-  const trustText = tuneForContrast(rgbToHex(hslToRgb({ h: baseH, s: Math.max(0.5, baseS), l: actualTrustSurfaceDark ? 0.68 : 0.28 })), trustSurface, 4.6, !actualTrustSurfaceDark, chrome);
+  const trustText = tuneForContrast(rgbToHex(hslToRgb({ h: baseH, s: Math.max(0.5, baseS), l: actualTrustSurfaceDark ? 0.68 : 0.28 })), trustSurface, 4.5, !actualTrustSurfaceDark, chrome);
   let codeBg = tok.canvas ? compositeOver(asHexColor(tok.canvas, popover), popover) : appBg;
   if (contrastRatio(codeBg, popover) < 1.08) {
     codeBg = isHexDark(popover) ? mixHex(popover, "#000000", 0.32) : mixHex(popover, chrome, 0.9);
@@ -414,16 +414,16 @@ function resolvePalette(tTok, hs) {
       codeBg = mixHex(popover, "#0f172a", 0.055);
     }
   }
-  const blockedWeight = midGrayNearPivot ? 0.04 : surfaceDark ? 0.14 : 0.11;
+  const blockedWeight = midGrayNearPivot ? 0 : surfaceDark ? 0.14 : 0.11;
   const blockedSurface = mixHex(popover, blockedSeed, blockedWeight);
   const blockedBorder = mixHex(popover, blockedSeed, surfaceDark ? 0.38 : 0.34);
   const blockedSurfaceDark = isHexDark(blockedSurface);
-  const blocked = tuneForContrast(blockedSeed, blockedSurface, 4.6, !blockedSurfaceDark, chrome);
-  const blockedFg = contrastRatio(blocked, "#090b0f") > contrastRatio(blocked, "#ffffff") ? "#090b0f" : "#ffffff";
-  const dangerWeight = midGrayNearPivot ? 0.04 : surfaceDark ? 0.14 : 0.1;
+  const blocked = tuneForContrast(blockedSeed, blockedSurface, 4.5, !blockedSurfaceDark, chrome);
+  const blockedFg = contrastRatio(blocked, "#090b0f") >= 4.5 ? contrastRatio(blocked, "#090b0f") >= contrastRatio(blocked, "#ffffff") ? "#090b0f" : "#ffffff" : contrastRatio(blocked, "#000000") >= contrastRatio(blocked, "#ffffff") ? "#000000" : "#ffffff";
+  const dangerWeight = midGrayNearPivot ? 0 : surfaceDark ? 0.14 : 0.1;
   const dangerSurface = mixHex(popover, dangerSeed, dangerWeight);
   const dangerSurfaceDark = isHexDark(dangerSurface);
-  const danger = tuneForContrast(dangerSeed, dangerSurface, 4.6, !dangerSurfaceDark);
+  const danger = tuneForContrast(dangerSeed, dangerSurface, 4.5, !dangerSurfaceDark);
   return {
     isDark,
     canvas,
@@ -715,9 +715,9 @@ function buildActionButton(c, sz, {
   }
   return el;
 }
-function renderInputWithPlaceholder(c, sz, inputState, idx, field, locale) {
+function renderInputWithPlaceholder(c, sz, inputState, idx, field, locale, hasValue) {
   const placeholderText = field?.masked === false ? field.label || field.name : t(locale, "placeholderMasked");
-  return div().relative().flex_1().min_w(0).when(!inputState.value() && Boolean(placeholderText), (el) => el.child(div().id(`veil-placeholder-${idx}`).absolute().inset_0().px(4).flex().items_center().text_size(sz.control).text_color(c.dim).truncate().child(placeholderText))).child(Input.new(inputState).w_full().min_w(0));
+  return div().relative().flex_1().min_w(0).when(!hasValue && Boolean(placeholderText), (el) => el.child(div().id(`veil-placeholder-${idx}`).absolute().inset_0().px(4).flex().items_center().text_size(sz.control).text_color(c.dim).truncate().child(placeholderText))).child(Input.new(inputState).w_full().min_w(0));
 }
 function buildFloatingCard(c, {
   id,
@@ -1119,7 +1119,7 @@ class HerdrVeilDialog extends View {
         const field = req.fields[idx];
         const focused = this.focusedIdx === idx;
         const labelText = field?.label || field?.name || t(locale, "fieldFallback", { index: idx + 1 });
-        const rowWrap = h_flex().w_full().bg(c.input).rounded(6).overflow_hidden().border_1().border_color(focused ? statusColor : c.borderStrong).pl(10).pr(6).py(4).gap(6).items_center().child(renderInputWithPlaceholder(c, sz, inputState, idx, field, locale)).child(h_flex().id(`veil-toggle-${idx}`).flex_none().px(8).py(3).gap(5).rounded(4).bg(c.raised).items_center().justify_center().cursor_pointer().hover((sh) => sh.bg(c.hover)).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_ev, c2) => {
+        const rowWrap = h_flex().w_full().bg(c.input).rounded(6).overflow_hidden().border_1().border_color(focused ? statusColor : c.borderStrong).pl(10).pr(6).py(4).gap(6).items_center().child(renderInputWithPlaceholder(c, sz, inputState, idx, field, locale, Boolean(this.hasValues[idx]))).child(h_flex().id(`veil-toggle-${idx}`).flex_none().px(8).py(3).gap(5).rounded(4).bg(c.raised).items_center().justify_center().cursor_pointer().hover((sh) => sh.bg(c.hover)).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_ev, c2) => {
           c2.stop_propagation();
           this.toggleMask(idx, c2);
         }).child(icon(this.revealed[idx] ? "eye-off" : "eye", 13, c.muted)).child(div().text_size(sz.meta).font_medium().text_color(c.fg).child(this.revealed[idx] ? t(locale, "hide") : t(locale, "show"))));
@@ -1154,7 +1154,7 @@ class HerdrVeilDialog extends View {
         if (fieldLabel) {
           band = band.child(h_flex().flex_initial().min_w(0).max_w(180).h_full().overflow_hidden().items_center().pr(6).child(div().max_w_full().truncate().px(6).py(2).bg(c.chrome).text_size(sz.meta).font_semibold().text_color(c.muted).child(fieldLabel)));
         }
-        band = band.child(h_flex().flex_1().min_w(0).items_center().child(renderInputWithPlaceholder(c, sz, inputState, idx, field, locale))).child(h_flex().id(`veil-toggle-${idx}`).flex_none().h_full().px(12).gap(5).bg(c.raised).items_center().justify_center().cursor_pointer().hover((sh) => sh.bg(c.hover)).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_ev, c2) => {
+        band = band.child(h_flex().flex_1().min_w(0).items_center().child(renderInputWithPlaceholder(c, sz, inputState, idx, field, locale, Boolean(this.hasValues[idx])))).child(h_flex().id(`veil-toggle-${idx}`).flex_none().h_full().px(12).gap(5).bg(c.raised).items_center().justify_center().cursor_pointer().hover((sh) => sh.bg(c.hover)).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_ev, c2) => {
           c2.stop_propagation();
           this.toggleMask(idx, c2);
         }).child(icon(this.revealed[idx] ? "eye-off" : "eye", 14, c.muted)).child(div().text_size(sz.sub).font_medium().text_color(c.fg).child(this.revealed[idx] ? t(locale, "hide") : t(locale, "show"))));
@@ -1277,7 +1277,7 @@ class HerdrVeilDialog extends View {
       slots: {
         input: (idx = 0) => {
           const inputState = this.inputs[idx];
-          return inputState ? Input.new(inputState).flex_1().min_w(0) : div();
+          return inputState ? renderInputWithPlaceholder(c, sz, inputState, idx, this.req?.fields[idx], vm.locale, Boolean(this.hasValues[idx])) : div();
         },
         backdrop: (child, opts = {}) => {
           usedCustomBackdrop = true;

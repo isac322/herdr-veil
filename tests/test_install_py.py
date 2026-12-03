@@ -692,6 +692,106 @@ class InstallerTests(unittest.TestCase):
         self.assertTrue(custom_svg.is_file())
         self.assertFalse((self.app_home / "mods" / "herdr-veil" / "icons" / "shield-check.svg").exists())
 
+    def test_relative_app_home_upgrade_and_failed_herdr_check_rollback(self) -> None:
+        # 1. Installing with relative --app-home from dir A and upgrading with absolute path from dir B must succeed.
+        dir_a = self.root / "dir-a"
+        dir_b = self.root / "dir-b"
+        dir_a.mkdir()
+        dir_b.mkdir()
+        rel_bin_dir = self.root / "rel-bin"
+        rel_res = subprocess.run(
+            [
+                sys.executable,
+                str(INSTALL_PY),
+                "--prebuilt-bin",
+                str(self.fake_bin),
+                "--bin-dir",
+                str(rel_bin_dir),
+                "--app-home",
+                "rel-app",
+                "--yes",
+            ],
+            cwd=str(dir_a),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(rel_res.returncode, 0, rel_res.stderr)
+        abs_app_home = (dir_a / "rel-app").resolve()
+        manifest_data = json.loads((rel_bin_dir / ".herdr-veil-install.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest_data["mod_dir"], str(abs_app_home / "mods" / "herdr-veil"))
+
+        rel_up = subprocess.run(
+            [
+                sys.executable,
+                str(INSTALL_PY),
+                "--prebuilt-bin",
+                str(self.fake_bin),
+                "--bin-dir",
+                str(rel_bin_dir),
+                "--app-home",
+                str(abs_app_home),
+                "--yes",
+            ],
+            cwd=str(dir_b),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(rel_up.returncode, 0, rel_up.stderr)
+
+        # 2. Failed `herdr-app check` on first install must roll back new UI files so retry succeeds cleanly.
+        rb_bin = self.root / "rb-bin"
+        rb_app = self.root / "rb-app"
+        stub_dir = self.root / "stub-bin"
+        stub_dir.mkdir()
+        stub_name = "herdr-app.cmd" if IS_WINDOWS else "herdr-app"
+        herdr_stub = stub_dir / stub_name
+        herdr_stub.write_text("@echo off\r\nexit /b 1\r\n" if IS_WINDOWS else "#!/bin/sh\nexit 1\n", encoding="utf-8")
+        if not IS_WINDOWS:
+            os.chmod(herdr_stub, stat.S_IRWXU)
+        env_with_stub = {**os.environ, "PATH": f"{stub_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+        fail_res = subprocess.run(
+            [
+                sys.executable,
+                str(INSTALL_PY),
+                "--prebuilt-bin",
+                str(self.fake_bin),
+                "--bin-dir",
+                str(rb_bin),
+                "--app-home",
+                str(rb_app),
+                "--yes",
+            ],
+            env=env_with_stub,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(fail_res.returncode, 0)
+        self.assertFalse((rb_app / "mods" / "herdr-veil" / "icons" / "x.svg").exists())
+
+        herdr_stub.write_text("@echo off\r\nexit /b 0\r\n" if IS_WINDOWS else "#!/bin/sh\nexit 0\n", encoding="utf-8")
+        retry_res = subprocess.run(
+            [
+                sys.executable,
+                str(INSTALL_PY),
+                "--prebuilt-bin",
+                str(self.fake_bin),
+                "--bin-dir",
+                str(rb_bin),
+                "--app-home",
+                str(rb_app),
+                "--yes",
+            ],
+            env=env_with_stub,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(retry_res.returncode, 0, retry_res.stderr)
+        self.assertTrue((rb_app / "mods" / "herdr-veil" / "icons" / "x.svg").is_file())
+
     def test_uninstall_fallback_without_manifest_removes_icons_dir(self) -> None:
         res = subprocess.run(
             [

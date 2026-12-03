@@ -49,6 +49,7 @@ const env = {
     focusCreated: 0,
     focusReleased: 0,
     timersScheduled: 0,
+    valueReads: 0,
   },
   pendingTimers: [] as { ms: number; cb: (cx: AsyncContext) => void }[],
 };
@@ -101,8 +102,10 @@ class MockInputState {
   }
   set_value(v: string) {
     this.valueStr = String(v);
+    this.handlers.change?.({}, makeCx());
   }
   value() {
+    env.stats.valueReads += 1;
     return this.valueStr;
   }
   focus() {
@@ -826,6 +829,7 @@ describe("herdr-veil dialog mod", () => {
 
     for (const flatHex of [
       "#000000",
+      "#696969",
       "#707070",
       "#737373",
       "#747474",
@@ -835,24 +839,29 @@ describe("herdr-veil dialog mod", () => {
       "#008080",
     ]) {
       for (const darkFlag of [false, true]) {
-        const flat = resolvePalette(
-          {
-            background: flatHex,
-            canvas: flatHex,
-            chrome: flatHex,
-            popover: flatHex,
-            done: "#00aa00",
-            blocked: "#f59e0b",
-            ansi1: "#f59e0b",
-          },
-          { dark: darkFlag },
-        );
-        expect(contrastRatio(flat.trustText, flat.trustSurface)).toBeGreaterThanOrEqual(4.5);
-        expect(contrastRatio(flat.trustText, flat.chrome)).toBeGreaterThanOrEqual(4.5);
-        expect(contrastRatio(flat.blocked, flat.blockedSurface)).toBeGreaterThanOrEqual(4.5);
-        expect(contrastRatio(flat.blocked, flat.chrome)).toBeGreaterThanOrEqual(4.5);
-        expect(contrastRatio(flat.blocked, flat.blockedFg)).toBeGreaterThanOrEqual(4.5);
-        expect(contrastRatio(flat.danger, flat.dangerSurface)).toBeGreaterThanOrEqual(4.5);
+        for (const [doneHex, blkHex, errHex] of [
+          ["#00aa00", "#f59e0b", "#f59e0b"],
+          ["#00ff00", "#550000", "#dc2626"],
+        ] as const) {
+          const flat = resolvePalette(
+            {
+              background: flatHex,
+              canvas: flatHex,
+              chrome: flatHex,
+              popover: flatHex,
+              done: doneHex,
+              blocked: blkHex,
+              ansi1: errHex,
+            },
+            { dark: darkFlag },
+          );
+          expect(contrastRatio(flat.trustText, flat.trustSurface)).toBeGreaterThanOrEqual(4.5);
+          expect(contrastRatio(flat.trustText, flat.chrome)).toBeGreaterThanOrEqual(4.5);
+          expect(contrastRatio(flat.blocked, flat.blockedSurface)).toBeGreaterThanOrEqual(4.5);
+          expect(contrastRatio(flat.blocked, flat.chrome)).toBeGreaterThanOrEqual(4.5);
+          expect(contrastRatio(flat.blocked, flat.blockedFg)).toBeGreaterThanOrEqual(4.5);
+          expect(contrastRatio(flat.danger, flat.dangerSurface)).toBeGreaterThanOrEqual(4.5);
+        }
       }
     }
 
@@ -976,10 +985,13 @@ describe("herdr-veil dialog mod", () => {
       env.hostSettingsRaw = null;
       resetCachedHostLocale();
 
-      // Preserve remote host prefix in vm.where for custom skins even when Keep splits @machine in built-in header.
+      // Custom skins using slots.input(0) preserve placeholder rendering without calling InputState.value() during render.
       let capturedSkinWhere = "";
+      let skinSlotPlaceholderPresent = false;
       customSkins.keep = (ctx: VeilSkinContext) => {
         capturedSkinWhere = ctx.vm.where;
+        const slotEl = ctx.slots.input(0);
+        skinSlotPlaceholderPresent = Boolean(findById(slotEl, "veil-placeholder-0"));
         return null;
       };
       env.sharedMap = { "keep.settings": { language: "ko" } };
@@ -1015,7 +1027,10 @@ describe("herdr-veil dialog mod", () => {
       const dlg = new HerdrVeilDialog();
       dlg.init(undefined, makeCx());
       await new Promise((r) => setTimeout(r, 20));
+      const readsBeforeRender = env.stats.valueReads;
       const tree = dlg.render(makeCx());
+      expect(env.stats.valueReads).toBe(readsBeforeRender);
+      expect(skinSlotPlaceholderPresent).toBe(true);
       expect(capturedSkinWhere).toBe(
         "very-long-production-bastion-hostname-that-must-truncate-cleanly:~/workspace/project",
       );

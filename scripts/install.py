@@ -390,8 +390,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="Print planned changes without modifying files.")
 
     args = parser.parse_args(argv)
-    bin_dir = Path(args.bin_dir).expanduser() if args.bin_dir else default_bin_dir()
-    app_home = Path(args.app_home).expanduser() if args.app_home else default_app_home()
+    bin_dir = (Path(args.bin_dir).expanduser() if args.bin_dir else default_bin_dir()).resolve()
+    app_home = (Path(args.app_home).expanduser() if args.app_home else default_app_home()).resolve()
     install_ui = not args.agent_only
 
     if args.agent_only and args.start_service:
@@ -450,8 +450,15 @@ def main(argv: list[str] | None = None) -> int:
                 loaded_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
                 if isinstance(loaded_manifest, dict):
                     prev_manifest = loaded_manifest
+                    prev_mod_dir_raw = loaded_manifest.get("mod_dir")
+                    prev_mod_dir_path = Path(prev_mod_dir_raw) if prev_mod_dir_raw else None
                     for raw_path in loaded_manifest.get("mod_files", []):
                         owned_path = Path(raw_path)
+                        if not owned_path.is_absolute() and prev_mod_dir_path is not None:
+                            try:
+                                owned_path = mod_dest / owned_path.relative_to(prev_mod_dir_path)
+                            except ValueError:
+                                pass
                         if owned_path.parent == icons_dst or owned_path.parent.resolve() == icons_dst.resolve():
                             prev_owned_icons.add(owned_path)
                             prev_owned_icon_keys.add(owned_path.resolve())
@@ -512,6 +519,7 @@ def main(argv: list[str] | None = None) -> int:
         install_askpass_alias(dest_bin, askpass_alias, args.dry_run)
 
         mod_files_installed: list[str] = []
+        newly_created_ui_files: list[Path] = []
         if install_ui:
             for fname in ("main.js", "mod.json"):
                 src_file = mod_src / fname
@@ -519,8 +527,11 @@ def main(argv: list[str] | None = None) -> int:
                 if args.dry_run:
                     print(f"[dry-run] Would copy {src_file} -> {dst_file}")
                 else:
+                    existed = dst_file.exists() or dst_file.is_symlink()
                     mod_dest.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(src_file, dst_file)
+                    if not existed:
+                        newly_created_ui_files.append(dst_file)
                 mod_files_installed.append(str(dst_file))
 
             skins_src = mod_src / "custom_skins.js"
@@ -537,6 +548,7 @@ def main(argv: list[str] | None = None) -> int:
                     else:
                         mod_dest.mkdir(parents=True, exist_ok=True)
                         shutil.copy2(skins_src, skins_dst)
+                        newly_created_ui_files.append(skins_dst)
                 mod_files_installed.append(str(skins_dst))
 
             if args.release and args.dry_run:
@@ -556,7 +568,10 @@ def main(argv: list[str] | None = None) -> int:
                     if args.dry_run:
                         print(f"[dry-run] Would copy {src_item} -> {dst_icon}")
                     else:
+                        existed = dst_icon.exists() or dst_icon.is_symlink()
                         shutil.copy2(src_item, dst_icon)
+                        if not existed:
+                            newly_created_ui_files.append(dst_icon)
                     mod_files_installed.append(str(dst_icon))
             elif prev_owned_icons and not args.dry_run:
                 for stale_icon in sorted(prev_owned_icons):
@@ -570,6 +585,17 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     res = subprocess.run([herdr_app, "check", str(mod_dest)], check=False)
                     if res.returncode != 0:
+                        for created in reversed(newly_created_ui_files):
+                            try:
+                                if created.exists() or created.is_symlink():
+                                    created.unlink()
+                            except OSError:
+                                pass
+                        for maybe_empty in (icons_dst, mod_dest):
+                            try:
+                                maybe_empty.rmdir()
+                            except OSError:
+                                pass
                         raise SystemExit(f"`herdr-app check {mod_dest}` failed with exit {res.returncode}")
 
         service_installed = False
