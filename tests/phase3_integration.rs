@@ -3,12 +3,12 @@
 use std::fs;
 use std::io::Write as _;
 use std::net::SocketAddr;
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use herdr_veil::ipc::ensure_runtime_dir;
 use herdr_veil::os_priv::effective_uid;
@@ -64,10 +64,14 @@ case "$cmd" in
         printf '%s\n' "$next" > "$COUNT_FILE"
         if [ "$next" -eq 1 ]; then
           printf '{"seq":1,"terminals":[{"address":"%s","labels":{"%s":"%s"}}]}\n' "$TERM_ADDR" "$LABEL_KEY" "$REQ_ID"
-          while [ ! -f "$DISCONNECT_FILE" ]; do
+          i=0
+          while [ ! -f "$DISCONNECT_FILE" ] && [ "$i" -lt 750 ]; do
             sleep 0.02
+            i=$((i + 1))
           done
-          printf '1\n' > "$ACK_FILE"
+          if [ -f "$DISCONNECT_FILE" ]; then
+            printf '1\n' > "$ACK_FILE"
+          fi
           exit 0
         else
           printf '{"seq":1,"terminals":[{"address":"%s","labels":{}}]}\n' "$TERM_ADDR"
@@ -253,6 +257,125 @@ fn fnv1a_64_pair(a: &[u8], b: &[u8]) -> u64 {
     hash
 }
 
+fn check_trusted_dir_meta(path: &Path, euid: u32) -> Result<bool, String> {
+    let meta =
+        fs::symlink_metadata(path).map_err(|err| format!("metadata {}: {err}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Ok(false);
+    }
+    let owner = meta.uid();
+    let mode = meta.permissions().mode();
+    let owner_trusted = owner == euid || owner == 0;
+    let writers_protected = (mode & 0o022) == 0 || (mode & 0o1000) != 0;
+    Ok(owner_trusted && writers_protected)
+}
+
+fn verify_or_create_trusted_base(candidate: &Path, euid: u32) -> Option<PathBuf> {
+    if !candidate.is_absolute() {
+        return None;
+    }
+    let mut prefix = PathBuf::new();
+    let mut deepest_existing = None;
+    let mut missing_tail = Vec::new();
+    let mut saw_missing = false;
+    for comp in candidate.components() {
+        prefix.push(comp);
+        if saw_missing {
+            missing_tail.push(comp);
+            continue;
+        }
+        match fs::symlink_metadata(&prefix) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    if meta.uid() != euid && meta.uid() != 0 {
+                        return None;
+                    }
+                } else if !meta.is_dir() {
+                    return None;
+                }
+                deepest_existing = Some(prefix.clone());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                saw_missing = true;
+                missing_tail.push(comp);
+            }
+            Err(_) => return None,
+        }
+    }
+    let existing = deepest_existing?;
+    let mut cur = fs::canonicalize(existing).ok()?;
+    for anc in cur.ancestors() {
+        if !check_trusted_dir_meta(anc, euid).ok()? {
+            return None;
+        }
+    }
+    for comp in missing_tail {
+        cur.push(comp);
+        match fs::DirBuilder::new().mode(0o700).create(&cur) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return None,
+        }
+        if !check_trusted_dir_meta(&cur, euid).ok()? {
+            return None;
+        }
+    }
+    Some(cur)
+}
+
+fn trusted_cache_parent(euid: u32) -> PathBuf {
+    let candidates = [
+        option_env!("CARGO_TARGET_TMPDIR").map(PathBuf::from),
+        Some(std::env::temp_dir()),
+        Some(PathBuf::from("/tmp")),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        if let Some(trusted) = verify_or_create_trusted_base(&candidate, euid) {
+            return trusted;
+        }
+    }
+    panic!("no trusted parent directory available for mock executable cache");
+}
+
+struct StageDirGuard(PathBuf);
+
+impl Drop for StageDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn create_exclusive_stage_dir(parent: &Path, expected_uid: u32) -> PathBuf {
+    for _ in 0..64 {
+        let seq = P3_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let stage = parent.join(format!("stage.{}.{}.{seq}", std::process::id(), nanos));
+        match fs::DirBuilder::new().mode(0o700).create(&stage) {
+            Ok(()) => {
+                let meta = fs::symlink_metadata(&stage).unwrap();
+                assert!(
+                    !meta.file_type().is_symlink()
+                        && meta.is_dir()
+                        && meta.uid() == expected_uid
+                        && (meta.permissions().mode() & 0o777) == 0o700,
+                    "created stage dir {} has unexpected metadata",
+                    stage.display()
+                );
+                return stage;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => panic!("failed to create staging dir {}: {err}", stage.display()),
+        }
+    }
+    panic!(
+        "exhausted retries creating exclusive staging dir under {}",
+        parent.display()
+    );
+}
+
 fn verify_trusted_executable(dst: &Path, expected_content: &str, expected_uid: u32) -> bool {
     let Ok(meta) = fs::symlink_metadata(dst) else {
         return false;
@@ -274,8 +397,9 @@ fn verify_trusted_executable(dst: &Path, expected_content: &str, expected_uid: u
 
 fn install_executable_once(dst: &Path, content: &str, expected_uid: u32) {
     if !verify_trusted_executable(dst, content, expected_uid) {
-        let seq = P3_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = dst.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+        let parent = dst.parent().expect("script path has parent");
+        let stage = StageDirGuard(create_exclusive_stage_dir(parent, expected_uid));
+        let tmp = stage.0.join("bin");
         let mut writer = StdCommand::new("/bin/sh")
             .args(["-c", "cat > \"$1\" && chmod 0755 \"$1\"", "sh"])
             .arg(&tmp)
@@ -301,7 +425,6 @@ fn install_executable_once(dst: &Path, content: &str, expected_uid: u32) {
             }
             Err(err) => panic!("failed to install mock script {}: {err}", dst.display()),
         }
-        let _ = fs::remove_file(&tmp);
     }
     let status = StdCommand::new(dst)
         .env("HV_MOCK_WARMUP", "1")
@@ -317,9 +440,7 @@ fn shared_mock_scripts() -> &'static SharedMockScripts {
     static SCRIPTS: OnceLock<SharedMockScripts> = OnceLock::new();
     SCRIPTS.get_or_init(|| {
         let euid = effective_uid();
-        let base = option_env!("CARGO_TARGET_TMPDIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+        let base = trusted_cache_parent(euid);
         let tag = fnv1a_64_pair(SHARED_HC_SCRIPT.as_bytes(), SHARED_APP_SCRIPT.as_bytes());
         let dir = base.join(format!("hv-p3-scripts-{euid}-{tag:016x}"));
         ensure_runtime_dir(&dir).unwrap();
