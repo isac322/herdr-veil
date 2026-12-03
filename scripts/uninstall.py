@@ -15,6 +15,17 @@ IS_WINDOWS = os.name == "nt" or platform.system().lower().startswith("win")
 BIN_NAME = "herdr-veil.exe" if IS_WINDOWS else "herdr-veil"
 ASKPASS_NAME = "herdr-veil-askpass.cmd" if IS_WINDOWS else "herdr-veil-askpass"
 MANIFEST_NAME = ".herdr-veil-install.json"
+BUNDLED_ICON_FILES = (
+    "alert-triangle.svg",
+    "eye-off.svg",
+    "eye.svg",
+    "key.svg",
+    "lock.svg",
+    "server.svg",
+    "shield-check.svg",
+    "x.svg",
+    "LICENSE",
+)
 
 
 def default_bin_dir() -> Path:
@@ -71,7 +82,16 @@ def main(argv: list[str] | None = None) -> int:
     mod_files = (
         [Path(p) for p in manifest.get("mod_files", [])]
         if manifest
-        else ([mod_dir / "main.js", mod_dir / "mod.json", mod_dir / "custom_skins.js"] if mod_dir else [])
+        else (
+            [
+                mod_dir / "main.js",
+                mod_dir / "mod.json",
+                mod_dir / "custom_skins.js",
+                *[mod_dir / "icons" / name for name in BUNDLED_ICON_FILES],
+            ]
+            if mod_dir
+            else []
+        )
     )
     service_installed = bool(manifest.get("service_installed")) if manifest else False
 
@@ -94,6 +114,17 @@ def main(argv: list[str] | None = None) -> int:
 
     for f in mod_files:
         remove_file(f, args.dry_run)
+
+    if mod_dir:
+        icons_dir = mod_dir / "icons"
+        if icons_dir.is_dir():
+            if args.dry_run:
+                print(f"[dry-run] Would remove empty directory {icons_dir}")
+            else:
+                try:
+                    icons_dir.rmdir()
+                except OSError:
+                    pass
 
     if mod_dir and mod_dir.is_dir():
         if args.dry_run:

@@ -31,17 +31,25 @@ const env = {
     solid_foreground: "#08090b",
     blocked: "#f59e0b",
   },
-  settingsObj: { dark: true, ui_font_size: 13, font_family: "JetBrains Mono" },
+  settingsObj: {
+    dark: true,
+    ui_font_size: 13,
+    font_family: "JetBrains Mono",
+  } as Record<string, unknown>,
   overlayCloses: 0,
   badges: [] as (string | null)[],
   notices: [] as { title: string; body?: string; level?: string }[],
   handoffRaw: null as string | null,
+  hostSettingsRaw: null as string | null,
+  hostSettingsPending: false,
+  hostSettingsGate: null as Promise<void> | null,
   stats: {
     inputCreated: 0,
     inputReleased: 0,
     focusCreated: 0,
     focusReleased: 0,
     timersScheduled: 0,
+    valueReads: 0,
   },
   pendingTimers: [] as { ms: number; cb: (cx: AsyncContext) => void }[],
 };
@@ -94,13 +102,19 @@ class MockInputState {
   }
   set_value(v: string) {
     this.valueStr = String(v);
+    this.handlers.change?.({}, makeCx());
   }
   value() {
+    env.stats.valueReads += 1;
     return this.valueStr;
   }
   focus() {
     this.focused = true;
     this.handlers.focus?.({}, makeCx());
+  }
+  blur() {
+    this.focused = false;
+    this.handlers.blur?.({}, makeCx());
   }
   on(evt: string, fn: (ev: unknown, cx: AsyncContext) => void) {
     this.handlers[evt] = fn;
@@ -153,6 +167,7 @@ function makeKeyEvent(key: string): KeyEvent {
 mock.module("gpui-kit", () => ({
   View: MockView,
   div: () => makeRecorder("div"),
+  svg: (path: string) => makeRecorder("svg", { path }),
 }));
 
 mock.module("gpui-base", () => ({
@@ -178,12 +193,23 @@ mock.module("herdr", () => ({
   notify: (n: { title: string; body?: string; level?: string }) => {
     env.notices.push(n);
   },
-  readTextFile: async () => env.handoffRaw,
+  readTextFile: async (p: string) => {
+    if (String(p).endsWith("/settings.json")) {
+      if (env.hostSettingsPending) return await new Promise<null>(() => {});
+      if (env.hostSettingsGate) await env.hostSettingsGate;
+      return env.hostSettingsRaw;
+    }
+    return env.handoffRaw;
+  },
+  appHome: () => "/tmp/mock-app-home",
   home: () => "/tmp/mock-home",
 }));
 
 const { default: HerdrVeilDialog } = await import("../ui/main.ts");
 const { customSkins } = await import("../ui/custom_skins.ts");
+const { I18N_MESSAGES, detectLocale, loadHostSettingsLocale, resetCachedHostLocale, t } =
+  await import("../ui/i18n.ts");
+const { contrastRatio, opaqueHoverBg, resolvePalette } = await import("../ui/palette.ts");
 
 function findNodes(
   root: unknown,
@@ -252,15 +278,28 @@ describe("herdr-veil dialog mod", () => {
     expect(compiled).toContain('from "./custom_skins.js"');
   });
 
-  test("switches cleanly between keep full-bleed preset and default rounded layout", () => {
+  test("switches cleanly between keep sharp borderless preset and default rounded layout", () => {
     env.checkingMode = true;
     env.layoutTree = { toast: "keep-toast" };
     const dlgKeep = new HerdrVeilDialog();
     dlgKeep.init(undefined, makeCx());
     const keepTree = dlgKeep.render(makeCx());
+    const keepCard = findById(keepTree, "herdr-veil-dialog");
+    const keepTrustStrip = findById(keepTree, "veil-trust-strip");
     const keepClose = findById(keepTree, "veil-close");
     const keepCancel = findById(keepTree, "veil-cancel");
     const keepSubmit = findById(keepTree, "veil-submit");
+    expect(keepCard).not.toBeNull();
+    if (keepCard) {
+      expect(getOp(keepCard, "rounded")).toEqual([0]);
+      expect(getOp(keepCard, "border_1")).toBeUndefined();
+      const keepShadowLg = findNodes(keepCard, (n) => Boolean(getOp(n, "shadow_lg")))[0];
+      expect(keepShadowLg).toBeDefined();
+      if (keepShadowLg) {
+        expect(getOp(keepShadowLg, "border_1")).toBeUndefined();
+      }
+    }
+    expect(keepTrustStrip).not.toBeNull();
     expect(keepClose).not.toBeNull();
     expect(keepCancel).not.toBeNull();
     expect(keepSubmit).not.toBeNull();
@@ -276,6 +315,16 @@ describe("herdr-veil dialog mod", () => {
     const dlgDefault = new HerdrVeilDialog();
     dlgDefault.init(undefined, makeCx());
     const defTree = dlgDefault.render(makeCx());
+    const defCard = findById(defTree, "herdr-veil-dialog");
+    expect(defCard).not.toBeNull();
+    if (defCard) {
+      expect(getOp(defCard, "rounded")).toEqual([8]);
+      const defShadowLg = findNodes(defCard, (n) => Boolean(getOp(n, "shadow_lg")))[0];
+      expect(defShadowLg).toBeDefined();
+      if (defShadowLg) {
+        expect(getOp(defShadowLg, "border_1")).toBeDefined();
+      }
+    }
     expect(findById(defTree, "veil-close")).toBeNull();
     const defCancel = findById(defTree, "veil-cancel");
     expect(defCancel).not.toBeNull();
@@ -321,14 +370,14 @@ describe("herdr-veil dialog mod", () => {
 
       const text30 = collectText(dlg.render(makeCx())).join(" | ");
       expect(text30).toContain("Codex");
-      expect(text30).toContain("prod-eu-1:/srv/edge");
-      expect(text30).toContain("Remote");
+      expect(text30).toContain("/srv/edge");
+      expect(text30).toContain("@prod-eu-1");
       expect(text30).toContain("Not locked to a single command.");
 
       dlg.remainingSecs = 12;
       const text12 = collectText(dlg.render(makeCx())).join(" | ");
       expect(text12).toContain("12s");
-      expect(text12).not.toContain("Remote");
+      expect(text12).toContain("@prod-eu-1");
 
       dlg.inputs[0]?.set_value("sk_live_dummy");
       dlg.submit(makeCx());
@@ -678,6 +727,554 @@ describe("herdr-veil dialog mod", () => {
       delete customSkins.keep;
       env.layoutTree = prevLayout;
     } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  test("derives trust green from theme done/ansi2 with WCAG AA contrast and light codeBg separation", () => {
+    const keepLight = resolvePalette(
+      {
+        canvas: "#ffffff",
+        chrome: "#f2f4f8",
+        popover: "#ffffff",
+        raised: "#e6eaf1",
+        done: "#065f46",
+        ansi2: "#15803d",
+      },
+      { dark: false },
+    );
+    expect(keepLight.trustSource).toBe("done");
+    expect(keepLight.codeBg).not.toBe(keepLight.popover);
+    expect(contrastRatio(keepLight.codeBg, keepLight.popover)).toBeGreaterThanOrEqual(1.08);
+    expect(contrastRatio(keepLight.trustPrimary, keepLight.trustFg)).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(keepLight.trustText, keepLight.trustSurface)).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(keepLight.trustText, keepLight.popover)).toBeGreaterThanOrEqual(4.5);
+
+    const keepDark = resolvePalette(
+      {
+        canvas: "#08090b",
+        chrome: "#0e1016",
+        popover: "#141821",
+        raised: "#1a202d",
+        done: "#34d399",
+      },
+      { dark: true },
+    );
+    expect(keepDark.trustSource).toBe("done");
+    expect(contrastRatio(keepDark.trustPrimary, keepDark.trustFg)).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(keepDark.trustText, keepDark.trustSurface)).toBeGreaterThanOrEqual(4.5);
+
+    // Win98 theme defines blue `done` (#0000ff); derivation must skip it and use green `ansi2` (#00aa00).
+    // Test both dark: false and dark: true (mixed appearance + light theme in Herdr).
+    for (const darkFlag of [false, true]) {
+      const win98 = resolvePalette(
+        {
+          background: "#c0c0c0",
+          popover: "#d4d0c8",
+          done: "#0000ff",
+          ansi2: "#00aa00",
+        },
+        { dark: darkFlag },
+      );
+      expect(win98.trustSource).toBe("ansi2");
+      expect(contrastRatio(win98.trustPrimary, win98.trustFg)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(win98.trustText, win98.trustSurface)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(win98.trustText, win98.chrome)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(win98.blocked, win98.blockedSurface)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(win98.blocked, win98.blockedFg)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(win98.danger, win98.dangerSurface)).toBeGreaterThanOrEqual(4.5);
+      expect(
+        contrastRatio(opaqueHoverBg(win98.trustPrimary, win98.trustFg), win98.trustFg),
+      ).toBeGreaterThanOrEqual(4.5);
+    }
+
+    const atomOneDark = resolvePalette(
+      {
+        background: "#282c34",
+        canvas: "#282c34",
+        chrome: "#21252b",
+        popover: "#282c34",
+        raised: "#2c313c",
+        done: "#98c379",
+        blocked: "#e5c07b",
+        ansi1: "#e06c75",
+      },
+      { dark: true },
+    );
+    expect(contrastRatio(atomOneDark.blocked, atomOneDark.blockedSurface)).toBeGreaterThanOrEqual(
+      4.5,
+    );
+    expect(contrastRatio(atomOneDark.blocked, atomOneDark.blockedFg)).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(atomOneDark.danger, atomOneDark.dangerSurface)).toBeGreaterThanOrEqual(
+      4.5,
+    );
+    expect(contrastRatio(atomOneDark.trustText, atomOneDark.trustSurface)).toBeGreaterThanOrEqual(
+      4.5,
+    );
+
+    // Translucent #rrggbbaa border & transparent #00000000 canvas must respect alpha compositing.
+    const translucent = resolvePalette(
+      {
+        background: "#16181d",
+        canvas: "#00000000",
+        popover: "#202020",
+        border: "#ffffff18",
+        foreground: "#f3f4f6",
+        done: "#00ff00",
+      },
+      { dark: true },
+    );
+    expect(contrastRatio(translucent.codeBg, translucent.popover)).toBeGreaterThanOrEqual(1.08);
+    expect(translucent.borderStrong.length).toBe(9);
+    expect(translucent.borderStrong).not.toBe("#fdfdfd");
+    expect(contrastRatio(opaqueHoverBg("#107f10", "#ffffff"), "#ffffff")).toBeGreaterThanOrEqual(
+      4.5,
+    );
+
+    for (const flatHex of [
+      "#000000",
+      "#696969",
+      "#707070",
+      "#737373",
+      "#747474",
+      "#767676",
+      "#808080",
+      "#ffffff",
+      "#008080",
+    ]) {
+      for (const darkFlag of [false, true]) {
+        for (const [doneHex, blkHex, errHex] of [
+          ["#00aa00", "#f59e0b", "#f59e0b"],
+          ["#00ff00", "#550000", "#dc2626"],
+        ] as const) {
+          const flat = resolvePalette(
+            {
+              background: flatHex,
+              canvas: flatHex,
+              chrome: flatHex,
+              popover: flatHex,
+              done: doneHex,
+              blocked: blkHex,
+              ansi1: errHex,
+            },
+            { dark: darkFlag },
+          );
+          expect(contrastRatio(flat.trustText, flat.trustSurface)).toBeGreaterThanOrEqual(4.5);
+          expect(contrastRatio(flat.trustText, flat.chrome)).toBeGreaterThanOrEqual(4.5);
+          expect(contrastRatio(flat.blocked, flat.blockedSurface)).toBeGreaterThanOrEqual(4.5);
+          expect(contrastRatio(flat.blocked, flat.chrome)).toBeGreaterThanOrEqual(4.5);
+          expect(contrastRatio(flat.blocked, flat.blockedFg)).toBeGreaterThanOrEqual(4.5);
+          expect(contrastRatio(flat.danger, flat.dangerSurface)).toBeGreaterThanOrEqual(4.5);
+        }
+      }
+    }
+
+    const oledFlat = resolvePalette(
+      { canvas: "#000000", chrome: "#000000", popover: "#000000" },
+      undefined,
+    );
+    expect(oledFlat.isDark).toBe(true);
+    expect(contrastRatio(oledFlat.codeBg, oledFlat.popover)).toBeGreaterThanOrEqual(1.08);
+
+    const whiteFlat = resolvePalette(
+      { canvas: "#ffffff", chrome: "#ffffff", popover: "#ffffff", done: "#123456oops" },
+      undefined,
+    );
+    expect(whiteFlat.isDark).toBe(false);
+    expect(whiteFlat.trustSource).toBe("fallback");
+    expect(contrastRatio(whiteFlat.codeBg, whiteFlat.popover)).toBeGreaterThanOrEqual(1.08);
+
+    const noGreen = resolvePalette({ background: "#111111", popover: "#1b1b1b" }, { dark: true });
+    expect(noGreen.trustSource).toBe("fallback");
+    expect(contrastRatio(noGreen.trustPrimary, noGreen.trustFg)).toBeGreaterThanOrEqual(4.5);
+  });
+
+  test("enforces EN/KO i18n parity, standalone settings.json & keep precedence, SVG assets, header truncation, and footer states", async () => {
+    expect(Object.keys(I18N_MESSAGES.en).sort()).toEqual(Object.keys(I18N_MESSAGES.ko).sort());
+    expect(t("en", "notifyErrorBody", { err: "HTTP 500" })).toContain("HTTP 500");
+    expect(t("ko", "requiredError")).toBe(I18N_MESSAGES.ko.requiredError);
+
+    const origSettings = { ...env.settingsObj };
+    const origShared = { ...env.sharedMap };
+    const origLayout = env.layoutTree;
+    const origHandoff = env.handoffRaw;
+    const origHostSettingsRaw = env.hostSettingsRaw;
+    try {
+      resetCachedHostLocale();
+      env.sharedMap = {};
+      env.hostSettingsRaw = JSON.stringify({ language: "ko" });
+      await loadHostSettingsLocale();
+      expect(detectLocale()).toBe("ko");
+
+      resetCachedHostLocale();
+      env.hostSettingsRaw = null;
+      await loadHostSettingsLocale();
+      env.sharedMap = { "keep.settings": { language: "system" }, "keep.systemLocale": "ko-KR" };
+      expect(detectLocale()).toBe("ko");
+      env.sharedMap = {
+        "keep.settings": { language: "system" },
+        "keep.herdrLanguage": "en",
+        "keep.systemLocale": "ko-KR",
+      };
+      expect(detectLocale()).toBe("en");
+      env.sharedMap = { "keep.settings": { language: "en" } };
+      expect(detectLocale()).toBe("en");
+      env.sharedMap = {};
+      expect(detectLocale({ hostLocale: null })).toBe("en");
+
+      // Hung settings.json read must NOT block handoff activation, focus, or countdown.
+      env.hostSettingsPending = true;
+      env.checkingMode = false;
+      env.handoffRaw = JSON.stringify({
+        req_id: "req_aaaa1111222233334444555566667777",
+        agent: "codex",
+        cwd: "~/proj",
+        trigger_kind: "mcp",
+        purpose: "Non-blocking locale read test",
+        fields: [{ name: "tok", label: "tok", masked: true }],
+        bridge_url: "http://127.0.0.1:49998",
+        token: "tok-nonblock",
+        deadline_ms: Date.now() + 30_000,
+      });
+      const dlgNonBlock = new HerdrVeilDialog();
+      dlgNonBlock.init(undefined, makeCx());
+      await new Promise((r) => setTimeout(r, 15));
+      expect(dlgNonBlock.state).toBe("form");
+      dlgNonBlock.close(makeCx());
+      env.hostSettingsPending = false;
+
+      // Late-arriving settings.json updates button, placeholder, and validation error consistently without losing typed input.
+      resetCachedHostLocale();
+      let resolveGate!: () => void;
+      env.hostSettingsGate = new Promise((r) => {
+        resolveGate = r;
+      });
+      env.hostSettingsRaw = JSON.stringify({ language: "ko" });
+      env.sharedMap = {};
+      env.handoffRaw = JSON.stringify({
+        req_id: "req_bbbb1111222233334444555566667777",
+        agent: "codex",
+        cwd: "~/proj",
+        trigger_kind: "mcp",
+        purpose: "Late locale consistency test",
+        bind_command: ["echo", "ok"],
+        fields: [
+          { name: "f1", label: "First", masked: true },
+          { name: "f2", label: "Second", masked: true },
+        ],
+        bridge_url: "http://127.0.0.1:49997",
+        token: "tok-late-locale",
+        deadline_ms: Date.now() + 30_000,
+      });
+      const dlgLate = new HerdrVeilDialog();
+      dlgLate.init(undefined, makeCx());
+      await new Promise((r) => setTimeout(r, 15));
+      expect(dlgLate.state).toBe("form");
+      const initialInput0 = dlgLate.inputs[0];
+      expect((dlgLate.inputs[1] as unknown as MockInputState).opts.placeholder).toBe(
+        I18N_MESSAGES.en.placeholderMasked,
+      );
+      (dlgLate.inputs[0] as unknown as MockInputState).set_value("typed-secret");
+      dlgLate.submit(makeCx());
+      const enText = collectText(dlgLate.render(makeCx())).join(" | ");
+      expect(enText).toContain(I18N_MESSAGES.en.submit);
+      expect(enText).toContain(I18N_MESSAGES.en.requiredError);
+
+      resolveGate();
+      await new Promise((r) => setTimeout(r, 15));
+      expect(dlgLate.inputs[0]).toBe(initialInput0);
+      expect(dlgLate.inputs[0]?.value()).toBe("typed-secret");
+      // submit() focused empty inputs[1], so replacement waits until inputs[1] blurs to protect active IME.
+      expect((dlgLate.inputs[1] as unknown as MockInputState).opts.placeholder).toBe(
+        I18N_MESSAGES.en.placeholderMasked,
+      );
+      const koLateText = collectText(dlgLate.render(makeCx())).join(" | ");
+      expect(koLateText).toContain(I18N_MESSAGES.ko.submit);
+      expect(koLateText).toContain(I18N_MESSAGES.ko.requiredError);
+
+      (dlgLate.inputs[1] as unknown as MockInputState).blur();
+      expect((dlgLate.inputs[1] as unknown as MockInputState).opts.placeholder).toBe(
+        I18N_MESSAGES.ko.placeholderMasked,
+      );
+
+      // Clearing previously populated unfocused inputs[0] updates its pending placeholder to Korean immediately.
+      (dlgLate.inputs[0] as unknown as MockInputState).set_value("");
+      expect((dlgLate.inputs[0] as unknown as MockInputState).opts.placeholder).toBe(
+        I18N_MESSAGES.ko.placeholderMasked,
+      );
+      dlgLate.close(makeCx());
+      env.hostSettingsGate = null;
+      env.hostSettingsRaw = null;
+      resetCachedHostLocale();
+
+      // Focused empty input (e.g., active IME composition before Change) is NOT replaced until blurred.
+      let resolveImeGate!: () => void;
+      env.hostSettingsGate = new Promise((r) => {
+        resolveImeGate = r;
+      });
+      env.hostSettingsRaw = JSON.stringify({ language: "ko" });
+      const dlgIme = new HerdrVeilDialog();
+      dlgIme.init(undefined, makeCx());
+      await new Promise((r) => setTimeout(r, 15));
+      expect(dlgIme.state).toBe("form");
+      const initialIme0 = dlgIme.inputs[0];
+      (initialIme0 as unknown as MockInputState).focus();
+      resolveImeGate();
+      await new Promise((r) => setTimeout(r, 15));
+      expect(dlgIme.inputs[0]).toBe(initialIme0);
+      expect((dlgIme.inputs[0] as unknown as MockInputState).opts.placeholder).toBe(
+        I18N_MESSAGES.en.placeholderMasked,
+      );
+      expect((dlgIme.inputs[1] as unknown as MockInputState).opts.placeholder).toBe(
+        I18N_MESSAGES.ko.placeholderMasked,
+      );
+      (dlgIme.inputs[0] as unknown as MockInputState).blur();
+      expect((dlgIme.inputs[0] as unknown as MockInputState).opts.placeholder).toBe(
+        I18N_MESSAGES.ko.placeholderMasked,
+      );
+      dlgIme.close(makeCx());
+      env.hostSettingsGate = null;
+      env.hostSettingsRaw = null;
+      resetCachedHostLocale();
+
+      // Custom skins using slots.input(0) receive native Input with placeholder without calling InputState.value() during render.
+      let capturedSkinWhere = "";
+      let skinSlotIsNativeInput = false;
+      customSkins.keep = (ctx: VeilSkinContext) => {
+        capturedSkinWhere = ctx.vm.where;
+        const slotEl = ctx.slots.input(0) as unknown as RecordedNode;
+        skinSlotIsNativeInput = slotEl.__kind === "input";
+        return null;
+      };
+      env.sharedMap = { "keep.settings": { language: "ko" } };
+      env.checkingMode = false;
+      env.layoutTree = { toast: "keep-toast" };
+      env.handoffRaw = JSON.stringify({
+        req_id: "req_99998888777766665555444433332222",
+        machine: "very-long-production-bastion-hostname-that-must-truncate-cleanly",
+        terminal: "t9",
+        agent: "herdr-veil",
+        cwd: "~/workspace/project",
+        trigger_kind: "mcp",
+        purpose: "Herdr Veil test",
+        bind_command: ["echo", "ok"],
+        fields: [
+          {
+            name: "token",
+            label:
+              "Enter passphrase for a very long ssh identity key path '/home/user/.ssh/id_ed25519_very_long':",
+            masked: true,
+          },
+          {
+            name: "otp",
+            label: "OTP",
+            masked: true,
+          },
+        ],
+        bridge_url: "http://127.0.0.1:49999",
+        token: "tok-i18n-test",
+        deadline_ms: Date.now() + 60_000,
+      });
+
+      const dlg = new HerdrVeilDialog();
+      dlg.init(undefined, makeCx());
+      await new Promise((r) => setTimeout(r, 20));
+      const readsBeforeRender = env.stats.valueReads;
+      const tree = dlg.render(makeCx());
+      expect(env.stats.valueReads).toBe(readsBeforeRender);
+      expect(skinSlotIsNativeInput).toBe(true);
+      expect((dlg.inputs[0] as unknown as MockInputState).opts.placeholder).toBe(
+        I18N_MESSAGES.ko.placeholderMasked,
+      );
+      expect(capturedSkinWhere).toBe(
+        "very-long-production-bastion-hostname-that-must-truncate-cleanly:~/workspace/project",
+      );
+      delete customSkins.keep;
+
+      const renderedText = collectText(tree).join(" | ");
+      expect(renderedText).toContain(I18N_MESSAGES.ko.trustBanner);
+      expect(renderedText).toContain(I18N_MESSAGES.ko.cancel);
+      expect(renderedText).toContain(I18N_MESSAGES.ko.submit);
+      expect(renderedText).toContain(I18N_MESSAGES.ko.show);
+      expect(renderedText).toContain(I18N_MESSAGES.ko.kbdHintNext);
+
+      // Remote host tag must be shrinkable (max_w 120 + min_w 0 + overflow_hidden) so narrow cards keep origin + close button.
+      const hostTag = findById(tree, "veil-remote-host");
+      expect(hostTag).not.toBeNull();
+      if (hostTag) {
+        expect(getOp(hostTag, "max_w")?.[0]).toBe(120);
+        expect(getOp(hostTag, "min_w")?.[0]).toBe(0);
+        expect(getOp(hostTag, "overflow_hidden")).toBeDefined();
+        const hostTrunc = findNodes(hostTag, (n) => Boolean(getOp(n, "truncate")))[0];
+        expect(hostTrunc).toBeDefined();
+      }
+      const closeBtn = findById(tree, "veil-close");
+      expect(closeBtn).not.toBeNull();
+      if (closeBtn) {
+        expect(getOp(closeBtn, "flex_none")).toBeDefined();
+      }
+
+      // #veil-submit label and key glyph must remain opaque (zero opacity reduction on kbd child).
+      const submitBtn = findById(tree, "veil-submit");
+      expect(submitBtn).not.toBeNull();
+      if (submitBtn) {
+        const kbdChild = findNodes(
+          submitBtn,
+          (n) => collectText(n).includes("↵") && n !== submitBtn,
+        )[0];
+        expect(kbdChild).toBeDefined();
+        if (kbdChild) {
+          expect(getOp(kbdChild, "opacity")).toBeUndefined();
+        }
+      }
+
+      // Focus last field -> footer hint advances from kbdHintNext to kbdHint.
+      dlg.focusField(1, makeCx());
+      const lastFieldTree = dlg.render(makeCx());
+      expect(collectText(lastFieldTree).join(" | ")).toContain(I18N_MESSAGES.ko.kbdHint);
+
+      // Clicking #veil-toggle-0 swaps eye.svg -> eye-off.svg and Show -> Hide label.
+      const toggleBtn = findById(lastFieldTree, "veil-toggle-0");
+      expect(toggleBtn).not.toBeNull();
+      if (toggleBtn) {
+        const onClick = getOp(toggleBtn, "on_click")?.[0] as
+          | ((ev: unknown, cx: unknown) => void)
+          | undefined;
+        onClick?.({}, makeCx());
+      }
+      const toggledTree = dlg.render(makeCx());
+      const toggledText = collectText(toggledTree).join(" | ");
+      expect(toggledText).toContain(I18N_MESSAGES.ko.hide);
+
+      // Assert exact field-label pill wrapper (contains fieldLabel directly) is max_w(180)+overflow_hidden+truncate.
+      const fieldPillWrapper = findNodes(
+        toggledTree,
+        (n) =>
+          getOp(n, "max_w")?.[0] === 180 &&
+          Boolean(getOp(n, "overflow_hidden")) &&
+          Boolean(findNodes(n, (c) => Boolean(getOp(c, "truncate")))[0]),
+      )[0];
+      expect(fieldPillWrapper).toBeDefined();
+
+      // Footer #veil-footer-note wrapper must stay flex + items_center inside keep's stretched h(36) footer.
+      const footerNote = findById(toggledTree, "veil-footer-note");
+      expect(footerNote).not.toBeNull();
+      if (footerNote) {
+        expect(getOp(footerNote, "flex")).toBeDefined();
+        expect(getOp(footerNote, "items_center")).toBeDefined();
+      }
+
+      // While state === "submitting", footer replaces shortcut hints with "sending".
+      dlg.state = "submitting";
+      const submittingTree = dlg.render(makeCx());
+      const submittingText = collectText(submittingTree).join(" | ");
+      expect(submittingText).toContain(I18N_MESSAGES.ko.sending);
+      expect(submittingText).not.toContain(I18N_MESSAGES.ko.kbdHint);
+
+      // Elevated sudo request switches header/CTA strings and alert-triangle.svg icon.
+      env.handoffRaw = JSON.stringify({
+        req_id: "req_99998888777766665555444433332223",
+        machine: "mbp",
+        terminal: "t9",
+        agent: "herdr-veil",
+        cwd: "~/workspace/project",
+        trigger_kind: "askpass",
+        purpose: "[sudo] password for isac:",
+        bind_command: ["sudo", "systemctl", "restart", "nginx"],
+        fields: [{ name: "password", label: "sudo password", masked: true }],
+        bridge_url: "http://127.0.0.1:49999",
+        token: "tok-i18n-sudo",
+        deadline_ms: Date.now() + 60_000,
+      });
+      const sudoDlg = new HerdrVeilDialog();
+      sudoDlg.init(undefined, makeCx());
+      await new Promise((r) => setTimeout(r, 20));
+      const sudoTree = sudoDlg.render(makeCx());
+      const sudoText = collectText(sudoTree).join(" | ");
+      expect(sudoText).toContain(I18N_MESSAGES.ko.authorize);
+      expect(sudoText).toContain(I18N_MESSAGES.ko.kbdHintElevated);
+
+      // Every SVG referenced across normal, toggled, and elevated renders must exist on disk.
+      const svgPaths = [
+        ...findNodes(tree, (n) => n.__kind === "svg").map((n) => String(n.path ?? "")),
+        ...findNodes(toggledTree, (n) => n.__kind === "svg").map((n) => String(n.path ?? "")),
+        ...findNodes(sudoTree, (n) => n.__kind === "svg").map((n) => String(n.path ?? "")),
+      ];
+      expect(svgPaths).toContain("mods/herdr-veil/icons/shield-check.svg");
+      expect(svgPaths).toContain("mods/herdr-veil/icons/alert-triangle.svg");
+      expect(svgPaths).toContain("mods/herdr-veil/icons/lock.svg");
+      expect(svgPaths).toContain("mods/herdr-veil/icons/server.svg");
+      expect(svgPaths).toContain("mods/herdr-veil/icons/key.svg");
+      expect(svgPaths).toContain("mods/herdr-veil/icons/eye.svg");
+      expect(svgPaths).toContain("mods/herdr-veil/icons/eye-off.svg");
+      expect(svgPaths).toContain("mods/herdr-veil/icons/x.svg");
+      for (const relPath of new Set(svgPaths)) {
+        const exists = await Bun.file(new URL(`../${relPath}`, import.meta.url)).exists();
+        expect(exists).toBe(true);
+      }
+
+      sudoDlg.close(makeCx());
+      dlg.close(makeCx());
+    } finally {
+      delete customSkins.keep;
+      resetCachedHostLocale();
+      env.settingsObj = origSettings;
+      env.sharedMap = origShared;
+      env.layoutTree = origLayout;
+      env.handoffRaw = origHandoff;
+      env.hostSettingsRaw = origHostSettingsRaw;
+    }
+  });
+
+  test("custom skin calling actions.submit() without cx completes cleanly and prototype keys are ignored", async () => {
+    const origFetch = globalThis.fetch;
+    const prevLayout = env.layoutTree;
+    const prevHandoff = env.handoffRaw;
+    let submittedUrl = "";
+    globalThis.fetch = (async (url: RequestInfo | URL) => {
+      submittedUrl = String(url);
+      return new Response('{"ok":true}', { status: 200 });
+    }) as typeof fetch;
+
+    let capturedSubmitNoCx: (() => void) | undefined;
+    try {
+      // Prototype key like "constructor" must not resolve via customSkins lookup.
+      env.layoutTree = { id: "constructor" } as HerdrLayoutNode;
+      customSkins["*"] = (ctx) => {
+        capturedSubmitNoCx = () => ctx.actions.submit();
+        return null;
+      };
+      env.checkingMode = false;
+      env.handoffRaw = JSON.stringify({
+        req_id: "req_12341234123412341234123412341234",
+        agent: "codex",
+        cwd: "~/work",
+        trigger_kind: "mcp",
+        purpose: "No-cx submit regression",
+        fields: [{ name: "tok", label: "tok", masked: true }],
+        bridge_url: "http://127.0.0.1:48898",
+        token: "tok-nocx",
+        deadline_ms: Date.now() + 60_000,
+      });
+
+      const dlg = new HerdrVeilDialog();
+      dlg.init(undefined, makeCx());
+      await new Promise((r) => setTimeout(r, 20));
+      const inp = dlg.inputs[0] as unknown as MockInputState;
+      inp.set_value("secret-without-cx");
+      const closesBefore = env.overlayCloses;
+      dlg.render(makeCx());
+      expect(capturedSubmitNoCx).toBeDefined();
+      capturedSubmitNoCx?.();
+      await new Promise((r) => setTimeout(r, 30));
+      expect(submittedUrl).toBe("http://127.0.0.1:48898/submit");
+      expect(dlg.finished).toBe(true);
+      expect(env.overlayCloses).toBe(closesBefore + 1);
+      dlg.close(makeCx());
+    } finally {
+      delete customSkins["*"];
+      env.layoutTree = prevLayout;
+      env.handoffRaw = prevHandoff;
       globalThis.fetch = origFetch;
     }
   });

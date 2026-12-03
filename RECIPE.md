@@ -15,7 +15,7 @@ Tell the user what `herdr-veil` installs and how it handles credentials, then wa
 
 ## 2. UI Host Installation (`herdr-app` Machine)
 
-Release archives (`herdr-veil-<os>-<arch>.tar.gz`) bundle the native/static `herdr-veil` Rust binary, the precompiled `mods/herdr-veil/` UI bundle (`main.js`, `mod.json`, `custom_skins.js`), `scripts/install.py`, `scripts/uninstall.py`, and `agents/SKILL.md`. End users do **not** need `cargo`, `rustup`, or `bun` installed.
+Release archives (`herdr-veil-<os>-<arch>.tar.gz`) bundle the native/static `herdr-veil` Rust binary, the precompiled `mods/herdr-veil/` UI bundle (`main.js`, `mod.json`, `custom_skins.js`, `icons/*.svg`), `scripts/install.py`, `scripts/uninstall.py`, and `agents/SKILL.md`. End users do **not** need `cargo`, `rustup`, or `bun` installed.
 
 After user approval, download the archive matching the host OS/architecture (`macos-aarch64`, `macos-x86_64`, `linux-x86_64`, `linux-aarch64`, `windows-x86_64`) plus `SHA256SUMS.txt` from the latest GitHub Release, verify checksums (and build provenance via `gh attestation verify` when `gh` is available), and run the bundled installer:
 
@@ -104,9 +104,11 @@ python3 scripts/install.py --from-source --start-service --yes
    ```
 3. Register `herdr-veil mcp` in your coding agent config (no `env_vars` overrides or `sudo` wrappers required; `SUDO_ASKPASS` / `SKILL.md` are optional). See the snippets printed by `install.py` or `README.md`.
 
-## 5. Optional: Match a Custom Herdr Layout
+## 5. Optional: Language & Custom Herdr Layout
 
-Default Herdr and `herdr-keep` (automatic full-bleed detection) work out of the box. If the user runs another third-party Herdr layout:
+Default Herdr and `herdr-keep` (automatic full-bleed detection) work out of the box. For UI language, `herdr-veil` follows `herdr-keep` settings (`keep.settings` / `keep.herdrLanguage` / `keep.systemLocale`) when Keep is active, and `~/.config/herdr-app/settings.json` (`"language": "ko"` or `"en"`) in standalone Herdr without Keep (defaulting to English otherwise).
+
+If the user runs another third-party Herdr layout:
 
 1. Inspect the active layout JSON under `~/.config/herdr-app/layouts/` and its mod UI styles under `~/.config/herdr-app/mods/`.
 2. Add a pure GPUI JS view renderer for that layout name inside `~/.config/herdr-app/mods/herdr-veil/custom_skins.js` (`export const customSkins = { "<layout>": ({ c, sz, vm, slots, actions }) => ... };`). Keep `main.js` untouched so upgrades preserve your skin.

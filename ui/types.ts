@@ -1,6 +1,8 @@
 import type { Context, NativeElement } from "gpui-kit";
+import type { SupportedLocale } from "./i18n.ts";
 
 export type VeilColor = `#${string}`;
+export type TrustSource = "done" | "ansi2" | "fallback";
 
 export interface HerdrLayoutNode {
   id?: string;
@@ -39,6 +41,13 @@ export interface VeilPalette {
   blockedBorder: VeilColor;
   danger: VeilColor;
   dangerSurface: VeilColor;
+  done: VeilColor;
+  trustPrimary: VeilColor;
+  trustFg: VeilColor;
+  trustText: VeilColor;
+  trustSurface: VeilColor;
+  trustBorder: VeilColor;
+  trustSource: TrustSource;
 }
 
 export interface VeilUiSizes {
@@ -60,6 +69,7 @@ export interface VeilFieldViewModel {
 
 export interface VeilViewModel {
   reqId: string;
+  locale: SupportedLocale;
   state: "loading" | "form" | "submitting" | "empty";
   submitting: boolean;
   who: string;
